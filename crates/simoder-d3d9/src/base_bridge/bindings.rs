@@ -2,15 +2,22 @@
 
 //! Private `__simoder_base` capability table bindings exposed exclusively to `Simoder-Base`.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mlua::serde::SerializeOptions;
 use mlua::{Lua, LuaSerdeExt, Table, Value};
+use parking_lot::Mutex;
 use serde::Serialize;
-use simoder_mods::{KeyChord, KeybindContext, KeybindDescriptor, UiPatchDescriptor};
+use simoder_mods::{KeyChord, KeybindContext, KeybindDescriptor, UiNode, UiPatchDescriptor};
+use simoder_scripting::localization::{
+    ModLocalizationCatalog, ModLocalizationConfig, ResolvedText, StagedLocaleFile,
+};
 
 use super::{ModsActionBackend, UiStateHost};
+use crate::app_windows::AppWindowSpec;
 
 const SERDE_NIL_OPTIONS: SerializeOptions = SerializeOptions::new().serialize_none_to_null(false);
 
@@ -35,10 +42,53 @@ fn action_result_to_lua(lua: &Lua, res: Result<(), String>) -> mlua::Result<Valu
     lua.to_value_with(&dto, SERDE_NIL_OPTIONS)
 }
 
+pub(super) type ModCatalogMap = Arc<Mutex<BTreeMap<String, (PathBuf, String, ModLocalizationCatalog)>>>;
+
+pub(super) fn load_mod_catalog(
+    mod_id: &str,
+    mod_dir: &Path,
+    game_locale: &str,
+) -> Result<ModLocalizationCatalog, String> {
+    let locs_dir = mod_dir.join("locs");
+    let mut files_owned: Vec<(String, String, Vec<u8>)> = Vec::new();
+    if locs_dir.is_dir() {
+        let entries = fs::read_dir(&locs_dir)
+            .map_err(|e| format!("failed reading '{}': {e}", locs_dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toon") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let bytes = fs::read(&path)
+                .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+            files_owned.push((stem.to_string(), format!("locs/{stem}.toon"), bytes));
+        }
+    }
+    let staged: Vec<StagedLocaleFile<'_>> = files_owned
+        .iter()
+        .map(|(loc, rel, bytes)| StagedLocaleFile {
+            locale: loc.as_str(),
+            relative_path: rel.as_str(),
+            bytes: bytes.as_slice(),
+        })
+        .collect();
+    let config = ModLocalizationConfig {
+        mod_id: mod_id.to_string(),
+        game_locale: game_locale.to_string(),
+        author_fallbacks: Vec::new(),
+        mod_default: "en".to_string(),
+    };
+    ModLocalizationCatalog::load(&config, &staged, 1).map_err(|e| e.to_string())
+}
+
 pub(super) fn install_private_host_table(
     lua: &Lua,
     runtime: Arc<dyn UiStateHost>,
     backend: Arc<dyn ModsActionBackend>,
+    catalogs: ModCatalogMap,
 ) -> Result<(), String> {
     let host = lua.create_table().map_err(|e| e.to_string())?;
 
@@ -180,7 +230,7 @@ pub(super) fn install_private_host_table(
             .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-    let rt_poll = runtime;
+    let rt_poll = runtime.clone();
     ui_tbl
         .set(
             "pollEvents",
@@ -190,8 +240,30 @@ pub(super) fn install_private_host_table(
             .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
+    let rt_has_layout = runtime.clone();
+    ui_tbl
+        .set(
+            "hasGameLayout",
+            lua.create_function(move |_, reference: String| {
+                Ok(rt_has_layout.resolve_game_layout(&reference).is_some())
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let rt_list_layouts = runtime.clone();
+    ui_tbl
+        .set(
+            "listGameLayouts",
+            lua.create_function(move |lua, ()| {
+                lua.to_value_with(&rt_list_layouts.list_game_layouts(), SERDE_NIL_OPTIONS)
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
     host.set("ui", ui_tbl).map_err(|e| e.to_string())?;
 
+    install_windows_bindings(lua, &host, &runtime)?;
+    install_i18n_bindings(lua, &host, &runtime, catalogs)?;
     install_mods_bindings(lua, &host, &backend)?;
     install_keybinds_bindings(lua, &host, &backend)?;
     install_net_and_system_bindings(lua, &host)?;
@@ -485,4 +557,119 @@ fn install_net_and_system_bindings(lua: &Lua, host: &Table) -> Result<(), String
         )
         .map_err(|e| e.to_string())?;
     host.set("system", sys_tbl).map_err(|e| e.to_string())
+}
+
+fn install_windows_bindings(
+    lua: &Lua,
+    host: &Table,
+    runtime: &Arc<dyn UiStateHost>,
+) -> Result<(), String> {
+    let win_tbl = lua.create_table().map_err(|e| e.to_string())?;
+    let rt_open = runtime.clone();
+    win_tbl
+        .set(
+            "open",
+            lua.create_function(move |lua, spec: Table| {
+                let window_id: String = spec.get("windowId")?;
+                let owner_mod_id: String = spec.get("ownerModId")?;
+                let owner_generation: u64 = spec.get("ownerGeneration")?;
+                let title: String = spec.get("title").unwrap_or_else(|_| window_id.clone());
+                let width: u32 = spec.get("width").unwrap_or(960);
+                let height: u32 = spec.get("height").unwrap_or(640);
+                let min_width: u32 = spec.get("minWidth").unwrap_or(520);
+                let min_height: u32 = spec.get("minHeight").unwrap_or(340);
+                let revision: u64 = spec.get("revision").unwrap_or(1);
+                let node_val: Value = spec.get("node")?;
+                let node: UiNode = lua.from_value(node_val)?;
+                rt_open
+                    .upsert_app_window(AppWindowSpec {
+                        window_id,
+                        owner_mod_id,
+                        owner_generation,
+                        title,
+                        width,
+                        height,
+                        min_width,
+                        min_height,
+                        revision,
+                        node,
+                    })
+                    .map_err(mlua::Error::runtime)
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let rt_close = runtime.clone();
+    win_tbl
+        .set(
+            "close",
+            lua.create_function(move |_, (owner_mod_id, window_id): (String, String)| {
+                Ok(rt_close.close_app_window(&owner_mod_id, &window_id))
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let rt_close_mod = runtime.clone();
+    win_tbl
+        .set(
+            "closeMod",
+            lua.create_function(move |_, owner_mod_id: String| {
+                Ok(rt_close_mod.close_mod_app_windows(&owner_mod_id))
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let rt_poll = runtime.clone();
+    win_tbl
+        .set(
+            "pollEvents",
+            lua.create_function(move |lua, ()| {
+                lua.to_value_with(&rt_poll.drain_app_window_events(), SERDE_NIL_OPTIONS)
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    host.set("windows", win_tbl).map_err(|e| e.to_string())
+}
+
+fn install_i18n_bindings(
+    lua: &Lua,
+    host: &Table,
+    runtime: &Arc<dyn UiStateHost>,
+    catalogs: ModCatalogMap,
+) -> Result<(), String> {
+    let i18n_tbl = lua.create_table().map_err(|e| e.to_string())?;
+    let rt_loc = runtime.clone();
+    i18n_tbl
+        .set(
+            "locale",
+            lua.create_function(move |_, ()| Ok(rt_loc.get_ui_observation().locale))
+                .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let rt_res = runtime.clone();
+    i18n_tbl
+        .set(
+            "resolve",
+            lua.create_function(move |_, (mod_id, key): (String, String)| {
+                let loc = rt_res.get_ui_observation().locale;
+                let mut guard = catalogs.lock();
+                let Some((dir, cached_loc, cat)) = guard.get_mut(&mod_id) else {
+                    return Ok(key);
+                };
+                if *cached_loc != loc
+                    && let Ok(updated) = load_mod_catalog(&mod_id, dir, &loc)
+                {
+                    *cached_loc = loc;
+                    *cat = updated;
+                }
+                Ok(match cat.resolve(&key) {
+                    ResolvedText::Found { text, .. } => text.to_string(),
+                    ResolvedText::MissingDiagnostic(_) => key,
+                })
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    host.set("i18n", i18n_tbl).map_err(|e| e.to_string())
 }

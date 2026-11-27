@@ -5,8 +5,10 @@
 //! single-owner pinned bootstrap coordination, and unified runtime orchestration (`simoder-core`,
 //! `simoder-formats`, `simoder-mods`, `simoder-scripting`, `simoder-crash`).
 
+pub mod app_windows;
 pub mod base_bridge;
 pub mod base_hot_reload;
+pub mod base_ui_js_host;
 pub mod bootstrap;
 pub mod config;
 pub mod dev_ui_mods;
@@ -48,6 +50,7 @@ pub(crate) mod win32_window_dispatch;
 use std::path::Path;
 
 pub use {
+    app_windows::{AppWindowEvent, AppWindowSpec},
     base_bridge::*, base_hot_reload::*, bootstrap::*, config::*, dev_ui_mods::*, exports::*,
     pe::*, proxy_ffi::*, resource_bridge::*, runtime::*, ui_patch_host::*, vftable::*,
 };

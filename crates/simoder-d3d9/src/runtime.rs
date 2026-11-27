@@ -24,6 +24,7 @@ use simoder_mods::{
 use simoder_scripting::{FaultPolicy, ScriptScheduler};
 
 use crate::D3d9Error;
+use crate::app_windows::{AppWindowEvent, AppWindowSpec};
 use crate::bootstrap::{BootstrapCoordinator, BootstrapOutcome};
 
 const MAX_PENDING_UI_EVENTS: usize = 256;
@@ -103,6 +104,9 @@ pub struct IntegratedSimoderRuntime {
     keybinds: Mutex<KeybindRegistry>,
     keybinds_path: Mutex<Option<PathBuf>>,
     skip_intro_mods: Mutex<BTreeSet<String>>,
+    app_windows: Mutex<BTreeMap<String, AppWindowSpec>>,
+    pending_app_window_events: Mutex<VecDeque<AppWindowEvent>>,
+    game_layout_overrides: Mutex<BTreeMap<String, serde_json::Value>>,
 }
 
 impl Default for IntegratedSimoderRuntime {
@@ -139,6 +143,9 @@ impl IntegratedSimoderRuntime {
             keybinds: Mutex::new(KeybindRegistry::new()),
             keybinds_path: Mutex::new(None),
             skip_intro_mods: Mutex::new(BTreeSet::new()),
+            app_windows: Mutex::new(BTreeMap::new()),
+            pending_app_window_events: Mutex::new(VecDeque::new()),
+            game_layout_overrides: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -196,6 +203,113 @@ impl IntegratedSimoderRuntime {
     pub fn drain_ui_events(&self) -> Vec<UiPatchEvent> {
         let mut queue = self.pending_ui_events.lock();
         queue.drain(..).collect()
+    }
+
+    /// Register a declarative `.layout` JSON tree override (used by tests and authoring hooks).
+    pub fn register_game_layout(&self, key: impl Into<String>, layout: serde_json::Value) {
+        self.game_layout_overrides.lock().insert(key.into(), layout);
+    }
+
+    /// Resolve a declarative `.layout` JSON tree by reference from overrides or `SimCityData`.
+    pub fn resolve_game_layout(&self, reference: &str) -> Option<serde_json::Value> {
+        if let Some(found) = self.game_layout_overrides.lock().get(reference).cloned() {
+            return Some(found);
+        }
+        let (layout, control) = reference
+            .split_once('#')
+            .map_or((reference, None), |(layout, id)| (layout, Some(id)));
+        let tree = crate::app_windows::game_assets::shared_game_assets()?.load_layout(layout).ok()?;
+        if let Some(id) = control {
+            let id = id.parse::<u64>().ok()?;
+            fn find(node: &serde_json::Value, id: u64) -> Option<&serde_json::Value> {
+                if node.get("controlID").and_then(serde_json::Value::as_u64) == Some(id) {
+                    return Some(node);
+                }
+                node.get("children")?.as_array()?.iter().find_map(|child| find(child, id))
+            }
+            find(&tree, id).cloned()
+        } else {
+            Some(tree)
+        }
+    }
+
+    /// List available declarative `.layout` summaries from `SimCityData` and registered overrides.
+    pub fn list_game_layouts(&self) -> Vec<crate::app_windows::game_assets::GameLayoutSummary> {
+        let mut out: Vec<_> = crate::app_windows::game_assets::shared_game_assets()
+            .map(|p| p.list_layouts().to_vec())
+            .unwrap_or_default();
+        for (key, val) in self.game_layout_overrides.lock().iter() {
+            let comment = val
+                .get("comment")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.push(crate::app_windows::game_assets::GameLayoutSummary {
+                instance: key.clone(),
+                comment,
+                size_bytes: 0,
+            });
+        }
+        out
+    }
+
+    /// Create or update a standalone non-modal [`AppWindowSpec`] owned by a mod.
+    pub fn upsert_app_window(&self, spec: AppWindowSpec) -> Result<u64, String> {
+        let mut guard = self.app_windows.lock();
+        if let Some(existing) = guard.get(&spec.window_id)
+            && existing.owner_mod_id != spec.owner_mod_id
+        {
+            return Err(format!(
+                "AppWindow ID collision '{}': owned by '{}'",
+                spec.window_id, existing.owner_mod_id
+            ));
+        }
+        let rev = spec.revision;
+        guard.insert(spec.window_id.clone(), spec);
+        Ok(rev)
+    }
+
+    /// Close a single standalone [`AppWindowSpec`] owned by `owner_mod_id`.
+    pub fn close_app_window(&self, owner_mod_id: &str, window_id: &str) -> bool {
+        let mut guard = self.app_windows.lock();
+        if guard
+            .get(window_id)
+            .is_some_and(|w| w.owner_mod_id == owner_mod_id)
+        {
+            guard.remove(window_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Close all standalone [`AppWindowSpec`]s owned by `owner_mod_id`.
+    pub fn close_mod_app_windows(&self, owner_mod_id: &str) -> usize {
+        let mut guard = self.app_windows.lock();
+        let before = guard.len();
+        guard.retain(|_, w| w.owner_mod_id != owner_mod_id);
+        before - guard.len()
+    }
+
+    /// Snapshot all currently desired standalone [`AppWindowSpec`]s.
+    pub fn app_windows_snapshot(&self) -> Vec<AppWindowSpec> {
+        self.app_windows.lock().values().cloned().collect()
+    }
+
+    /// Enqueue an interaction or lifecycle event from an external [`AppWindowSpec`].
+    pub fn push_app_window_events(&self, events: impl IntoIterator<Item = AppWindowEvent>) {
+        let mut queue = self.pending_app_window_events.lock();
+        for ev in events {
+            if queue.len() >= MAX_PENDING_UI_EVENTS {
+                queue.pop_front();
+            }
+            queue.push_back(ev);
+        }
+    }
+
+    /// Drain all queued external [`AppWindowEvent`]s.
+    pub fn drain_app_window_events(&self) -> Vec<AppWindowEvent> {
+        self.pending_app_window_events.lock().drain(..).collect()
     }
 
     /// Register or replace a discovered native `.dll` candidate for `Mods` UI inspection/approval.

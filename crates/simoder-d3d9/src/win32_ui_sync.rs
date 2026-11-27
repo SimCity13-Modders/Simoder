@@ -15,12 +15,13 @@ use simoder_mods::{KeybindDescriptor, KeybindSnapshotEntry, RESERVED_BASE_MOD_ID
 
 use crate::base_bridge::{BaseRuntimeHost, ModsActionBackend};
 use crate::base_hot_reload::{BaseHotReloadState, load_applicator_script};
+use crate::base_ui_js_host::BaseUiQuickJsHost;
 use crate::eawebkit_bridge::{execute_eawebkit_packet, is_eawebkit_bridge_ready};
 use crate::proxy_ffi::global_simoder_runtime;
 use crate::resource_bridge::{is_resource_bridge_ready, sync_in_memory_raw_resources};
 use crate::runtime::ModsUiSnapshot;
 use crate::ui_patch_host::{
-    UI_PATCH_APPLICATOR_ES5, build_sync_packet_full, parse_sync_reply,
+    UI_PATCH_APPLICATOR_ES5, build_sync_packet_ext, collect_referenced_game_layouts, parse_sync_reply,
 };
 use crate::win32_console::unix_time_ms;
 use crate::win32_loader::{LOADER_STOPPING, emit_log, try_attach_eawebkit_debuglog_hook};
@@ -30,12 +31,17 @@ use crate::win32_window_dispatch::set_modal_overlay_active;
 static EAWEBKIT_VIEW_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_HOT_RELOAD_POLL_MS: AtomicU64 = AtomicU64::new(0);
 static BASE_HOST_SLOT: OnceLock<Mutex<Option<BaseRuntimeHost>>> = OnceLock::new();
+static BASE_JS_UI_HOST_SLOT: OnceLock<Mutex<Option<BaseUiQuickJsHost>>> = OnceLock::new();
 static BASE_HOT_RELOAD: OnceLock<Mutex<Option<BaseHotReloadState>>> = OnceLock::new();
 static ACTIVE_LUAU_MODS: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
 static LUAU_MODS_DIRTY: AtomicBool = AtomicBool::new(true);
 
 fn base_host_slot() -> &'static Mutex<Option<BaseRuntimeHost>> {
     BASE_HOST_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn base_js_ui_host_slot() -> &'static Mutex<Option<BaseUiQuickJsHost>> {
+    BASE_JS_UI_HOST_SLOT.get_or_init(|| Mutex::new(None))
 }
 
 fn base_hot_reload_slot() -> &'static Mutex<Option<BaseHotReloadState>> {
@@ -127,6 +133,22 @@ pub(crate) fn start_base_ui_host(mods_root: &Path) {
         Ok(host) => {
             sync_luau_authoring_mods(&host, 0);
             *base_host_slot().lock() = Some(host);
+            match BaseUiQuickJsHost::start_from_base_dir(
+                &base_dir,
+                Arc::new(global_simoder_runtime()),
+                Arc::new(Win32ModsBackend),
+            ) {
+                Ok(Some(js_host)) => {
+                    *base_js_ui_host_slot().lock() = Some(js_host);
+                }
+                Ok(None) => {}
+                Err(err) => emit_log(
+                    LogLevel::Warning,
+                    LogSourceType::Mod,
+                    RESERVED_BASE_MOD_ID,
+                    &format!("QuickJS UI host skipped: {err}"),
+                ),
+            }
             let watcher = BaseHotReloadState::new(base_dir.clone());
             let (_, ext_app) = load_applicator_script(&base_dir);
             *base_hot_reload_slot().lock() = Some(watcher);
@@ -150,6 +172,9 @@ pub(crate) fn start_base_ui_host(mods_root: &Path) {
 
 /// Release `Simoder-Base` and hot-reload watcher instances during safe DLL teardown.
 pub(crate) fn shutdown_base_ui_host() {
+    if let Some(mut js_slot) = base_js_ui_host_slot().try_lock() {
+        *js_slot = None;
+    }
     if let Some(mut slot) = base_host_slot().try_lock() {
         *slot = None;
     }
@@ -213,24 +238,43 @@ fn sync_luau_authoring_mods(base: &BaseRuntimeHost, reload_gen: u64) {
             );
             continue;
         }
-        let source = match fs::read_to_string(&entry_path) {
-            Ok(s) => s,
-            Err(err) => {
-                emit_log(
-                    LogLevel::Warning,
-                    LogSourceType::Mod,
-                    &mod_id,
-                    &format!("Failed reading Luau script '{}': {err}", entry_path.display()),
-                );
-                continue;
+        let mod_dir_and_entry = entry_path.parent().and_then(|parent| {
+            if parent.file_name().and_then(|n| n.to_str()) == Some("scripts") {
+                parent.parent().map(|root| (root, "init".to_string()))
+            } else {
+                None
             }
+        });
+        let load_res = if let Some((mod_dir, entry_key)) = mod_dir_and_entry {
+            base.run_sandboxed_mod_from_dir(
+                &mod_id,
+                &mod_id,
+                reload_gen.saturating_add(1),
+                mod_dir,
+                &entry_key,
+                "onEnable",
+            )
+        } else {
+            let source = match fs::read_to_string(&entry_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    emit_log(
+                        LogLevel::Warning,
+                        LogSourceType::Mod,
+                        &mod_id,
+                        &format!("Failed reading Luau script '{}': {err}", entry_path.display()),
+                    );
+                    continue;
+                }
+            };
+            base.run_sandboxed_mod_script(
+                &mod_id,
+                reload_gen.saturating_add(1),
+                &source,
+                "onEnable",
+            )
         };
-        match base.run_sandboxed_mod_script(
-            &mod_id,
-            reload_gen.saturating_add(1),
-            &source,
-            "onEnable",
-        ) {
+        match load_res {
             Ok(()) => {
                 active.insert(mod_id.clone(), reload_gen);
                 emit_log(
@@ -320,6 +364,7 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
     static LAST_DEV_UI_VIEW: OnceLock<Mutex<(usize, String)>> = OnceLock::new();
     static LAST_BRIDGE_ERR: OnceLock<Mutex<Option<(String, u64, bool)>>> = OnceLock::new();
     let mut view_changed = false;
+    let mut send_game_css = false;
 
     for _pass in 0..2 {
         let (reload_gen, applicator_script) = {
@@ -344,11 +389,22 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
         }
         let (revision, patches) = runtime.composed_ui_snapshot();
         set_modal_overlay_active(patches.iter().any(|p| p.slot == "modal.overlay"));
-        let Ok(packet) = build_sync_packet_full(
+        let game_layouts = collect_referenced_game_layouts(&patches, |r| runtime.resolve_game_layout(r));
+        let game_css_owned = if send_game_css {
+            send_game_css = false;
+            crate::app_windows::game_assets::shared_game_assets()
+                .map(|p| p.launcher_stylesheet_bundle().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let Ok(packet) = build_sync_packet_ext(
             revision,
             reload_gen,
             &patches,
             runtime.skip_intro_requested(),
+            game_css_owned.as_deref(),
+            game_layouts,
         ) else {
             return;
         };
@@ -415,7 +471,13 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                     if has_events {
                         runtime.push_ui_events(reply.events);
                     }
-                    if !has_events && !obs_changed {
+                    let needs_css_now = reply.needs_game_css
+                        && crate::app_windows::game_assets::shared_game_assets()
+                            .is_some_and(|p| !p.launcher_stylesheet_bundle().is_empty());
+                    if needs_css_now {
+                        send_game_css = true;
+                    }
+                    if !has_events && !obs_changed && !needs_css_now {
                         break;
                     }
                 }
@@ -446,4 +508,14 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
     }
     crate::win32_dev_ui::dispatch_dev_ui_drag_move(hwnd);
     crate::win32_dev_ui::sync_dev_ui_mods_on_tick(hwnd, view_changed);
+    let app_wins = runtime.app_windows_snapshot();
+    let app_script = {
+        let guard = base_hot_reload_slot().lock();
+        if let Some(watcher) = guard.as_ref() {
+            watcher.applicator_script().to_string()
+        } else {
+            UI_PATCH_APPLICATOR_ES5.to_string()
+        }
+    };
+    crate::app_windows::sync_win32_app_windows(&app_wins, &app_script);
 }

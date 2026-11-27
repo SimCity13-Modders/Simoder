@@ -161,6 +161,7 @@ pub fn shutdown_loaded_native_modules() {
         std::thread::sleep(Duration::from_millis(5));
     }
     shutdown_base_ui_host();
+    crate::app_windows::shutdown_app_windows();
     shutdown_in_memory_raw_resources();
     crate::win32_dev_ui::shutdown_dev_ui_mods();
     shutdown_admitted_native_owners();
@@ -282,6 +283,10 @@ fn run_bootstrap_worker() {
             }
 
             if config.enabled && global_simoder_runtime().is_base_ready() {
+                crate::app_windows::configure_app_window_paths(
+                    &paths.game_root.join("SimCityData"),
+                    &paths.data_root,
+                );
                 start_base_ui_host(&mods_root);
 
                 if let Err(err) = initialize_resource_bridge(build_verified) {
