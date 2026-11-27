@@ -17,7 +17,8 @@ use simoder_mods::{
 };
 use walkdir::WalkDir;
 
-use self::bindings::install_private_host_table;
+use self::bindings::{ModCatalogMap, install_private_host_table, load_mod_catalog};
+use crate::app_windows::{AppWindowEvent, AppWindowSpec};
 use crate::runtime::{IntegratedSimoderRuntime, ModsUiSnapshot};
 
 /// Host UI transport state contract shared between runtime-owned and static global runtimes.
@@ -36,6 +37,30 @@ pub trait UiStateHost: Send + Sync {
     fn set_mod_skip_intro(&self, _mod_id: &str, _enabled: bool) {}
     /// Clear any game-action flags owned by `mod_id`.
     fn revoke_mod_game_actions(&self, _mod_id: &str) {}
+    /// Create or update a standalone non-modal OS application window.
+    fn upsert_app_window(&self, _spec: AppWindowSpec) -> Result<u64, String> {
+        Ok(1)
+    }
+    /// Close a single standalone OS application window owned by `owner_mod_id`.
+    fn close_app_window(&self, _owner_mod_id: &str, _window_id: &str) -> bool {
+        false
+    }
+    /// Close all standalone OS application windows owned by `owner_mod_id`.
+    fn close_mod_app_windows(&self, _owner_mod_id: &str) -> usize {
+        0
+    }
+    /// Drain queued events from standalone OS application windows.
+    fn drain_app_window_events(&self) -> Vec<AppWindowEvent> {
+        Vec::new()
+    }
+    /// Resolve a declarative `.layout` JSON tree by reference (`0xHEX` or `Layouts/...`).
+    fn resolve_game_layout(&self, _reference: &str) -> Option<serde_json::Value> {
+        None
+    }
+    /// List available declarative `.layout` summaries.
+    fn list_game_layouts(&self) -> Vec<crate::app_windows::game_assets::GameLayoutSummary> {
+        Vec::new()
+    }
 }
 
 impl UiStateHost for IntegratedSimoderRuntime {
@@ -62,6 +87,30 @@ impl UiStateHost for IntegratedSimoderRuntime {
     fn revoke_mod_game_actions(&self, mod_id: &str) {
         IntegratedSimoderRuntime::revoke_mod_game_actions(self, mod_id);
     }
+
+    fn upsert_app_window(&self, spec: AppWindowSpec) -> Result<u64, String> {
+        IntegratedSimoderRuntime::upsert_app_window(self, spec)
+    }
+
+    fn close_app_window(&self, owner_mod_id: &str, window_id: &str) -> bool {
+        IntegratedSimoderRuntime::close_app_window(self, owner_mod_id, window_id)
+    }
+
+    fn close_mod_app_windows(&self, owner_mod_id: &str) -> usize {
+        IntegratedSimoderRuntime::close_mod_app_windows(self, owner_mod_id)
+    }
+
+    fn drain_app_window_events(&self) -> Vec<AppWindowEvent> {
+        IntegratedSimoderRuntime::drain_app_window_events(self)
+    }
+
+    fn resolve_game_layout(&self, reference: &str) -> Option<serde_json::Value> {
+        IntegratedSimoderRuntime::resolve_game_layout(self, reference)
+    }
+
+    fn list_game_layouts(&self) -> Vec<crate::app_windows::game_assets::GameLayoutSummary> {
+        IntegratedSimoderRuntime::list_game_layouts(self)
+    }
 }
 
 impl UiStateHost for &'static IntegratedSimoderRuntime {
@@ -87,6 +136,30 @@ impl UiStateHost for &'static IntegratedSimoderRuntime {
 
     fn revoke_mod_game_actions(&self, mod_id: &str) {
         IntegratedSimoderRuntime::revoke_mod_game_actions(self, mod_id);
+    }
+
+    fn upsert_app_window(&self, spec: AppWindowSpec) -> Result<u64, String> {
+        IntegratedSimoderRuntime::upsert_app_window(self, spec)
+    }
+
+    fn close_app_window(&self, owner_mod_id: &str, window_id: &str) -> bool {
+        IntegratedSimoderRuntime::close_app_window(self, owner_mod_id, window_id)
+    }
+
+    fn close_mod_app_windows(&self, owner_mod_id: &str) -> usize {
+        IntegratedSimoderRuntime::close_mod_app_windows(self, owner_mod_id)
+    }
+
+    fn drain_app_window_events(&self) -> Vec<AppWindowEvent> {
+        IntegratedSimoderRuntime::drain_app_window_events(self)
+    }
+
+    fn resolve_game_layout(&self, reference: &str) -> Option<serde_json::Value> {
+        IntegratedSimoderRuntime::resolve_game_layout(self, reference)
+    }
+
+    fn list_game_layouts(&self) -> Vec<crate::app_windows::game_assets::GameLayoutSummary> {
+        IntegratedSimoderRuntime::list_game_layouts(self)
     }
 }
 
@@ -254,6 +327,8 @@ struct ModuleLoaderState {
 pub struct BaseRuntimeHost {
     lua: Mutex<Lua>,
     runtime: Arc<dyn UiStateHost>,
+    backend: Arc<dyn ModsActionBackend>,
+    catalogs: ModCatalogMap,
 }
 
 impl BaseRuntimeHost {
@@ -265,7 +340,15 @@ impl BaseRuntimeHost {
     ) -> Result<Self, String> {
         let scripts_dir = base_dir.join("scripts");
         let scripts = read_luau_scripts_tree(&scripts_dir)?;
-        Self::start_from_script_map(scripts, runtime, backend)
+        let catalogs: ModCatalogMap = Arc::new(Mutex::new(BTreeMap::new()));
+        let loc = runtime.get_ui_observation().locale;
+        if let Ok(cat) = load_mod_catalog(simoder_mods::RESERVED_BASE_MOD_ID, base_dir, &loc) {
+            catalogs.lock().insert(
+                simoder_mods::RESERVED_BASE_MOD_ID.to_string(),
+                (base_dir.to_path_buf(), loc, cat),
+            );
+        }
+        Self::start_inner(scripts, runtime, backend, catalogs)
     }
 
     /// Boot `Simoder-Base` from an explicit canonical map (`"init"`, `"services/ui-manager"`, ...).
@@ -274,13 +357,27 @@ impl BaseRuntimeHost {
         runtime: Arc<dyn UiStateHost>,
         backend: Arc<dyn ModsActionBackend>,
     ) -> Result<Self, String> {
+        Self::start_inner(
+            scripts,
+            runtime,
+            backend,
+            Arc::new(Mutex::new(BTreeMap::new())),
+        )
+    }
+
+    fn start_inner(
+        scripts: BTreeMap<String, String>,
+        runtime: Arc<dyn UiStateHost>,
+        backend: Arc<dyn ModsActionBackend>,
+        catalogs: ModCatalogMap,
+    ) -> Result<Self, String> {
         if !scripts.contains_key("init") {
             return Err("Simoder-Base script tree is missing 'init.luau'".into());
         }
 
         let lua = Lua::new();
         let _ = lua.set_memory_limit(BASE_MEMORY_LIMIT_BYTES);
-        install_private_host_table(&lua, runtime.clone(), backend)?;
+        install_private_host_table(&lua, runtime.clone(), backend.clone(), catalogs.clone())?;
 
         let loader = Arc::new(Mutex::new(ModuleLoaderState {
             scripts,
@@ -306,6 +403,8 @@ impl BaseRuntimeHost {
         Ok(Self {
             lua: Mutex::new(lua),
             runtime,
+            backend,
+            catalogs,
         })
     }
 
@@ -349,6 +448,73 @@ impl BaseRuntimeHost {
         entry_fn_name: &str,
     ) -> Result<(), String> {
         let lua = self.lua.lock();
+        let api = self.build_mod_api_table(&lua, mod_id, mod_id, generation)?;
+        let mod_table: Table = lua
+            .load(source)
+            .set_name(format!("@mod/{mod_id}"))
+            .eval()
+            .map_err(|e| format!("mod '{mod_id}' load error: {e}"))?;
+        let entry: Function = mod_table
+            .get(entry_fn_name)
+            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
+        entry
+            .call::<()>(api)
+            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
+    }
+
+    /// Load a multi-file Luau mod from `mod_dir/scripts` with scoped `require`, `locs/*.toon`,
+    /// and frozen mod facades (`ui`, `interfaces`, `windows`, `devTools`, `keybinds`, `i18n`, `game`).
+    pub fn run_sandboxed_mod_from_dir(
+        &self,
+        mod_id: &str,
+        mod_name: &str,
+        generation: u64,
+        mod_dir: &Path,
+        entry_key: &str,
+        entry_fn_name: &str,
+    ) -> Result<(), String> {
+        let scripts = read_luau_scripts_tree(&mod_dir.join("scripts"))?;
+        let loc = self.runtime.get_ui_observation().locale;
+        if let Ok(cat) = load_mod_catalog(mod_id, mod_dir, &loc) {
+            self.catalogs
+                .lock()
+                .insert(mod_id.to_string(), (mod_dir.to_path_buf(), loc, cat));
+        }
+
+        let lua = self.lua.lock();
+        let api = self.build_mod_api_table(&lua, mod_id, mod_name, generation)?;
+        let prev_require: Value = lua
+            .globals()
+            .get("require")
+            .map_err(|e| format!("missing base require: {e}"))?;
+        let mod_loader = Arc::new(Mutex::new(ModuleLoaderState {
+            scripts,
+            loaded: BTreeMap::new(),
+            loading: HashSet::new(),
+            stack: Vec::new(),
+        }));
+        install_require(&lua, mod_loader.clone())?;
+        let load_res = (|| -> Result<(), String> {
+            let mod_val = load_module(&lua, &mod_loader, entry_key)?;
+            let mod_table = into_table(mod_val)?;
+            let entry: Function = mod_table
+                .get(entry_fn_name)
+                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
+            entry
+                .call::<()>(api)
+                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
+        })();
+        let _ = lua.globals().set("require", prev_require);
+        load_res
+    }
+
+    fn build_mod_api_table(
+        &self,
+        lua: &Lua,
+        mod_id: &str,
+        mod_name: &str,
+        generation: u64,
+    ) -> Result<Table, String> {
         let exports: Table = lua
             .globals()
             .get("__simoder_base_exports")
@@ -356,15 +522,97 @@ impl BaseRuntimeHost {
         let services: Table = exports
             .get("services")
             .map_err(|e| format!("missing services: {e}"))?;
-        let ui_mgr: Table = services
-            .get("ui-manager")
-            .map_err(|e| format!("missing ui-manager: {e}"))?;
-        let for_mod: Function = ui_mgr
+
+        let for_mod_3 = |svc_name: &str| -> Result<Table, String> {
+            let svc: Table = services
+                .get(svc_name)
+                .map_err(|e| format!("missing {svc_name}: {e}"))?;
+            let f: Function = svc
+                .get("forMod")
+                .map_err(|e| format!("missing {svc_name}.forMod: {e}"))?;
+            f.call((mod_id, generation))
+                .map_err(|e| format!("{svc_name}.forMod failed: {e}"))
+        };
+        let for_mod_named = |svc_name: &str| -> Result<Table, String> {
+            let svc: Table = services
+                .get(svc_name)
+                .map_err(|e| format!("missing {svc_name}: {e}"))?;
+            let f: Function = svc
+                .get("forMod")
+                .map_err(|e| format!("missing {svc_name}.forMod: {e}"))?;
+            f.call((mod_id, mod_name, generation))
+                .map_err(|e| format!("{svc_name}.forMod failed: {e}"))
+        };
+
+        let mod_ui = for_mod_3("ui-manager")?;
+        let mod_windows = for_mod_3("window-manager")?;
+        let mod_interfaces = for_mod_named("mod-interfaces")?;
+        let mod_dev_tools = for_mod_named("dev-tools")?;
+
+        let i18n_svc: Table = services
+            .get("i18n")
+            .map_err(|e| format!("missing i18n: {e}"))?;
+        let i18n_for_mod: Function = i18n_svc
             .get("forMod")
-            .map_err(|e| format!("missing ui-manager.forMod: {e}"))?;
-        let mod_ui: Table = for_mod
-            .call((mod_id, generation))
-            .map_err(|e| format!("forMod failed: {e}"))?;
+            .map_err(|e| format!("missing i18n.forMod: {e}"))?;
+        let mod_i18n: Table = i18n_for_mod
+            .call(mod_id)
+            .map_err(|e| format!("i18n.forMod failed: {e}"))?;
+
+        let kb_api = lua.create_table().map_err(|e| e.to_string())?;
+        let kb_backend = self.backend.clone();
+        let kb_mod_id = mod_id.to_string();
+        let kb_svc: Table = services
+            .get("keybind-dispatcher")
+            .map_err(|e| format!("missing keybind-dispatcher: {e}"))?;
+        let kb_bind_fn: Function = kb_svc
+            .get("register")
+            .map_err(|e| format!("missing keybind-dispatcher.register: {e}"))?;
+        let kb_bind_key = lua
+            .create_registry_value(kb_bind_fn)
+            .map_err(|e| e.to_string())?;
+        kb_api
+            .set(
+                "register",
+                lua.create_function(move |lua, (spec, handler): (Table, Option<Function>)| {
+                    let action_id: String = spec.get("id")?;
+                    let title: String = spec.get("title")?;
+                    let description: String = spec.get("description").unwrap_or_default();
+                    let context_raw: String =
+                        spec.get("context").unwrap_or_else(|_| "global".to_string());
+                    let default_raw: Option<String> = spec.get("defaultKey").ok();
+                    let default_chord = match default_raw
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(raw) => Some(
+                            simoder_mods::KeyChord::parse(raw).map_err(mlua::Error::runtime)?,
+                        ),
+                        None => None,
+                    };
+                    let desc = simoder_mods::KeybindDescriptor {
+                        owner_mod_id: kb_mod_id.clone(),
+                        action_id: action_id.clone(),
+                        title,
+                        description,
+                        context: simoder_mods::KeybindContext::parse(&context_raw)
+                            .map_err(mlua::Error::runtime)?,
+                        default_chord,
+                    };
+                    let full_id = kb_backend
+                        .register_keybind(desc)
+                        .map_err(mlua::Error::runtime)?;
+                    if let Some(cb) = handler {
+                        let bind_fn: Function = lua.registry_value(&kb_bind_key)?;
+                        bind_fn.call::<()>((kb_mod_id.as_str(), action_id.as_str(), cb))?;
+                    }
+                    Ok(full_id)
+                })
+                .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        kb_api.set_readonly(true);
 
         let game_api = lua.create_table().map_err(|e| e.to_string())?;
         let rt_for_skip = self.runtime.clone();
@@ -383,32 +631,53 @@ impl BaseRuntimeHost {
 
         let api = lua.create_table().map_err(|e| e.to_string())?;
         api.set("ui", mod_ui).map_err(|e| e.to_string())?;
+        api.set("interfaces", mod_interfaces)
+            .map_err(|e| e.to_string())?;
+        api.set("windows", mod_windows).map_err(|e| e.to_string())?;
+        api.set("devTools", mod_dev_tools)
+            .map_err(|e| e.to_string())?;
+        api.set("keybinds", kb_api).map_err(|e| e.to_string())?;
+        api.set("i18n", mod_i18n).map_err(|e| e.to_string())?;
         api.set("game", game_api).map_err(|e| e.to_string())?;
         api.set_readonly(true);
-
-        let mod_table: Table = lua
-            .load(source)
-            .set_name(format!("@mod/{mod_id}"))
-            .eval()
-            .map_err(|e| format!("mod '{mod_id}' load error: {e}"))?;
-        let entry: Function = mod_table
-            .get(entry_fn_name)
-            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
-        entry
-            .call::<()>(api)
-            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
+        Ok(api)
     }
 
-    /// Revoke all UI patches and game-action flags owned by `mod_id`.
-    pub fn revoke_mod_in_base(&self, mod_id: &str) {
-        self.runtime.revoke_mod_game_actions(mod_id);
+    /// Invoke a registered Luau keybind callback for `(mod_id, action_id)`.
+    pub fn dispatch_keybind(&self, mod_id: &str, action_id: &str) -> bool {
         let lua = self.lua.lock();
         if let Ok(exports) = lua.globals().get::<Table>("__simoder_base_exports")
             && let Ok(services) = exports.get::<Table>("services")
-            && let Ok(ui_mgr) = services.get::<Table>("ui-manager")
-            && let Ok(revoke) = ui_mgr.get::<Function>("revokeMod")
+            && let Ok(disp) = services.get::<Table>("keybind-dispatcher")
+            && let Ok(f) = disp.get::<Function>("dispatch")
         {
-            let _ = revoke.call::<()>(mod_id);
+            return f.call::<bool>((mod_id, action_id)).unwrap_or(false);
+        }
+        false
+    }
+
+    /// Revoke all UI patches, windows, devTools, interfaces, keybinds, and game flags owned by `mod_id`.
+    pub fn revoke_mod_in_base(&self, mod_id: &str) {
+        self.runtime.revoke_mod_game_actions(mod_id);
+        self.runtime.close_mod_app_windows(mod_id);
+        self.catalogs.lock().remove(mod_id);
+        let lua = self.lua.lock();
+        if let Ok(exports) = lua.globals().get::<Table>("__simoder_base_exports")
+            && let Ok(services) = exports.get::<Table>("services")
+        {
+            for svc_name in [
+                "ui-manager",
+                "window-manager",
+                "dev-tools",
+                "mod-interfaces",
+                "keybind-dispatcher",
+            ] {
+                if let Ok(svc) = services.get::<Table>(svc_name)
+                    && let Ok(revoke) = svc.get::<Function>("revokeMod")
+                {
+                    let _ = revoke.call::<()>(mod_id);
+                }
+            }
         }
     }
 

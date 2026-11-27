@@ -29,6 +29,19 @@ struct AuthoringManifestDto {
     scripts: Option<ScriptsDto>,
     #[serde(default)]
     native: Option<NativeDto>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    localization: Option<LocalizationDto>,
+}
+
+#[allow(dead_code)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalizationDto {
+    #[serde(default)]
+    default: Option<String>,
+    #[serde(default)]
+    fallbacks: Vec<String>,
 }
 
 #[derive(Deserialize)]

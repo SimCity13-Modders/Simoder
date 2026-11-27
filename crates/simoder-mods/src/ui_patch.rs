@@ -11,8 +11,8 @@ use strum::{EnumString, IntoStaticStr, VariantArray};
 
 use crate::types::{ModError, is_valid_mod_id};
 
-const MAX_UI_NODE_DEPTH: usize = 12;
-const MAX_UI_NODES_PER_PATCH: usize = 256;
+const MAX_UI_NODE_DEPTH: usize = 16;
+const MAX_UI_NODES_PER_PATCH: usize = 1024;
 const MAX_UI_TEXT_LEN: usize = 4096;
 const MAX_UI_SELECT_OPTIONS: usize = 128;
 const MAX_UI_CLASS_NAME_LEN: usize = 256;
@@ -44,6 +44,8 @@ pub enum UiPatchOp {
     InsertAfter,
     /// Replace the target element/slot named by [`UiPatchDescriptor::target`]; concurrent writers record a conflict.
     ReplaceSlot,
+    /// Modify safe properties (`label`, `text`, `visible`, `disabled`, `badge`, `tooltip`, `className`) on an existing control/element.
+    ModifyProps,
 }
 
 impl UiPatchOp {
@@ -104,6 +106,20 @@ pub enum UiNodeKind {
     Progress,
     /// Interactive key-chord capture button emitting canonical chord strings.
     Keybind,
+    /// Non-blocking draggable/closable floating tool window in `ingame.hud`.
+    Window,
+    /// Collapsible HUD tool palette strip in `ingame.hud`.
+    HudDock,
+    /// Native-styled toolbar button inside a [`UiNodeKind::HudDock`].
+    ToolbarButton,
+    /// Safe validated icon rendered from game/mod resource URIs.
+    Icon,
+    /// Two-column navigation-drawer and content workspace layout.
+    SplitView,
+    /// Isolated component preview stage (`ShadowRoot` in AppWindow, direct container in EAWebKit).
+    PreviewStage,
+    /// Native SimCity declarative `.layout` subtree positioned via the two-pass `scrui` pin engine.
+    GameLayout,
 }
 
 impl UiNodeKind {
@@ -111,6 +127,44 @@ impl UiNodeKind {
     pub fn as_str(self) -> &'static str {
         self.into()
     }
+}
+
+/// Kind of stateful SimCity game drawable attached to a declarative [`UiNode`].
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    DeserializeFromStr,
+    EnumString,
+    IntoStaticStr,
+    VariantArray,
+)]
+#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDrawableKind {
+    /// CSS class-list drawable (`0..3` standard, `4..7` selected states).
+    Css,
+    /// Nine-slice drawable instantiating `pinTopLeft..pinCenter` subcomponents.
+    NineSlice,
+    /// Image URI drawable resolved from game `.package` assets.
+    Image,
+}
+
+/// Stateful 4- or 8-state SimCity drawable specification (`0=normal, 1=hover, 2=down, 3=disabled, 4..7=selected-*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiDrawable {
+    /// Drawable rendering strategy (`css`, `nine_slice`, `image`).
+    pub kind: UiDrawableKind,
+    /// Ordered state class names or image references (1..=8 entries).
+    pub states: Vec<String>,
+    /// Optional 9-slice border width in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_width: Option<u16>,
 }
 
 /// Option entry inside a [`UiNodeKind::Select`] dropdown node.
@@ -121,6 +175,20 @@ pub struct UiSelectOption {
     pub value: String,
     /// Human-readable option label rendered via `textContent`.
     pub label: String,
+}
+
+/// @summary Position a control relative to a named native game control.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiAnchor {
+    /// Numeric native `scrui` control identifier.
+    pub target: u32,
+    /// Placement relative to the target.
+    pub placement: String,
+    /// Horizontal gap in logical pixels.
+    pub gap: u16,
+    /// Vertical alignment relative to the target.
+    pub align: String,
 }
 
 /// Safe declarative UI node tree (zero raw HTML or inline JavaScript allowed).
@@ -156,6 +224,9 @@ pub struct UiNode {
     /// Optional current text/numeric/active-tab value for `input`, `select`, `slider`, `tabs`, or `progress`.
     #[serde(default)]
     pub value: Option<String>,
+    /// @summary Original game control reference used to render a compatible widget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Optional placeholder hint for [`UiNodeKind::Input`].
     #[serde(default)]
     pub placeholder: Option<String>,
@@ -171,6 +242,39 @@ pub struct UiNode {
     /// Optional space-separated native or utility CSS class names (`[A-Za-z0-9 _-]`, max 256 bytes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_name: Option<String>,
+    /// Optional hover tooltip text rendered via native `Rollover_TextBackground`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    /// Optional validated icon URI for [`UiNodeKind::Icon`] or [`UiNodeKind::ToolbarButton`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Whether a [`UiNodeKind::Window`] displays a close button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closable: Option<bool>,
+    /// Whether a [`UiNodeKind::Window`] can collapse to its title bar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimizable: Option<bool>,
+    /// Initial X coordinate in pixels for [`UiNodeKind::Window`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_x: Option<i64>,
+    /// Initial Y coordinate in pixels for [`UiNodeKind::Window`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_y: Option<i64>,
+    /// Optional width in pixels for [`UiNodeKind::Window`] or [`UiNodeKind::Icon`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<i64>,
+    /// Optional height in pixels for [`UiNodeKind::Window`] or [`UiNodeKind::Icon`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    /// Optional native-control anchor for this instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<UiAnchor>,
+    /// Optional visibility override used by [`UiPatchOp::ModifyProps`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// Optional 4- or 8-state native SimCity drawable (`css`, `nine_slice`, or `image`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawable: Option<UiDrawable>,
     /// Selectable entries for [`UiNodeKind::Select`].
     #[serde(default)]
     pub options: Vec<UiSelectOption>,
@@ -460,6 +564,7 @@ fn validate_patch_descriptor(patch: &mut UiPatchDescriptor) -> Result<(), ModErr
     Ok(())
 }
 
+/// @summary Validate UI node limits and native anchor parameters before dispatch.
 fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
     fn walk(node: &UiNode, depth: usize, count: &mut usize) -> Result<(), ModError> {
         if depth > MAX_UI_NODE_DEPTH {
@@ -481,6 +586,7 @@ fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
             &node.action,
             &node.tone,
             &node.value,
+            &node.source,
             &node.placeholder,
         ]
         .into_iter()
@@ -506,6 +612,16 @@ fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
                     "UI node className contains disallowed characters".into(),
                 ));
             }
+        }
+        if let Some(anchor) = &node.anchor
+            && (anchor.target == 0 || anchor.placement != "after" || anchor.align != "center" || anchor.gap > 256)
+        {
+            return Err(ModError::ManifestValidation("invalid native UI anchor".into()));
+        }
+        if node.kind == UiNodeKind::GameLayout && node.tone.as_deref() == Some("native")
+            && node.height.is_some_and(|height| !(1..=128).contains(&height))
+        {
+            return Err(ModError::ManifestValidation("invalid native UI height".into()));
         }
         if node.options.len() > MAX_UI_SELECT_OPTIONS {
             return Err(ModError::ManifestValidation(format!(
@@ -533,6 +649,41 @@ fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
                 "UI range step must be greater than zero".into(),
             ));
         }
+        if let Some(dr) = &node.drawable {
+            if dr.states.is_empty() || dr.states.len() > 8 {
+                return Err(ModError::ManifestValidation(
+                    "UI drawable states must contain 1..=8 entries".into(),
+                ));
+            }
+            for st in &dr.states {
+                if st.len() > 256 {
+                    return Err(ModError::ManifestValidation(
+                        "UI drawable state exceeds 256 bytes".into(),
+                    ));
+                }
+                if st.is_empty() {
+                    continue;
+                }
+                if st.contains("..") || st.contains("://") {
+                    return Err(ModError::ManifestValidation(
+                        "UI drawable state contains disallowed traversal or scheme".into(),
+                    ));
+                }
+                let valid = match dr.kind {
+                    UiDrawableKind::Css | UiDrawableKind::NineSlice => st
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_')),
+                    UiDrawableKind::Image => st
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')),
+                };
+                if !valid {
+                    return Err(ModError::ManifestValidation(
+                        "UI drawable state contains disallowed characters".into(),
+                    ));
+                }
+            }
+        }
         for child in &node.children {
             walk(child, depth + 1, count)?;
         }
@@ -540,4 +691,42 @@ fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
     }
     let mut count = 0;
     walk(root, 0, &mut count)
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    /// @summary Widget sources survive serialization and obey the normal UI text bound.
+    #[test]
+    fn native_widget_source_round_trip_and_validation() {
+        let mut node = UiNode { kind: UiNodeKind::Input, source: Some("0x3C432A3C#226152775".into()), value: Some("search".into()), ..UiNode::default() };
+        let decoded: UiNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+        assert_eq!(decoded.source, node.source);
+        assert_eq!(decoded.value, node.value);
+        assert!(validate_node_tree(&decoded).is_ok());
+        node.source = Some("x".repeat(MAX_UI_TEXT_LEN + 1));
+        assert!(validate_node_tree(&node).is_err());
+    }
+
+    /// @summary Native anchor and height survive the wire format and reject unsafe values.
+    #[test]
+    fn native_anchor_round_trip_and_validation() {
+        let mut node = UiNode {
+            kind: UiNodeKind::GameLayout,
+            tone: Some("native".into()),
+            height: Some(20),
+            anchor: Some(UiAnchor { target: 242330041, placement: "after".into(), gap: 8, align: "center".into() }),
+            ..UiNode::default()
+        };
+        let json = serde_json::to_string(&node).unwrap();
+        let decoded: UiNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.anchor, node.anchor);
+        assert!(validate_node_tree(&decoded).is_ok());
+        node.anchor.as_mut().unwrap().gap = 257;
+        assert!(validate_node_tree(&node).is_err());
+        node.anchor.as_mut().unwrap().gap = 8;
+        node.height = Some(0);
+        assert!(validate_node_tree(&node).is_err());
+    }
 }

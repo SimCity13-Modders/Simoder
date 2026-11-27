@@ -4,10 +4,11 @@ use std::sync::Arc;
 use rquickjs::{Context, Runtime};
 use simoder_d3d9::{
     BaseRuntimeHost, IntegratedSimoderRuntime, ModsActionBackend, NativeModCandidateState,
-    RuntimeOnlyModsBackend, UI_OBSERVE_PACKET_JSON, UI_PATCH_APPLICATOR_ES5, build_sync_packet,
-    parse_sync_reply,
+    RuntimeOnlyModsBackend, UI_OBSERVE_PACKET_JSON, build_sync_packet, parse_sync_reply,
 };
 use simoder_mods::{NativeModStatus, NativeModUiRecord, UiPatchEvent, UiViewObservation};
+
+const BASE_APPLICATOR_ES5: &str = include_str!("../../../../Simoder-Base/ui/applicator.js");
 
 fn simoder_base_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -403,9 +404,9 @@ fn es5_dom_applicator_executes_under_quickjs_and_emits_click_events() {
         "#;
         ctx.eval::<(), _>(dom_shim).expect("mock DOM setup");
 
-        let invoke_expr = format!("var __simoderApply = {UI_PATCH_APPLICATOR_ES5};");
+        let invoke_expr = format!("var __simoderApply = {BASE_APPLICATOR_ES5};");
         ctx.eval::<(), _>(invoke_expr.as_str())
-            .expect("UI_PATCH_APPLICATOR_ES5 must parse cleanly in strict ES5 QuickJS");
+            .expect("BASE_APPLICATOR_ES5 must parse cleanly in strict ES5 QuickJS");
 
         let obs_fn: rquickjs::Function = ctx.globals().get("__simoderApply").unwrap();
         let obs_raw: String = obs_fn.call((UI_OBSERVE_PACKET_JSON,)).unwrap();
@@ -662,7 +663,7 @@ fn base_hot_reload_swaps_scripts_and_applicator_and_rejects_broken_edits() {
         }
         let rel = entry.path().strip_prefix(&base_src).unwrap();
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !rel_str.starts_with("scripts/") && !rel_str.starts_with("ui/") && rel_str != "mod.toml" {
+        if !rel_str.starts_with("scripts/") && !rel_str.starts_with("ui/") && !rel_str.starts_with("locs/") && rel_str != "mod.toml" {
             continue;
         }
         let dst = tmp.path().join(rel);
@@ -832,7 +833,15 @@ fn jsx_runtime_emits_valid_ui_nodes_with_tailwind_and_native_classes_and_renders
                         }
                         return [];
                     },
-                    querySelector: function () { return null; }
+                    querySelector: function (sel) {
+                        var res = [];
+                        function walk(n) {
+                            if (sel === '.simoder-btn' && n.className && n.className.indexOf('simoder-btn') !== -1) res.push(n);
+                            for (var i = 0; i < n.children.length; i += 1) walk(n.children[i]);
+                        }
+                        walk(this);
+                        return res.length > 0 ? res[0] : null;
+                    }
                 };
                 Object.defineProperty(el, 'id', {
                     get: function () { return this._id; },
@@ -859,7 +868,7 @@ fn jsx_runtime_emits_valid_ui_nodes_with_tailwind_and_native_classes_and_renders
             var document = doc;
         "#;
         ctx.eval::<(), _>(dom_shim).unwrap();
-        let invoke_expr = format!("var __simoderApply = {UI_PATCH_APPLICATOR_ES5};");
+        let invoke_expr = format!("var __simoderApply = {BASE_APPLICATOR_ES5};");
         ctx.eval::<(), _>(invoke_expr.as_str()).unwrap();
         let apply_fn: rquickjs::Function = ctx.globals().get("__simoderApply").unwrap();
         let raw: String = apply_fn.call((sync_pkt.as_str(),)).unwrap();
@@ -965,7 +974,15 @@ fn es5_dom_applicator_captures_console_and_client_bridge_logs() {
                         return { style: {}, setAttribute: function () {}, appendChild: function () {}, className: "" };
                     },
                     createTextNode: function () { return {}; },
-                    querySelector: function () { return null; },
+                    querySelector: function (sel) {
+                        var res = [];
+                        function walk(n) {
+                            if (sel === '.simoder-btn' && n.className && n.className.indexOf('simoder-btn') !== -1) res.push(n);
+                            for (var i = 0; i < n.children.length; i += 1) walk(n.children[i]);
+                        }
+                        walk(this);
+                        return res.length > 0 ? res[0] : null;
+                    },
                     querySelectorAll: function () { return []; }
                 }
             };
@@ -974,7 +991,7 @@ fn es5_dom_applicator_captures_console_and_client_bridge_logs() {
         .unwrap();
 
         let fn_src = format!(
-            "var __apply = {UI_PATCH_APPLICATOR_ES5}; __apply({});",
+            "var __apply = {BASE_APPLICATOR_ES5}; __apply({});",
             serde_json::to_string(&build_sync_packet(1, &[]).unwrap()).unwrap()
         );
         let _: String = ctx.eval(fn_src).unwrap();
@@ -1108,4 +1125,244 @@ fn sandboxed_luau_mod_can_toggle_and_revoke_skip_intro() {
 
     host.revoke_mod_in_base("simoder.skip_intro");
     assert!(!runtime.skip_intro_requested());
+}
+
+#[test]
+fn icon_button_cva_window_controls_carousel_and_hub_animation_sync() {
+    let jsx_src = std::fs::read_to_string(simoder_base_dir().join("ui/jsx-runtime.js"))
+        .expect("Simoder-Base/ui/jsx-runtime.js must exist");
+    let stripped = jsx_src.replace("\nexport ", "\n").replace("export ", "");
+
+    let rt = Runtime::new().unwrap();
+    let ctx = Context::full(&rt).unwrap();
+    let node_json: String = ctx.with(|ctx| {
+        let script = format!(
+            r#"
+            const __jsxRt = (function () {{
+                {stripped}
+                return {{ jsx, cx, cva, Icons, Animations, Panel, IconButton, MinimizeButton, WindowControls, PaginationDots, Carousel, Text }};
+            }})();
+            const {{ jsx, cx, cva, Icons, Animations, Panel, IconButton, MinimizeButton, WindowControls, PaginationDots, Carousel, Text }} = __jsxRt;
+
+            if (cx("a", {{ b: true, c: false }}) !== "a b") throw new Error("cx failed");
+            const pill = cva("base", {{ variants: {{ size: {{ sm: "s", md: "m" }} }}, defaultVariants: {{ size: "md" }} }});
+            if (pill({{ size: "sm" }}) !== "base s") throw new Error("cva failed");
+
+            const tree = jsx(Panel, {{
+                id: "hub_demo",
+                className: Animations.Fade,
+                children: [
+                    jsx(WindowControls, {{ id: "win_ctrls", minimizable: true, closable: true }}),
+                    jsx(IconButton, {{ id: "round_set", icon: Icons.Settings, shape: "round", size: "lg", action: "open_set", tooltip: "Settings" }}),
+                    jsx(MinimizeButton, {{ id: "min_btn", action: "min_me" }}),
+                    jsx(Carousel, {{ id: "demo_car", dotsId: "demo_dots", activeIndex: 1, action: "pick_slide", slides: [jsx(Text, {{ text: "S1" }}), jsx(Text, {{ text: "S2" }})] }}),
+                ],
+            }});
+            JSON.stringify(tree);
+            "#
+        );
+        ctx.eval::<String, _>(script.as_str()).unwrap()
+    });
+
+    let node: simoder_mods::UiNode =
+        serde_json::from_str(&node_json).expect("New JSX primitives must deserialize into UiNode");
+    let mut registry = simoder_mods::UiPatchRegistry::new();
+    registry
+        .register_patch(simoder_mods::UiPatchDescriptor {
+            patch_id: "jsx.ext.controls".into(),
+            owner_mod_id: "jsx.ext".into(),
+            owner_generation: 1,
+            view: "main.menu".into(),
+            slot: "menu.actions".into(),
+            op: simoder_mods::UiPatchOp::Append,
+            target: None,
+            priority: 10,
+            node,
+        })
+        .expect("Extended JSX UiNode must pass simoder-mods validation");
+    let (rev, composed, _) = registry.composed_patches_for_view("main.menu");
+    let sync_pkt = build_sync_packet(rev, &composed).unwrap();
+
+    let dom_rt = Runtime::new().unwrap();
+    let dom_ctx = Context::full(&dom_rt).unwrap();
+    dom_ctx.with(|ctx| {
+        let dom_shim = r#"
+            var __nodesById = {};
+            function makeEl(tag) {
+                var el = {
+                    tagName: String(tag).toUpperCase(),
+                    _id: '',
+                    className: '',
+                    textContent: '',
+                    style: {},
+                    attrs: {},
+                    children: [],
+                    childNodes: [],
+                    parentNode: null,
+                    setAttribute: function (k, v) { this.attrs[k] = String(v); },
+                    getAttribute: function (k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; },
+                    appendChild: function (c) { c.parentNode = this; this.children.push(c); this.childNodes.push(c); return c; },
+                    removeChild: function (c) {
+                        var idx = this.children.indexOf(c);
+                        if (idx !== -1) { this.children.splice(idx, 1); this.childNodes.splice(idx, 1); }
+                        c.parentNode = null;
+                    },
+                    querySelectorAll: function (sel) {
+                        var res = [];
+                        function walk(n) {
+                            if (sel === '[data-simoder-slot]' && n.attrs && n.attrs['data-simoder-slot']) res.push(n);
+                            for (var i = 0; i < n.children.length; i += 1) walk(n.children[i]);
+                        }
+                        walk(this);
+                        return res;
+                    },
+                    querySelector: function (sel) {
+                        var res = [];
+                        function walk(n) {
+                            if (sel === '.simoder-btn' && n.className && n.className.indexOf('simoder-btn') !== -1) res.push(n);
+                            for (var i = 0; i < n.children.length; i += 1) walk(n.children[i]);
+                        }
+                        walk(this);
+                        return res.length > 0 ? res[0] : null;
+                    }
+                };
+                Object.defineProperty(el, 'id', {
+                    get: function () { return this._id; },
+                    set: function (v) { this._id = String(v); if (v) __nodesById[this._id] = this; }
+                });
+                return el;
+            }
+            var doc = {
+                head: makeEl('head'),
+                body: makeEl('body'),
+                documentElement: { clientWidth: 1280, clientHeight: 720 },
+                createElement: function (t) { return makeEl(t); },
+                getElementById: function (id) { return __nodesById[id] || null; },
+                querySelectorAll: function (sel) { return doc.body.querySelectorAll(sel); }
+            };
+            var window = {
+                document: doc,
+                innerWidth: 1280,
+                innerHeight: 720,
+                __simoderMockPhase: "main.menu",
+                scrui: {
+                    cAnimation: function () {},
+                    gUIManager: { mLocaleManager: { mLocaleCode: "en-us" } }
+                }
+            };
+            window.scrui.cAnimation.prototype = { Update: function () {}, JumpToTime: function () {} };
+            var document = doc;
+        "#;
+        ctx.eval::<(), _>(dom_shim).unwrap();
+        let invoke_expr = format!("var __simoderApply = {BASE_APPLICATOR_ES5};");
+        ctx.eval::<(), _>(invoke_expr.as_str()).unwrap();
+        let apply_fn: rquickjs::Function = ctx.globals().get("__simoderApply").unwrap();
+        let raw: String = apply_fn.call((sync_pkt.as_str(),)).unwrap();
+        let reply = parse_sync_reply(&raw).unwrap();
+        assert!(reply.ok);
+
+        ctx.eval::<(), _>(
+            r#"
+            if (!window.scrui.cAnimation.prototype.__simoderHubAnimWrapped) {
+                throw new Error("cAnimation hook should be installed when entering main.menu");
+            }
+            var p = document.getElementById('simoder-patch-jsx.ext.controls');
+            if (!p) throw new Error('missing jsx.ext.controls');
+            var roundBtn = p.children[1];
+            if (roundBtn.className.indexOf('simoder-icon-btn-round') === -1 || roundBtn.style.width !== '28px') {
+                throw new Error('round IconButton lg mismatch: ' + roundBtn.className + ' w=' + roundBtn.style.width);
+            }
+            roundBtn.onclick();
+            var dotsWrap = p.children[3].children[1];
+            if (!dotsWrap || dotsWrap.children.length !== 2) throw new Error('missing pagination dots');
+            if (dotsWrap.children[1].className.indexOf('simoder-dot-btn-active') === -1) throw new Error('dot 1 should be active');
+            dotsWrap.children[0].onclick();
+            "#,
+        )
+        .unwrap();
+
+        let ev_raw: String = apply_fn.call((sync_pkt.as_str(),)).unwrap();
+        let ev_reply = parse_sync_reply(&ev_raw).unwrap();
+        assert_eq!(ev_reply.events.len(), 2);
+        assert_eq!(ev_reply.events[0].action, "open_set");
+        assert_eq!(ev_reply.events[1].action, "pick_slide");
+        assert_eq!(ev_reply.events[1].value.as_deref(), Some("0"));
+
+        // Verify cloned Main Menu MODS button preserves native cursor and applies hover GROW transform.
+        ctx.eval::<(), _>(
+            r#"
+            var hubWrap = makeEl('div');
+            var playEl = makeEl('div');
+            playEl.className = 'cButton cButtonNormal';
+            playEl.style = { left: '0px', top: '120px', width: '240px', height: '48px' };
+            playEl.getBoundingClientRect = function () { return { left: 100, top: 200, right: 340, bottom: 248, width: 240, height: 48 }; };
+            var playTxt = makeEl('span');
+            playTxt.textContent = 'PLAY';
+            playEl.appendChild(playTxt);
+            hubWrap.appendChild(playEl);
+            doc.body.appendChild(hubWrap);
+            playEl.cloneNode = function () {
+                var c = makeEl('div');
+                c.className = this.className;
+                var sp = makeEl('span');
+                sp.textContent = 'PLAY';
+                c.appendChild(sp);
+                return c;
+            };
+            var playCtrl = {
+                mControlID: 237051648,
+                mIsVisible: true,
+                mLeft: 0,
+                mTop: 120,
+                mWidth: 240,
+                mHeight: 48,
+                mRootElement: playEl,
+                mStyleList: ['cButtonNormal', 'cButtonRollover', 'cButtonDown', 'cButtonDisabled']
+            };
+            window.scrui.gUIManager.FindControlByID = function (id) {
+                return id === 237051648 ? playCtrl : null;
+            };
+            "#,
+        )
+        .unwrap();
+
+        let hub_patch = simoder_mods::UiPatchDescriptor {
+            patch_id: "hub.mods.btn".into(),
+            owner_mod_id: "hub.mods".into(),
+            owner_generation: 1,
+            view: "main.menu".into(),
+            slot: "menu.actions".into(),
+            op: simoder_mods::UiPatchOp::Append,
+            target: None,
+            priority: 100,
+            node: simoder_mods::UiNode {
+                kind: simoder_mods::UiNodeKind::Button,
+                id: Some("mods_trigger_btn".into()),
+                label: Some("MODS".into()),
+                action: Some("open_mods".into()),
+                ..Default::default()
+            },
+        };
+        let hub_pkt = build_sync_packet(rev + 1, &[hub_patch]).unwrap();
+        let hub_raw: String = apply_fn.call((hub_pkt.as_str(),)).unwrap();
+        let hub_reply = parse_sync_reply(&hub_raw).unwrap();
+        assert!(hub_reply.ok);
+
+        ctx.eval::<(), _>(
+            r#"
+            var cloned = document.getElementById('simoder-hub-vanilla-mods');
+            if (!cloned) throw new Error('missing cloned hub mods button');
+            if (cloned.style.cursor === 'pointer') throw new Error('cloned hub button must not override cursor to pointer');
+            cloned.onmouseover();
+            if (!cloned.style.webkitTransform || cloned.style.webkitTransform.indexOf('scale(') !== 0) {
+                throw new Error('expected hover grow scale transform, got: ' + cloned.style.webkitTransform);
+            }
+            cloned.onmouseout({});
+            if (cloned.style.webkitTransform !== '') {
+                throw new Error('expected transform cleared on mouseout, got: ' + cloned.style.webkitTransform);
+            }
+            "#,
+        )
+        .unwrap();
+    });
 }
