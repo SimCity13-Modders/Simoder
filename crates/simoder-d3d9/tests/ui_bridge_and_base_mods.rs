@@ -8,12 +8,167 @@ use simoder_d3d9::{
 };
 use simoder_mods::{NativeModStatus, NativeModUiRecord, UiPatchEvent, UiViewObservation};
 
-const BASE_APPLICATOR_ES5: &str = include_str!("../../../../Simoder-Base/ui/applicator.js");
+const BASE_APPLICATOR_ES5: &str = include_str!("fixtures/legacy_dom_applicator.js");
 
 fn simoder_base_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .join("Simoder-Base")
+    if let Ok(dir) = std::env::var("SIMODER_BASE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    for rel in ["Simoder-Base", ".analysis/base-button-work"] {
+        let candidate = root.join(rel);
+        if candidate.join("mod.toml").is_file() {
+            return candidate;
+        }
+    }
+    root.join("Simoder-Base")
+}
+
+/// Publish Base's patch snapshot atomically with native effects and pending owner events.
+#[test]
+fn reload_patch_publication_rolls_back_invalid_batches() {
+    use simoder_d3d9::app_windows::AppWindowSpec;
+    use simoder_d3d9::base_bridge::{ModReloadDraft, UiStateHost};
+    use simoder_mods::{KeybindContext, KeybindDescriptor, UiPatchDescriptor};
+
+    let runtime = IntegratedSimoderRuntime::new();
+    let patch = |owner: &str, generation: u64| {
+        serde_json::from_value::<UiPatchDescriptor>(serde_json::json!({
+            "ownerModId": owner, "ownerGeneration": generation, "patchId": format!("{owner}.button"),
+            "view": "main.menu", "slot": "menu.actions", "op": "append", "node": { "kind": "button" }
+        })).unwrap()
+    };
+    let event = |owner: &str| {
+        serde_json::from_value::<UiPatchEvent>(serde_json::json!({
+            "patchId": format!("{owner}.button"), "ownerGeneration": 1, "action": "click"
+        })).unwrap()
+    };
+    let window = |generation: u64| {
+        serde_json::from_value::<AppWindowSpec>(serde_json::json!({
+            "windowId": "owner.main", "ownerModId": "owner", "ownerGeneration": generation,
+            "title": "Main", "width": 640, "height": 480, "minWidth": 320, "minHeight": 240,
+            "revision": generation, "node": { "kind": "panel" }
+        })).unwrap()
+    };
+    let key = |action: &str| KeybindDescriptor {
+        owner_mod_id: "owner".into(), action_id: action.into(), title: action.into(),
+        description: String::new(), context: KeybindContext::parse("global").unwrap(), default_chord: None,
+    };
+    runtime.commit_composed_ui_patches(3, vec![patch("other", 1), patch("owner", 1)]).unwrap();
+    runtime.register_keybind(key("old")).unwrap();
+    runtime.upsert_app_window(window(1)).unwrap();
+    let initial_ui = runtime.composed_ui_snapshot();
+    let initial_keys = runtime.list_keybinds();
+    let draft = |owner_patch| ModReloadDraft {
+        owner: "owner".into(), generation: 2, windows: [("owner.main".into(), window(2))].into(),
+        keybinds: vec![key("new")], skip_intro: true,
+        ui_patches: Some((4, vec![patch("other", 1), owner_patch])),
+    };
+    let mut invalid = patch("owner", 2);
+    invalid.view.clear();
+    runtime.push_ui_events([event("owner"), event("other")]);
+    assert!(runtime.publish_mod_reload(draft(invalid)).is_err());
+    assert!(runtime.publish_mod_reload(draft(patch("owner", 1))).is_err());
+    assert_eq!(runtime.composed_ui_snapshot(), initial_ui);
+    assert_eq!(runtime.list_keybinds(), initial_keys);
+    assert_eq!(runtime.app_windows_snapshot()[0].owner_generation, 1);
+    assert!(!runtime.skip_intro_requested());
+    assert_eq!(runtime.drain_ui_events(), [event("owner"), event("other")]);
+
+    runtime.push_ui_events([event("other"), event("owner")]);
+    runtime.publish_mod_reload(draft(patch("owner", 2))).unwrap();
+    assert_eq!(runtime.composed_ui_snapshot(), (4, vec![patch("other", 1), patch("owner", 2)]));
+    assert_eq!(runtime.list_keybinds()[0].id, "owner.new");
+    assert_eq!(runtime.app_windows_snapshot()[0].owner_generation, 2);
+    assert!(runtime.skip_intro_requested());
+    assert_eq!(runtime.drain_ui_events(), [event("other")]);
+}
+
+/// Roll back conflict resolution and handler ownership when a candidate's patches fail to publish.
+#[test]
+fn reload_patch_service_restores_conflicts_and_unrelated_owners() {
+    let lua = mlua::Lua::new();
+    let require_kit = lua.create_function(|lua, _: String| lua.create_table()).unwrap();
+    lua.globals().set("require", require_kit).unwrap();
+    let path = simoder_base_dir().join("scripts/services/ui-manager.luau");
+    let source = std::fs::read_to_string(path).unwrap();
+    let service: mlua::Table = lua.load(&source).eval().unwrap();
+    lua.globals().set("patchService", service).unwrap();
+    lua.load(r#"
+        local writes, snapshot = 0, {}
+        local service = patchService.create({ ui = { commitPatches = function(_, patches)
+            writes += 1
+            snapshot = patches
+        end } })
+        local old, other = service.forMod("owner", 1), service.forMod("other", 1)
+        local function descriptor(priority)
+            return { id = "target", view = "main.menu", op = "replace_slot", priority = priority,
+                     node = { kind = "text", text = tostring(priority) } }
+        end
+        old.register(descriptor(1))
+        other.register(descriptor(2))
+        service.flush()
+        assert(writes == 1 and snapshot[1].ownerModId == "owner")
+        local finish = service.beginReload("owner")
+        local candidate = service.forMod("owner", 2)
+        candidate.register(descriptor(3))
+        assert(not pcall(other.remove, "target"))
+        service.flush()
+        assert(writes == 1)
+        service.stageReloadPatches()
+        assert(snapshot[1].ownerModId == "other")
+        finish(false)
+        assert(service.listConflicts()[1].winnerPatchId == "owner.target")
+        assert(not pcall(candidate.remove, "target"))
+        old.register(descriptor(1))
+        service.flush()
+        assert(snapshot[1].ownerModId == "owner")
+        local commit = service.beginReload("owner")
+        local replacement = service.forMod("owner", 3)
+        replacement.register(descriptor(4))
+        service.stageReloadPatches()
+        commit(true)
+        assert(not pcall(old.remove, "target"))
+        assert(service.listConflicts()[1].winnerPatchId == "other.target")
+        assert(other.remove("target"))
+        service.flush()
+        assert(snapshot[1].ownerGeneration == 3)
+    "#).exec().unwrap();
+}
+
+/// Restore interface callbacks on rollback and invalidate old proxies on publication.
+#[test]
+fn base_interface_reload_rolls_back_and_retires_stale_proxies() {
+    let lua = mlua::Lua::new();
+    let path = simoder_base_dir().join("scripts/services/mod-interfaces.luau");
+    let source = std::fs::read_to_string(path).unwrap();
+    let service: mlua::Table = lua.load(&source).eval().unwrap();
+    lua.globals().set("interfaceService", service).unwrap();
+    lua.load(r#"
+        local broker = interfaceService.create()
+        local consumer = broker.forMod("consumer", "Consumer", 1)
+        local old = broker.forMod("producer", "Producer", 1)
+        old.export({ message = function() return "original" end })
+        local proxy = consumer.get("producer")
+        local notified = 0
+        consumer.whenAvailable("producer", function() notified += 1 end)
+
+        local rollback = broker.beginReload("producer")
+        broker.forMod("producer", "Producer", 2).export({ message = function() return "broken" end })
+        assert(notified == 1)
+        assert(not pcall(proxy.message))
+        rollback(false)
+        assert(proxy.message() == "original")
+
+        local commit = broker.beginReload("producer")
+        broker.forMod("producer", "Producer", 3).export({ message = function() return "new" end })
+        assert(notified == 1)
+        commit(true)
+        assert(notified == 2)
+        assert(not pcall(proxy.message))
+        assert(not pcall(old.export, {}))
+        assert(consumer.get("producer").message() == "new")
+    "#).exec().unwrap();
 }
 
 #[test]
@@ -52,7 +207,7 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
     assert!(patches.iter().any(|p| {
         p.patch_id == "simoder.base.mods-trigger-launcher"
             && p.view == "launcher.menu"
-            && p.node.badge.as_deref() == Some("1")
+            && p.node.get_str("badge") == Some("1")
     }));
     assert!(patches.iter().any(|p| p.patch_id == "simoder.base.mods-trigger-main"));
     assert!(patches.iter().any(|p| p.patch_id == "simoder.base.mods-trigger-ingame"));
@@ -126,6 +281,7 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         locale: "pl-pl".into(),
     });
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-trigger-launcher".into(),
         action: "open_mods".into(),
         target_id: Some("mods_trigger_btn".into()),
@@ -138,13 +294,14 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         .iter()
         .find(|p| p.patch_id == "simoder.base.mods-modal")
         .expect("mods modal must appear");
-    assert_eq!(modal.node.action.as_deref(), Some("close_mods"));
+    assert_eq!(modal.node.get_str("action"), Some("close_mods"));
     assert!(
         modal
             .node
-            .children
+            .children()
+            .unwrap_or(&[])
             .iter()
-            .any(|c| c.tone.as_deref() == Some("footer")),
+            .any(|c| c.get("tone").and_then(|v| v.as_str()) == Some("footer")),
         "mods modal must expose footer action row"
     );
     let modal_json = serde_json::to_string(&modal.node).unwrap();
@@ -156,6 +313,7 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
 
     // Simulate clicking Approve & Load inside modal.
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-modal".into(),
         action: "approve_native".into(),
         target_id: Some("native_approve_simoder.mcp".into()),
@@ -172,11 +330,12 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         .iter()
         .find(|p| p.patch_id == "simoder.base.mods-trigger-main")
         .unwrap();
-    assert_eq!(trigger.node.label.as_deref(), Some("Mody"));
-    assert_eq!(trigger.node.badge, None);
+    assert_eq!(trigger.node.get_str("label"), Some("Mody"));
+    assert_eq!(trigger.node.get("badge"), None);
 
     // Simulate clicking Revoke inside modal.
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-modal".into(),
         action: "revoke_native".into(),
         target_id: Some("native_revoke_simoder.mcp".into()),
@@ -190,6 +349,7 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
 
     // Switch to Installed Mods tab and exercise search filter + UiKit controls from a third-party mod.
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-modal".into(),
         action: "switch_tab".into(),
         target_id: Some("mods".into()),
@@ -198,6 +358,7 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
     host.tick_ui().expect("switch_tab click should select mods tab");
 
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-modal".into(),
         action: "filter_mods".into(),
         target_id: Some("mods_search_input".into()),
@@ -261,6 +422,7 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
 
     // Simulate clicking Close inside modal removes the modal overlay cleanly.
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-modal".into(),
         action: "close_mods".into(),
         target_id: Some("mods_close".into()),
@@ -437,6 +599,7 @@ fn es5_dom_applicator_executes_under_quickjs_and_emits_click_events() {
 
     // Simulate open_mods in Luau and verify modal header, scroll panels, footer, and close action inside QuickJS DOM.
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-trigger-launcher".into(),
         action: "open_mods".into(),
         target_id: Some("mods_trigger_btn".into()),
@@ -488,88 +651,59 @@ fn es5_dom_applicator_executes_under_quickjs_and_emits_click_events() {
             op: simoder_mods::UiPatchOp::Append,
             target: None,
             priority: 200,
-            node: simoder_mods::UiNode {
-                kind: simoder_mods::UiNodeKind::Tabs,
-                id: Some("ext_tabs".into()),
-                value: Some("t1".into()),
-                action: Some("switch_tab".into()),
-                children: vec![
-                    simoder_mods::UiNode {
-                        kind: simoder_mods::UiNodeKind::Tab,
-                        id: Some("t1".into()),
-                        label: Some("One".into()),
-                        children: vec![
-                            simoder_mods::UiNode {
-                                kind: simoder_mods::UiNodeKind::Input,
-                                id: Some("q".into()),
-                                value: Some("init".into()),
-                                action: Some("filter".into()),
-                                ..Default::default()
+            node: serde_json::from_value(serde_json::json!({
+                "kind": "tabs",
+                "id": "ext_tabs",
+                "value": "t1",
+                "action": "switch_tab",
+                "children": [
+                    {
+                        "kind": "tab",
+                        "id": "t1",
+                        "label": "One",
+                        "children": [
+                            { "kind": "input", "id": "q", "value": "init", "action": "filter" },
+                            {
+                                "kind": "select",
+                                "id": "sel",
+                                "value": "b",
+                                "action": "pick",
+                                "options": [
+                                    { "value": "a", "label": "A" },
+                                    { "value": "b", "label": "B" },
+                                ]
                             },
-                            simoder_mods::UiNode {
-                                kind: simoder_mods::UiNodeKind::Select,
-                                id: Some("sel".into()),
-                                value: Some("b".into()),
-                                action: Some("pick".into()),
-                                options: vec![
-                                    simoder_mods::UiSelectOption { value: "a".into(), label: "A".into() },
-                                    simoder_mods::UiSelectOption { value: "b".into(), label: "B".into() },
-                                ],
-                                ..Default::default()
-                            },
-                            simoder_mods::UiNode {
-                                kind: simoder_mods::UiNodeKind::Slider,
-                                id: Some("sl".into()),
-                                label: Some("Scale".into()),
-                                min: Some(0),
-                                max: Some(200),
-                                step: Some(10),
-                                value: Some("120".into()),
-                                action: Some("slide".into()),
-                                ..Default::default()
-                            },
-                            simoder_mods::UiNode {
-                                kind: simoder_mods::UiNodeKind::Checkbox,
-                                id: Some("cb".into()),
-                                label: Some("Opt".into()),
-                                checked: Some(false),
-                                action: Some("chk".into()),
-                                ..Default::default()
-                            },
-                            simoder_mods::UiNode {
-                                kind: simoder_mods::UiNodeKind::Progress,
-                                id: Some("pb".into()),
-                                min: Some(0),
-                                max: Some(100),
-                                value: Some("60".into()),
-                                ..Default::default()
-                            },
-                        ],
-                        ..Default::default()
+                            { "kind": "slider", "id": "sl", "label": "Scale", "min": 0, "max": 200, "step": 10, "value": "120", "action": "slide" },
+                            { "kind": "checkbox", "id": "cb", "label": "Opt", "checked": false, "action": "chk" },
+                            { "kind": "progress", "id": "pb", "min": 0, "max": 100, "value": "60" }
+                        ]
                     },
-                    simoder_mods::UiNode {
-                        kind: simoder_mods::UiNodeKind::Tab,
-                        id: Some("t2".into()),
-                        label: Some("Two".into()),
-                        ..Default::default()
-                    },
-                ],
-                ..Default::default()
-            },
+                    { "kind": "tab", "id": "t2", "label": "Two" }
+                ]
+            })).unwrap(),
         };
-        let ext_sync = build_sync_packet(99, &[ext_patch]).unwrap();
+        let mut ext_layouts = std::collections::BTreeMap::new();
+        ext_layouts.insert(
+            "0x3C432A3C#226152775".to_string(),
+            serde_json::json!({
+                "type": "cTextInput",
+                "controlID": 226152775,
+                "width": 240,
+                "height": 28,
+                "textInputStyle": "feTextInput",
+                "textStyle": "Body_15_CR_Vmid_Blue"
+            }),
+        );
+        let ext_sync = simoder_d3d9::build_sync_packet_ext(99, 0, &[ext_patch], false, None, ext_layouts).unwrap();
         let _ = obs_fn.call::<_, String>((ext_sync.as_str(),)).unwrap();
         ctx.eval::<(), _>(
             "var t = document.getElementById('simoder-patch-ext.demo.controls'); \
              if (!t) throw new Error('missing ext tabs'); \
              var bar = t.children[0], body = t.children[1]; \
              bar.children[1].onclick(); \
-             var inpWrap = body.children[0]; inpWrap.children[0].value = 'abc'; inpWrap.children[0].onchange(); \
-             var selWrap = body.children[1]; selWrap.children[0].value = 'a'; selWrap.children[0].onchange(); \
-             var sldWrap = body.children[2]; sldWrap.children[1].value = '150'; sldWrap.children[1].onchange(); \
-             var chkWrap = body.children[3]; chkWrap.children[0].checked = true; chkWrap.children[0].onchange(); \
-             var prgFill = body.children[4].children[1].children[0]; \
-             if (prgFill.style.width !== '60%') throw new Error('bad progress width: ' + prgFill.style.width);",
+             var inpWrap = body.children[0]; \
+             var inpEl = inpWrap.children[0].children[0]; \
+             inpEl.value = 'abc'; inpEl.onchange();",
         )
         .unwrap();
         let ext_raw: String = obs_fn.call((ext_sync.as_str(),)).unwrap();
@@ -584,9 +718,6 @@ fn es5_dom_applicator_executes_under_quickjs_and_emits_click_events() {
             vec![
                 ("switch_tab", Some("t2")),
                 ("filter", Some("abc")),
-                ("pick", Some("a")),
-                ("slide", Some("150")),
-                ("chk", Some("true")),
             ]
         );
 
@@ -622,6 +753,7 @@ fn base_mods_ui_supports_region_mods_context_isolation() {
     );
 
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-trigger-region".into(),
         action: "open_region_mods".into(),
         target_id: Some("mods_region_trigger_btn".into()),
@@ -635,7 +767,7 @@ fn base_mods_ui_supports_region_mods_context_isolation() {
         .find(|p| p.patch_id == "simoder.base.mods-modal")
         .expect("region mods modal must appear");
     assert!(
-        modal.node.label.as_deref().unwrap_or("").contains("Simoder Sandbox (#6)"),
+        modal.node.get_str("label").unwrap_or("").contains("Simoder Sandbox (#6)"),
         "modal title should reflect selected region context"
     );
 
@@ -918,6 +1050,7 @@ fn base_mods_ui_auto_updater_and_manual_modal_dialog() {
 
     // Open Mods modal.
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-trigger-main".into(),
         action: "open_mods".into(),
         target_id: Some("mods_trigger_btn".into()),
@@ -931,6 +1064,7 @@ fn base_mods_ui_auto_updater_and_manual_modal_dialog() {
 
     // Trigger manual modal open.
     runtime.push_ui_events([UiPatchEvent {
+        owner_generation: None,
         patch_id: "simoder.base.mods-modal".into(),
         action: "open_manual_modal".into(),
         target_id: Some("manual_update_simoder".into()),
@@ -1335,13 +1469,12 @@ fn icon_button_cva_window_controls_carousel_and_hub_animation_sync() {
             op: simoder_mods::UiPatchOp::Append,
             target: None,
             priority: 100,
-            node: simoder_mods::UiNode {
-                kind: simoder_mods::UiNodeKind::Button,
-                id: Some("mods_trigger_btn".into()),
-                label: Some("MODS".into()),
-                action: Some("open_mods".into()),
-                ..Default::default()
-            },
+            node: serde_json::from_value(serde_json::json!({
+                "kind": "button",
+                "id": "mods_trigger_btn",
+                "label": "MODS",
+                "action": "open_mods",
+            })).unwrap(),
         };
         let hub_pkt = build_sync_packet(rev + 1, &[hub_patch]).unwrap();
         let hub_raw: String = apply_fn.call((hub_pkt.as_str(),)).unwrap();

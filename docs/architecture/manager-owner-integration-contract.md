@@ -64,8 +64,8 @@ unknown security-relevant version/fields and path aliases fail closed. A digest
 establishes content equality, not authenticity of the compiler, consent or owner.
 For source-authored mods, retain the source-to-output preparation provenance;
 the mutually mutable local cache descriptor and output hash are insufficient.
-Use existing parsers/hashing/compilation paths with a captured-input adapter,
-not a parallel build tool or a bundled TypeScript compiler.
+Use the shared TypeScript compiler and captured-input path for TS generations;
+do not introduce a second independent compiler pipeline.
 
 Capture must prevent traversal/reparse-point escape and mixed snapshots: resolve
 relative inventory entries under the intended root, retain appropriate source

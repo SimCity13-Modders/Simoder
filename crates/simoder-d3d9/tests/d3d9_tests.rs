@@ -556,3 +556,210 @@ fn region_mods_matrix_resolves_region_on_global_off_and_region_off_global_on() {
     assert_eq!(region_a_res[0].owner, "dawid.region-only");
     assert_eq!(region_a_res[0].bytes, b"region-only-bytes");
 }
+
+#[test]
+fn app_window_applicator_preserves_split_view_width_and_renders_native_fallbacks() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+    let app_js = include_str!("fixtures/legacy_dom_applicator.js");
+
+    ctx.with(|ctx| {
+        let setup = r#"
+            var window = globalThis;
+            window.__simoderMockPhase = "app.window";
+            window.__notifiedCount = 0;
+            window.__simoderNotifyEvent = function () { window.__notifiedCount += 1; };
+            function makeEl(tag) {
+                var el = {
+                    tagName: String(tag || "div").toUpperCase(),
+                    nodeType: 1,
+                    id: "",
+                    className: "",
+                    style: {},
+                    attrs: {},
+                    children: [],
+                    childNodes: [],
+                    parentNode: null,
+                    textContent: "",
+                    value: "",
+                    type: "",
+                    disabled: false,
+                    maxLength: 0,
+                    setAttribute: function (k, v) { this.attrs[k] = String(v); },
+                    getAttribute: function (k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+                    removeAttribute: function (k) { delete this.attrs[k]; },
+                    appendChild: function (c) {
+                        c.parentNode = this;
+                        this.children.push(c);
+                        this.childNodes.push(c);
+                        this.firstChild = this.children[0] || null;
+                        return c;
+                    },
+                    insertBefore: function (c, ref) {
+                        c.parentNode = this;
+                        var idx = this.children.indexOf(ref);
+                        if (idx === -1) return this.appendChild(c);
+                        this.children.splice(idx, 0, c);
+                        this.childNodes.splice(idx, 0, c);
+                        this.firstChild = this.children[0] || null;
+                        return c;
+                    },
+                    removeChild: function (c) {
+                        var idx = this.children.indexOf(c);
+                        if (idx !== -1) { this.children.splice(idx, 1); this.childNodes.splice(idx, 1); }
+                        c.parentNode = null;
+                        this.firstChild = this.children[0] || null;
+                        return c;
+                    },
+                    contains: function (other) {
+                        if (other === this) return true;
+                        for (var i = 0; i < this.children.length; i += 1) {
+                            if (this.children[i].contains && this.children[i].contains(other)) return true;
+                        }
+                        return false;
+                    },
+                    querySelectorAll: function (sel) {
+                        var out = [];
+                        var cls = sel.charAt(0) === "." ? sel.slice(1) : null;
+                        var attr = sel === "[data-simoder-slot]" ? "data-simoder-slot" : null;
+                        function walk(n) {
+                            if (attr && n.getAttribute && n.getAttribute(attr) !== null) out.push(n);
+                            if (cls && n.className && (" " + n.className + " ").indexOf(" " + cls + " ") !== -1) out.push(n);
+                            for (var i = 0; i < (n.children || []).length; i += 1) walk(n.children[i]);
+                        }
+                        walk(this);
+                        return out;
+                    },
+                    querySelector: function (sel) { return this.querySelectorAll(sel)[0] || null; }
+                };
+                return el;
+            }
+            var body = makeEl("body");
+            var head = makeEl("head");
+            var document = {
+                body: body,
+                head: head,
+                documentElement: { clientWidth: 1040, clientHeight: 700 },
+                createElement: function (tag) { return makeEl(tag); },
+                getElementById: function (id) {
+                    var found = null;
+                    function walk(n) {
+                        if (n.id === id) { found = n; return; }
+                        for (var i = 0; i < (n.children || []).length; i += 1) walk(n.children[i]);
+                    }
+                    walk(head);
+                    if (!found) walk(body);
+                    return found;
+                },
+                querySelectorAll: function (sel) { return body.querySelectorAll(sel); },
+                querySelector: function (sel) { return body.querySelector(sel); },
+                addEventListener: function () {}
+            };
+            window.document = document;
+        "#;
+        ctx.eval::<(), _>(setup).unwrap();
+        let apply_fn: rquickjs::Function = ctx.eval(app_js.trim().trim_end_matches(';')).unwrap();
+
+        let packet = serde_json::json!({
+            "op": "sync",
+            "revision": 1,
+            "reloadGen": 0,
+            "patches": [{
+                "patchId": "appwin.gallery",
+                "ownerModId": "simoder.ui_gallery",
+                "ownerGeneration": 1,
+                "view": "app.window",
+                "slot": "window.root",
+                "op": "append",
+                "node": {
+                    "kind": "split_view",
+                    "id": "gal_split",
+                    "width": 240,
+                    "children": [
+                        {
+                            "kind": "panel",
+                            "children": [
+                                { "kind": "input", "id": "gal_search", "source": "0x3C432A3C#226152775", "value": "abc", "action": "search" }
+                            ]
+                        },
+                        {
+                            "kind": "panel",
+                            "children": [
+                                { "kind": "game_layout", "id": "gal_std_btn", "value": "0x17A4BA99#241725112", "tone": "native", "label": "Reset", "action": "reset" },
+                                { "kind": "tabs", "id": "gal_tabs", "source": "0x14AB4FC4#242222015", "value": "t1", "action": "tab", "children": [
+                                    { "kind": "tab", "id": "t1", "label": "One" },
+                                    { "kind": "tab", "id": "t2", "label": "Two" }
+                                ] }
+                            ]
+                        }
+                    ]
+                }
+            }],
+            "gameLayouts": {
+                "0x17A4BA99#241725112": {
+                    "type": "cButton",
+                    "controlID": 241725112,
+                    "width": 120,
+                    "height": 28,
+                    "drawable": { "type": 5, "cssStyles": ["ButtonNormal", "ButtonOver", "ButtonDown", "ButtonDisabled"] },
+                    "children": [{ "type": "cText", "left": 8, "top": 4, "width": 104, "height": 20, "textStyle": "Header_12_Center_Upper", "text": "Template" }]
+                },
+                "0x14AB4FC4#242222015": {
+                    "type": "cButton",
+                    "controlID": 242222015,
+                    "width": 193,
+                    "height": 28,
+                    "drawable": { "type": 2, "images": ["Graphics/Common/Buttons/Button_Tab_Horizontal_Normal.png"] },
+                    "children": [{ "type": "cText", "left": 0, "top": 8, "width": 193, "height": 14, "textStyle": "Header_12_Center_Upper", "text": "Tab" }]
+                },
+                "0x3C432A3C#226152775": {
+                    "type": "cTextInput",
+                    "controlID": 226152775,
+                    "width": 320,
+                    "height": 30,
+                    "textInputStyle": "feTextInput",
+                    "textStyle": "Body_15_CR_Vmid_Blue"
+                }
+            }
+        });
+
+        let reply_raw: String = apply_fn.call((packet.to_string(),)).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&reply_raw).unwrap();
+        assert_eq!(reply["ok"], true, "applyPatch failed: {reply_raw}");
+
+        let check_js = r#"
+            (function () {
+                function hasUnavailable(n) {
+                    if (!n) return false;
+                    if (String(n.textContent || "").indexOf("Native game control unavailable") !== -1) return true;
+                    for (var i = 0; i < (n.children || []).length; i += 1) {
+                        if (hasUnavailable(n.children[i])) return true;
+                    }
+                    return false;
+                }
+                var split = document.querySelector(".simoder-split-view");
+                var drawer = document.querySelector(".simoder-split-drawer-wrap");
+                var content = document.querySelector(".simoder-split-content-wrap");
+                var inputs = document.querySelectorAll(".simoder-native-input");
+                var btns = document.querySelectorAll(".simoder-native-control");
+                if (hasUnavailable(document.body)) return "UNAVAILABLE";
+                if (!split || split.style.width !== "100%") return "BAD_SPLIT_WIDTH:" + (split && split.style.width);
+                if (!drawer || drawer.style.width !== "240px") return "BAD_DRAWER:" + (drawer && drawer.style.width);
+                if (!content || content.style.left !== "240px") return "BAD_CONTENT:" + (content && content.style.left);
+                if (inputs.length !== 1 || inputs[0].value !== "abc") return "BAD_INPUT:" + inputs.length;
+                if (btns.length < 3) return "BAD_NATIVE_BTNS:" + btns.length;
+                btns[0].children[0].onclick();
+                return window.__notifiedCount > 0 ? "OK" : "NO_NOTIFY";
+            })()
+        "#;
+        let check_res: String = ctx.eval(check_js).unwrap();
+        assert_eq!(check_res, "OK");
+
+        let reply2_raw: String = apply_fn.call((r#"{"op":"observe"}"#,)).unwrap();
+        let reply2: serde_json::Value = serde_json::from_str(&reply2_raw).unwrap();
+        assert_eq!(reply2["ok"], true);
+        let events: String = ctx.eval("JSON.stringify(window.__simoderUiHost.events)").unwrap();
+        assert!(events.contains("\"targetId\":\"gal_std_btn\""), "events={events}");
+        assert!(events.contains("\"action\":\"reset\""), "events={events}");
+    });
+}
