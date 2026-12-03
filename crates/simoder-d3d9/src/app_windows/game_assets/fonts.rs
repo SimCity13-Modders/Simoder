@@ -36,11 +36,13 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
 fn decode_name_string(platform_id: u16, raw: &[u8]) -> Option<String> {
     let decoded = match platform_id {
         0 | 3 => {
-            if raw.len() % 2 != 0 {
+            if !raw.len().is_multiple_of(2) {
                 return None;
             }
             let units: Vec<u16> = raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
                 .collect();
             String::from_utf16(&units).ok()?

@@ -98,7 +98,7 @@ fn replaces_live_javascript_only_after_successful_initialization() {
     let mut sink = RecordingTickSink::new();
     assert_eq!(
         scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink).ticked_mods,
-        [original.clone()]
+        std::slice::from_ref(&original)
     );
 
     let replacement = stage(r#"module.exports = {
@@ -108,7 +108,7 @@ fn replaces_live_javascript_only_after_successful_initialization() {
     assert_eq!(commit.retired_generation, Some(original));
     assert_eq!(
         scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink).ticked_mods,
-        [replacement.clone()]
+        std::slice::from_ref(&replacement)
     );
     assert_eq!(scheduler.remove_mod(&replacement.mod_id).unwrap().identity, replacement);
 }

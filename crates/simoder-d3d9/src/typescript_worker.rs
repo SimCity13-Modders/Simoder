@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 //! Run the compiler in a bounded child using this same proxy DLL.
 
 use std::io::{Read, Write};
@@ -55,11 +54,11 @@ pub extern "system" fn SimoderTypeScriptCompilerW(
         simoder_typescript::compile_cached_with_key(&request.root, &request.entry, &request.cache_key)
             .map_err(|e| format!("{e:#}"))
     }).unwrap_or_else(|_| Err("TypeScript compiler panicked".into()));
-    if let Ok(bytes) = serde_json::to_vec(&response) {
-        if bytes.len() as u64 <= MAX_RESPONSE {
-            let mut output = std::io::stdout().lock();
-            if output.write_all(&bytes).is_ok() { let _ = output.flush(); }
-        }
+    if let Ok(bytes) = serde_json::to_vec(&response)
+        && bytes.len() as u64 <= MAX_RESPONSE
+    {
+        let mut output = std::io::stdout().lock();
+        if output.write_all(&bytes).is_ok() { let _ = output.flush(); }
     }
 }
 
@@ -137,88 +136,6 @@ fn start_with_dll(root: &Path, entry: &str, dll: &Path, cache_key: &[u8; 32]) ->
         let _ = sender.send(result);
     }).map_err(|error| error.to_string())?;
     Ok((receiver, job))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Run the actual DLL worker with redirected handles and a job object.
-    #[test]
-    #[ignore = "requires SIMODER_TYPESCRIPT_TEST_DLL pointing to a freshly built proxy DLL"]
-    fn runs_installed_dll_worker() {
-        let source_dll = PathBuf::from(std::env::var_os("SIMODER_TYPESCRIPT_TEST_DLL").expect("DLL path"));
-        let temporary = tempfile::tempdir().unwrap();
-        let dll_dir = temporary.path().join("DLL, zażółć");
-        std::fs::create_dir(&dll_dir).unwrap();
-        std::fs::create_dir(temporary.path().join("simoder")).unwrap();
-        let dll = dll_dir.join("d3d9.dll");
-        std::fs::copy(source_dll, &dll).unwrap();
-        let key = load_cache_key(&dll).unwrap();
-        let root = temporary.path().join("mods").join("mod with spaces");
-        std::fs::create_dir_all(root.join("scripts")).unwrap();
-        std::fs::write(root.join("scripts/main.ts"), "export function onEnable() { simoder.log('worker'); }").unwrap();
-        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &key).unwrap();
-        let result = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
-        assert!(result.javascript.contains("worker"));
-        assert!(!result.cache_hit);
-        assert!(temporary.path().join("mods/cache/typescript").is_dir());
-        let restored_key = load_cache_key(&dll).unwrap();
-        assert_eq!(key, restored_key);
-        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &restored_key).unwrap();
-        let cached = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
-        assert!(cached.cache_hit);
-        assert_eq!(cached.javascript, result.javascript);
-        let scheduler = simoder_scripting::ScriptScheduler::new(simoder_scripting::FaultPolicy::Regular);
-        let definition = |source| crate::base_hot_reload::javascript_definition(
-            "test.worker", "scripts/__compiled.js".into(), source, Vec::new(),
-            simoder_scripting::ScriptLimits { budget_ms: 20, ..Default::default() },
-        );
-        let candidate = scheduler.stage_script(&definition(result.javascript), simoder_scripting::PropHostAccess::Detached).unwrap();
-        assert_eq!(scheduler.commit_staged(&candidate).unwrap().startup_logs, ["worker"]);
-        std::fs::write(root.join("scripts/main.ts"), "export function onEnable() { simoder.log('reloaded'); }").unwrap();
-        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &key).unwrap();
-        let changed = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
-        let candidate = scheduler.stage_script(&definition(changed.javascript), simoder_scripting::PropHostAccess::Detached).unwrap();
-        let active = scheduler.commit_staged(&candidate).unwrap();
-        assert_eq!(active.startup_logs, ["reloaded"]);
-        std::fs::write(root.join("scripts/main.ts"), "export function onEnable( {;").unwrap();
-        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &key).unwrap();
-        assert!(receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().is_err());
-        assert_eq!(scheduler.status_snapshot("test.worker").unwrap().identity, active.identity);
-    }
-
-    /// Concurrent first use shares one durable key and rejects a damaged key.
-    #[test]
-    fn persistent_key_is_atomic_and_validated() {
-        let temporary = tempfile::tempdir().unwrap();
-        std::fs::create_dir(temporary.path().join("simoder")).unwrap();
-        let dll_dir = temporary.path().join("SimCity");
-        std::fs::create_dir(&dll_dir).unwrap();
-        let dll = dll_dir.join("d3d9.dll");
-        let handles: Vec<_> = (0..4).map(|_| {
-            let dll = dll.clone();
-            std::thread::spawn(move || load_cache_key(&dll))
-        }).collect();
-        let keys: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap().unwrap()).collect();
-        assert!(keys.iter().all(|key| key == &keys[0]));
-        std::fs::write(temporary.path().join("simoder/typescript-cache.key"), b"invalid").unwrap();
-        assert!(load_cache_key(&dll).is_err());
-    }
-
-    /// Closing the job terminates a worker that is still compiling.
-    #[test]
-    #[ignore = "requires SIMODER_TYPESCRIPT_TEST_DLL pointing to a freshly built proxy DLL"]
-    fn closing_job_stops_worker() {
-        let dll = PathBuf::from(std::env::var_os("SIMODER_TYPESCRIPT_TEST_DLL").expect("DLL path"));
-        let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path().join("mods").join("slow");
-        std::fs::create_dir_all(root.join("scripts")).unwrap();
-        std::fs::write(root.join("scripts/main.ts"), "const value = 42;\n".repeat(200_000)).unwrap();
-        let (receiver, job) = start_with_dll(&root, "scripts/main.ts", &dll, &[43; 32]).unwrap();
-        drop(job);
-        assert!(receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap().is_err());
-    }
 }
 
 /// Read or create the cache key in the loader-owned data directory, outside the mods tree.
@@ -346,5 +263,87 @@ impl Drop for Attributes {
     fn drop(&mut self) {
         // SAFETY: The list was initialized in `new` and its backing storage remains alive.
         unsafe { DeleteProcThreadAttributeList(self.list); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Run the actual DLL worker with redirected handles and a job object.
+    #[test]
+    #[ignore = "requires SIMODER_TYPESCRIPT_TEST_DLL pointing to a freshly built proxy DLL"]
+    fn runs_installed_dll_worker() {
+        let source_dll = PathBuf::from(std::env::var_os("SIMODER_TYPESCRIPT_TEST_DLL").expect("DLL path"));
+        let temporary = tempfile::tempdir().unwrap();
+        let dll_dir = temporary.path().join("DLL, zażółć");
+        std::fs::create_dir(&dll_dir).unwrap();
+        std::fs::create_dir(temporary.path().join("simoder")).unwrap();
+        let dll = dll_dir.join("d3d9.dll");
+        std::fs::copy(source_dll, &dll).unwrap();
+        let key = load_cache_key(&dll).unwrap();
+        let root = temporary.path().join("mods").join("mod with spaces");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/main.ts"), "export function onEnable() { simoder.log('worker'); }").unwrap();
+        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &key).unwrap();
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+        assert!(result.javascript.contains("worker"));
+        assert!(!result.cache_hit);
+        assert!(temporary.path().join("mods/cache/typescript").is_dir());
+        let restored_key = load_cache_key(&dll).unwrap();
+        assert_eq!(key, restored_key);
+        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &restored_key).unwrap();
+        let cached = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+        assert!(cached.cache_hit);
+        assert_eq!(cached.javascript, result.javascript);
+        let scheduler = simoder_scripting::ScriptScheduler::new(simoder_scripting::FaultPolicy::Regular);
+        let definition = |source| crate::base_hot_reload::javascript_definition(
+            "test.worker", "scripts/__compiled.js".into(), source, Vec::new(),
+            simoder_scripting::ScriptLimits { budget_ms: 20, ..Default::default() },
+        );
+        let candidate = scheduler.stage_script(&definition(result.javascript), simoder_scripting::PropHostAccess::Detached).unwrap();
+        assert_eq!(scheduler.commit_staged(&candidate).unwrap().startup_logs, ["worker"]);
+        std::fs::write(root.join("scripts/main.ts"), "export function onEnable() { simoder.log('reloaded'); }").unwrap();
+        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &key).unwrap();
+        let changed = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+        let candidate = scheduler.stage_script(&definition(changed.javascript), simoder_scripting::PropHostAccess::Detached).unwrap();
+        let active = scheduler.commit_staged(&candidate).unwrap();
+        assert_eq!(active.startup_logs, ["reloaded"]);
+        std::fs::write(root.join("scripts/main.ts"), "export function onEnable( {;").unwrap();
+        let (receiver, _job) = start_with_dll(&root, "scripts/main.ts", &dll, &key).unwrap();
+        assert!(receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap().is_err());
+        assert_eq!(scheduler.status_snapshot("test.worker").unwrap().identity, active.identity);
+    }
+
+    /// Concurrent first use shares one durable key and rejects a damaged key.
+    #[test]
+    fn persistent_key_is_atomic_and_validated() {
+        let temporary = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temporary.path().join("simoder")).unwrap();
+        let dll_dir = temporary.path().join("SimCity");
+        std::fs::create_dir(&dll_dir).unwrap();
+        let dll = dll_dir.join("d3d9.dll");
+        let handles: Vec<_> = (0..4).map(|_| {
+            let dll = dll.clone();
+            std::thread::spawn(move || load_cache_key(&dll))
+        }).collect();
+        let keys: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap().unwrap()).collect();
+        assert!(keys.iter().all(|key| key == &keys[0]));
+        std::fs::write(temporary.path().join("simoder/typescript-cache.key"), b"invalid").unwrap();
+        assert!(load_cache_key(&dll).is_err());
+    }
+
+    /// Closing the job terminates a worker that is still compiling.
+    #[test]
+    #[ignore = "requires SIMODER_TYPESCRIPT_TEST_DLL pointing to a freshly built proxy DLL"]
+    fn closing_job_stops_worker() {
+        let dll = PathBuf::from(std::env::var_os("SIMODER_TYPESCRIPT_TEST_DLL").expect("DLL path"));
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("mods").join("slow");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/main.ts"), "const value = 42;\n".repeat(200_000)).unwrap();
+        let (receiver, job) = start_with_dll(&root, "scripts/main.ts", &dll, &[43; 32]).unwrap();
+        drop(job);
+        assert!(receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap().is_err());
     }
 }

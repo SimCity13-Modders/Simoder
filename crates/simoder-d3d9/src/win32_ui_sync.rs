@@ -240,14 +240,14 @@ pub(crate) fn start_base_ui_host(mods_root: &Path, config: &simoder_formats::con
 
 /// Release `Simoder-Base` and hot-reload watcher instances during safe DLL teardown.
 pub(crate) fn shutdown_base_ui_host() {
-    if let Some(mut changes) = SCRIPT_MOD_CHANGES.try_lock() {
-        if let Some(watcher) = changes.take() {
+    if let Some(mut changes) = SCRIPT_MOD_CHANGES.try_lock()
+        && let Some(watcher) = changes.take()
+    {
             for (id, status) in watcher.changes {
                 if status.is_javascript {
                     remove_javascript(&id);
                 }
             }
-        }
     }
     if let Some(mut js_slot) = base_js_ui_host_slot().try_lock() {
         *js_slot = None;
