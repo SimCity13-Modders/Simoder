@@ -120,6 +120,7 @@ fn simoder_gallery_dir() -> PathBuf {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for rel in [
+        "Simoder-UI-Gallery",
         "Simoder-DevTools/mods/simoder.ui_gallery",
         "simoder.ui_gallery",
         ".analysis/ui-gallery-work",
