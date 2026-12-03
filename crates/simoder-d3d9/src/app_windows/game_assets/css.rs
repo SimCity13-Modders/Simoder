@@ -20,8 +20,8 @@ pub const COMPATIBILITY_BASE_STYLE_IDS: [u32; 8] = [
     0xCD6D_D755,
 ];
 
-/// Full 10-stylesheet HUD cascade order verified by OpenSCP (`styles.ts` / `styles.test.ts`).
-pub const COMPATIBILITY_HUD_STYLE_IDS: [u32; 10] = [
+/// Full 12-stylesheet HUD + FrontEnd cascade order verified against `SimCity_App.package` (`0x2C978DB6`).
+pub const COMPATIBILITY_HUD_STYLE_IDS: [u32; 12] = [
     0x9231_9616,
     0x4096_9046,
     0x24E5_82BA,
@@ -32,6 +32,8 @@ pub const COMPATIBILITY_HUD_STYLE_IDS: [u32; 10] = [
     0x0292_AFE2,
     0xD743_498E,
     0x14D9_7BD3,
+    0x2CF7_A6E3,
+    0x5D34_2A03,
 ];
 
 /// Curated autogen 9-slice families retained in the compact Launcher fallback bundle.
@@ -52,21 +54,6 @@ pub const LAUNCHER_ACTIVE_AUTOGEN_CLASSES: &[&str] = &[
     "rlvr-window",
     "popup_white_glass_style",
 ];
-
-/// Minimal clean-room fallback rules ONLY for the 3 HUD button/capsule families absent
-/// from exported `.package` stylesheets (matching OpenSCP `compatibility.css`).
-pub const COMPATIBILITY_FALLBACK_CSS: &str = r#"
-.HUDMenuButton{border-radius:100px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(255,255,255,1)),to(rgba(228,228,228,1)));background:linear-gradient(180deg,rgba(255,255,255,1) 0%,rgba(228,228,228,1) 100%);-webkit-box-shadow:0 1px 2px rgba(0,0,0,0.35);box-shadow:0 1px 2px rgba(0,0,0,0.35);color:#354e64;}
-.HUDMenuButtonHover{border-radius:100px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(255,255,255,1)),to(rgba(214,235,250,1)));background:linear-gradient(180deg,rgba(255,255,255,1) 0%,rgba(214,235,250,1) 100%);-webkit-box-shadow:0 1px 3px rgba(0,0,0,0.45);box-shadow:0 1px 3px rgba(0,0,0,0.45);color:#174a7a;}
-.HUDMenuButtonSelect{border-radius:100px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(92,180,240,1)),to(rgba(17,161,224,1)));background:linear-gradient(180deg,rgba(92,180,240,1) 0%,rgba(17,161,224,1) 100%);-webkit-box-shadow:0 1px 2px rgba(0,0,0,0.35);box-shadow:0 1px 2px rgba(0,0,0,0.35);color:#ffffff;}
-.HUDMenuButtonSelectHover,.HUDMenuButtonSelectSelected{border-radius:100px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(120,200,250,1)),to(rgba(30,175,238,1)));background:linear-gradient(180deg,rgba(120,200,250,1) 0%,rgba(30,175,238,1) 100%);color:#ffffff;}
-.HUDMenuButtonRtSquareRed{border-radius:50%;background:-webkit-gradient(linear,left top,left bottom,from(rgba(214,34,34,1)),color-stop(0.48,rgba(186,20,20,1)),to(rgba(146,8,8,1)));background:linear-gradient(180deg,rgba(214,34,34,1) 0%,rgba(186,20,20,1) 48%,rgba(146,8,8,1) 100%);-webkit-box-shadow:0 1px 2px rgba(0,0,0,0.35);box-shadow:0 1px 2px rgba(0,0,0,0.35);color:#ffffff;}
-.Tab_Btm_Normal_Rounded{border-radius:16px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(250,250,250,1)),to(rgba(226,226,226,1)));background:linear-gradient(180deg,rgba(250,250,250,1) 0%,rgba(226,226,226,1) 100%);-webkit-box-shadow:0 1px 2px rgba(0,0,0,0.12);box-shadow:0 1px 2px rgba(0,0,0,0.12);color:#354e64;}
-.Tab_Btm_Over_Rounded{border-radius:16px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(255,255,255,1)),to(rgba(232,244,252,1)));background:linear-gradient(180deg,rgba(255,255,255,1) 0%,rgba(232,244,252,1) 100%);color:#174a7a;}
-.Tab_Btm_On_Rounded{border-radius:16px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(92,180,240,1)),to(rgba(17,161,224,1)));background:linear-gradient(180deg,rgba(92,180,240,1) 0%,rgba(17,161,224,1) 100%);color:#ffffff;}
-.Tab_Btm_On_Over_Rounded{border-radius:16px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(120,200,250,1)),to(rgba(30,175,238,1)));background:linear-gradient(180deg,rgba(120,200,250,1) 0%,rgba(30,175,238,1) 100%);color:#ffffff;}
-.Tab_Btm_Off_Rounded{border-radius:16px;background:-webkit-gradient(linear,left top,left bottom,from(rgba(190,190,190,1)),to(rgba(160,160,160,1)));background:linear-gradient(180deg,rgba(190,190,190,1) 0%,rgba(160,160,160,1) 100%);color:#5a6774;}
-"#;
 
 /// Detect a display filename for an installed CSS resource from its header comment or `.autogen*` class.
 pub fn detect_stylesheet_name(instance: u32, raw_css: &str) -> String {

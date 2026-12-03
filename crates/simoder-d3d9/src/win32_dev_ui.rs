@@ -259,6 +259,106 @@ pub(crate) fn revoke_dev_ui_mod(mod_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Snapshot approved and enabled `dev_ui` script mods (`(mod_id, script, keybinds)`)
+/// so standalone `AppWindow`s can also run overlays like `simoder.ui_inspector`.
+pub(crate) fn active_dev_ui_bundles() -> Vec<(String, String, BTreeMap<String, String>)> {
+    let guard = dev_ui_state_slot().lock();
+    let Some(state) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let runtime = global_simoder_runtime();
+    let active_region = runtime.active_region();
+    let mut out = Vec::new();
+    for desc in &state.mods {
+        let approved = state.approved_mods.contains(&desc.mod_id);
+        let enabled =
+            approved && runtime.effective_mod_enabled(active_region.as_deref(), &desc.mod_id);
+        if !enabled {
+            continue;
+        }
+        let script = if let Some(cur) = state.active.get(&desc.mod_id) {
+            cur.script.clone()
+        } else if let Ok((loaded, sha256)) = read_dev_ui_script_with_sha256(&desc.script_path) {
+            let expected_ok = state.dev_hot_reload
+                || runtime
+                    .get_dev_ui_candidate(&desc.mod_id)
+                    .is_none_or(|c| c.record.sha256.eq_ignore_ascii_case(&sha256));
+            if !expected_ok {
+                continue;
+            }
+            loaded
+        } else {
+            continue;
+        };
+
+        let mut keybinds_map = runtime.mod_keybinds_map(&desc.mod_id);
+        if keybinds_map.is_empty()
+            && let Some(kb_path) = &desc.keybinds_path
+            && let Ok(raw_kb) = std::fs::read_to_string(kb_path)
+            && let Ok(entries) = load_dev_ui_keybind_manifest(&raw_kb)
+        {
+            for entry in entries {
+                if let Some(dk) = entry.default_key {
+                    keybinds_map.insert(entry.id, dk);
+                }
+            }
+        }
+        out.push((desc.mod_id.clone(), script, keybinds_map));
+    }
+    out
+}
+
+/// Report the live trust/enablement status of a `dev_ui` script mod (`"approved"`, `"disabled"`,
+/// `"pending_approval"`, `"denied"`, or `"missing"`) for `AppWindow` toolbars.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn dev_ui_mod_status(mod_id: &str) -> &'static str {
+    let guard = dev_ui_state_slot().lock();
+    let Some(state) = guard.as_ref() else {
+        return "missing";
+    };
+    if !state.mods.iter().any(|m| m.mod_id == mod_id) {
+        return "missing";
+    }
+    let runtime = global_simoder_runtime();
+    if state.approved_mods.contains(mod_id) {
+        let active_region = runtime.active_region();
+        if runtime.effective_mod_enabled(active_region.as_deref(), mod_id) {
+            return "approved";
+        }
+        return "disabled";
+    }
+    if let Some(cand) = runtime.get_dev_ui_candidate(mod_id) {
+        return match cand.record.status {
+            NativeModStatus::Denied => "denied",
+            NativeModStatus::PendingApproval => "pending_approval",
+            NativeModStatus::Active => "approved",
+            _ => "pending_approval",
+        };
+    }
+    "pending_approval"
+}
+
+/// Check that an approved Dev UI mod advertises the requested command.
+pub(crate) fn dev_ui_window_command_status(mod_id: &str, command: &str) -> &'static str {
+    let status = dev_ui_mod_status(mod_id);
+    if status != "approved" {
+        return status;
+    }
+    let state = dev_ui_state_slot().lock();
+    let keybind_manifest = state.as_ref().and_then(|state| {
+        state.mods.iter().find(|entry| entry.mod_id == mod_id)?.keybinds_path.as_ref()
+    });
+    if keybind_manifest
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| load_dev_ui_keybind_manifest(&raw).ok())
+        .is_some_and(|entries| entries.iter().any(|entry| entry.id == command))
+    {
+        "approved"
+    } else {
+        "unavailable"
+    }
+}
+
 /// Forward any accumulated Win32 drag-handle delta to active `dev_ui` overlays.
 pub(crate) fn dispatch_dev_ui_drag_move(hwnd: usize) {
     if let Some([dx, dy]) = take_dev_ui_drag_delta()
