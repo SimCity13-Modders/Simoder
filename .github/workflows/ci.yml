@@ -1,16 +1,47 @@
 name: Build and test Simoder Rust runtime
 on:
   push:
-    branches: [main, master, u4-u5-development]
+    branches: [main, master, alpha-v0.3.0, u4-u5-development]
   pull_request:
   workflow_dispatch:
   workflow_call:
 permissions:
   contents: read
+env:
+  CARGO_INCREMENTAL: 0
 jobs:
-  windows-x86:
+  x64-check-and-test:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: Simoder
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          path: Simoder
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: SimCity13-Modders/Simoder-Base
+          ref: main
+          path: Simoder-Base
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: SimCity13-Modders/Simoder-UI-Gallery
+          ref: main
+          path: Simoder-UI-Gallery
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Simoder
+          shared-key: windows-x64-dev
+      - name: Run Clippy on x86_64
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run unit and integration tests on x86_64
+        run: cargo test --workspace
+
+  x86-check-and-test:
+    runs-on: windows-2022
+    timeout-minutes: 35
     defaults:
       run:
         working-directory: Simoder
@@ -30,14 +61,31 @@ jobs:
           path: Simoder-UI-Gallery
       - name: Install i686-pc-windows-msvc target
         run: rustup target add i686-pc-windows-msvc
-      - name: Run Clippy on x86_64 and i686-pc-windows-msvc
-        run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy --workspace --all-targets --target i686-pc-windows-msvc -- -D warnings
-      - name: Run unit and integration tests on x86_64 and i686-pc-windows-msvc
-        run: |
-          cargo test --workspace
-          cargo test --workspace --target i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Simoder
+          shared-key: windows-x86-dev
+      - name: Run Clippy on i686-pc-windows-msvc
+        run: cargo clippy --workspace --all-targets --target i686-pc-windows-msvc -- -D warnings
+      - name: Run unit and integration tests on i686-pc-windows-msvc
+        run: cargo test --workspace --target i686-pc-windows-msvc
+
+  x86-release:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: Simoder
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          path: Simoder
+      - name: Install i686-pc-windows-msvc target
+        run: rustup target add i686-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: Simoder
+          shared-key: windows-x86-release
       - name: Build integrated 32-bit x86 d3d9.dll release artifact
         run: |
           cargo build --release --target i686-pc-windows-msvc -p simoder-d3d9
