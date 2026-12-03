@@ -577,6 +577,7 @@ impl BaseRuntimeHost {
     }
 
     /// Bind the same scoped API and module resolver at startup and on replacement.
+    #[allow(clippy::too_many_arguments)]
     fn initialize_mod(
         &self, lua: &Lua, mod_id: &str, mod_name: &str, generation: u64,
         loader: &Arc<Mutex<ModuleLoaderState>>, entry_key: &str, entry_fn_name: &str,
