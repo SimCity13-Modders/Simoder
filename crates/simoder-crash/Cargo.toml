@@ -13,3 +13,6 @@ simoder-core = { path = "../simoder-core" }
 strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+simoder-formats = { path = "../simoder-formats" }
