@@ -19,5 +19,5 @@ pub use {
     bridge::*, delayed_calls::*, events::*, hooks::*, localization::*, patch_reducer::*,
     scheduler::*, types::*,
 };
-pub use vm::cross_vm::{CrossVmCallArg, CrossVmHookHub};
+pub use vm::cross_vm::{CrossVmCallArg, CrossVmHookHub, json_to_lua_value};
 pub use vm::{AggregateMemoryPool, ExecutionBudgetTracker, HostBridge, MemoryReservation, ScriptVm};

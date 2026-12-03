@@ -21,7 +21,7 @@ use crate::types::{ModIdentity, ScriptError, ScriptLimits, VmGeneration};
 use crate::vm::ExecutionBudgetTracker;
 use crate::vm::luau::{LuauResultExt as _, install_luau_interrupt, strip_luau_unsafe_globals};
 
-pub use proxy::ProxyArena;
+pub use proxy::{ProxyArena, json_to_lua_value};
 
 use proxy::{
     hook_value_to_lua_for_caller, hook_value_to_lua_in_owning_vm, hook_value_to_plain_lua,
