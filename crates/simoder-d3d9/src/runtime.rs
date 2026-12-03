@@ -190,8 +190,13 @@ impl IntegratedSimoderRuntime {
 
     /// Queue DOM interaction events emitted by the ES5 applicator for `Simoder-Base` polling.
     pub fn push_ui_events(&self, events: impl IntoIterator<Item = UiPatchEvent>) {
+        let patches = self.ui_patches.lock();
         let mut queue = self.pending_ui_events.lock();
         for ev in events {
+            if ev.owner_generation.is_some_and(|generation|
+                patches.owner_for_patch(&ev.patch_id).map(|(_, current)| current) != Some(generation)) {
+                continue;
+            }
             if queue.len() >= MAX_PENDING_UI_EVENTS {
                 queue.pop_front();
             }
@@ -296,10 +301,85 @@ impl IntegratedSimoderRuntime {
         self.app_windows.lock().values().cloned().collect()
     }
 
+    /// Atomically replace one mod's desired windows while keeping reused window IDs.
+    pub fn replace_mod_app_windows(
+        &self,
+        owner: &str,
+        generation: u64,
+        specs: Vec<AppWindowSpec>,
+    ) -> Result<(), String> {
+        self.replace_mod_authoring_effects(owner, generation, specs, None, None)
+    }
+
+    /// Publish the composed UI, bindings, windows and game flags of one Luau generation together.
+    pub(crate) fn replace_mod_authoring_effects(
+        &self,
+        owner: &str,
+        generation: u64,
+        specs: Vec<AppWindowSpec>,
+        effects: Option<(Vec<KeybindDescriptor>, bool)>,
+        ui_patches: Option<(u64, Vec<UiPatchDescriptor>)>,
+    ) -> Result<(), String> {
+        if generation == 0 {
+            return Err("invalid generation in reload".into());
+        }
+        let prefix = format!("{owner}.");
+        let mut next = BTreeMap::new();
+        for spec in specs {
+            if spec.owner_mod_id != owner || spec.owner_generation != generation
+                || !spec.window_id.starts_with(&prefix)
+                || spec.window_id.len() == prefix.len()
+            {
+                return Err("invalid window owner or generation in reload".into());
+            }
+            if next.insert(spec.window_id.clone(), spec).is_some() {
+                return Err("duplicate window ID in reload".into());
+            }
+        }
+        let mut keybinds = self.keybinds.lock();
+        let prepared = effects.map(|(descriptors, skip_intro)| {
+            keybinds.prepare_mod_replacement(owner, descriptors)
+                .map(|registry| (registry, skip_intro))
+        }).transpose()?;
+        let mut skip_intro_mods = self.skip_intro_mods.lock();
+        let mut windows = self.app_windows.lock();
+        if next.keys().any(|id| windows.get(id).is_some_and(|spec| spec.owner_mod_id != owner)) {
+            return Err("window ID collision in reload".into());
+        }
+        let mut events = self.pending_app_window_events.lock();
+        let mut registry = self.ui_patches.lock();
+        let mut ui_events = self.pending_ui_events.lock();
+        if let Some((revision, patches)) = ui_patches {
+            if patches.iter().any(|patch| patch.owner_mod_id == owner && patch.owner_generation != generation) {
+                return Err("invalid UI patch generation in reload".into());
+            }
+            registry.replace_composed_snapshot(revision, patches).map_err(|error| error.to_string())?;
+            ui_events.retain(|event| registry.owner_for_patch(&event.patch_id)
+                .is_some_and(|(active_owner, _)| active_owner != owner));
+        }
+        events.retain(|event| !windows.get(&event.window_id).is_some_and(|spec| spec.owner_mod_id == owner));
+        windows.retain(|_, spec| spec.owner_mod_id != owner);
+        windows.extend(next);
+        if let Some((registry, skip_intro)) = prepared {
+            *keybinds = registry;
+            if skip_intro {
+                skip_intro_mods.insert(owner.to_owned());
+            } else {
+                skip_intro_mods.remove(owner);
+            }
+        }
+        Ok(())
+    }
+
     /// Enqueue an interaction or lifecycle event from an external [`AppWindowSpec`].
     pub fn push_app_window_events(&self, events: impl IntoIterator<Item = AppWindowEvent>) {
+        let windows = self.app_windows.lock();
         let mut queue = self.pending_app_window_events.lock();
         for ev in events {
+            if ev.owner_generation.is_some_and(|generation|
+                windows.get(&ev.window_id).map(|window| window.owner_generation) != Some(generation)) {
+                continue;
+            }
             if queue.len() >= MAX_PENDING_UI_EVENTS {
                 queue.pop_front();
             }

@@ -18,6 +18,9 @@ pub mod pe;
 pub mod proxy_ffi;
 pub mod resource_bridge;
 pub mod runtime;
+mod script_assets;
+#[cfg(windows)]
+mod script_scanner;
 pub mod ui_patch_host;
 pub mod vftable;
 #[cfg(all(windows, not(test)))]
@@ -45,12 +48,19 @@ pub(crate) mod win32_semantic_abi;
 #[cfg(all(windows, not(test)))]
 pub(crate) mod win32_ui_sync;
 #[cfg(all(windows, not(test)))]
+pub(crate) mod win32_script_runtime;
+#[cfg(windows)]
+mod typescript_build;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod typescript_worker;
+#[cfg(all(windows, not(test)))]
 pub(crate) mod win32_window_dispatch;
 
 use std::path::Path;
 
 pub use {
-    app_windows::{AppWindowEvent, AppWindowSpec},
+    app_windows::{AppWindowEvent, AppWindowFrame, AppWindowSpec},
     base_bridge::*, base_hot_reload::*, bootstrap::*, config::*, dev_ui_mods::*, exports::*,
     pe::*, proxy_ffi::*, resource_bridge::*, runtime::*, ui_patch_host::*, vftable::*,
 };
