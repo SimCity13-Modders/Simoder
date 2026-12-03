@@ -23,6 +23,11 @@ jobs:
           repository: SimCity13-Modders/Simoder-Base
           ref: main
           path: Simoder-Base
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: SimCity13-Modders/Simoder-UI-Gallery
+          ref: main
+          path: Simoder-UI-Gallery
       - name: Install i686-pc-windows-msvc target
         run: rustup target add i686-pc-windows-msvc
       - name: Run Clippy on x86_64 and i686-pc-windows-msvc
