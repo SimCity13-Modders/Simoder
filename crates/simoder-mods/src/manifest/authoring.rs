@@ -244,14 +244,23 @@ pub(super) fn parse(
 fn resolve_scripts(directory: &Path, dto: ScriptsDto) -> Result<ScriptModConfig, ModError> {
     check_bounded_non_empty(&dto.language, "scripts.language", config::MAX_FIELD_LEN)?;
     let language = dto.language.trim().to_ascii_lowercase();
-    if language != "luau" && language != "js" {
+    if !matches!(language.as_str(), "luau" | "js" | "typescript") {
         return Err(ModError::ManifestValidation(format!(
-            "unsupported script language '{}'; expected 'luau' or 'js'",
+            "unsupported script language '{}'; expected 'luau', 'js' or 'typescript'",
             dto.language
         )));
     }
     check_bounded_non_empty(&dto.entry, "scripts.entry", config::MAX_SOURCE_LEN)?;
     let resolved_path = assets::resolve_safe_relative_path(directory, &dto.entry, None)?;
+    if language == "typescript"
+        && (!dto.entry.starts_with("scripts/")
+            || !matches!(resolved_path.extension().and_then(|ext| ext.to_str()), Some("ts" | "tsx"))
+            || dto.entry.ends_with(".d.ts"))
+    {
+        return Err(ModError::ManifestValidation(
+            "TypeScript entry must be a .ts or .tsx source inside scripts/".into(),
+        ));
+    }
     Ok(ScriptModConfig {
         language,
         entry: dto.entry,

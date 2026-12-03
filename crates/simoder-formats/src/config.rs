@@ -69,6 +69,17 @@ impl From<DeveloperConsoleConfig> for LogConsoleFilter {
     }
 }
 
+/// Optional override for automatic script-mod reload at startup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotReloadConfig {
+    /// Legacy setting accepted for configuration compatibility and ignored by the compiler.
+    #[serde(rename = "typescriptToolchain", alias = "typescript_toolchain", skip_serializing)]
+    pub typescript_toolchain: Option<std::path::PathBuf>,
+    /// When absent, automatic reload follows `dev_mode`.
+    pub enabled: Option<bool>,
+}
+
 /// Top-level loader configuration supporting both `config.toon` bootstrap settings and TOML overrides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -81,6 +92,9 @@ pub struct LoaderConfig {
     pub mods_dir: String,
     /// Enables additional diagnostic checks and developer overlays when `true`.
     pub dev_mode: bool,
+    /// Script-mod hot reload override; absent follows developer mode.
+    #[serde(rename = "hot_reload", alias = "hotReload")]
+    pub hot_reload: HotReloadConfig,
     /// Developer console routing and verbosity configuration.
     #[serde(rename = "developer_console", alias = "developerConsole")]
     pub developer_console: DeveloperConsoleConfig,
@@ -93,6 +107,7 @@ impl Default for LoaderConfig {
             default_locale: DEFAULT_LOCALE_TAG.to_string(),
             mods_dir: DEFAULT_MODS_DIR.to_string(),
             dev_mode: false,
+            hot_reload: HotReloadConfig::default(),
             developer_console: DeveloperConsoleConfig::default(),
         }
     }
@@ -106,6 +121,8 @@ struct ToonBootstrapConfig {
     developer_console: DeveloperConsoleConfig,
     #[serde(default, rename = "devMode", skip_serializing_if = "std::ops::Not::not")]
     dev_mode: bool,
+    #[serde(default, rename = "hotReload", skip_serializing_if = "Option::is_none")]
+    hot_reload: Option<HotReloadConfig>,
 }
 
 /// Generate the canonical default `config.toon` text from [`DeveloperConsoleConfig::default`] via [`serde_toon`].
@@ -117,6 +134,11 @@ pub fn default_config_text() -> String {
 }
 
 impl LoaderConfig {
+    /// Resolve the explicit hot reload override against developer mode.
+    pub fn hot_reload_enabled(&self) -> bool {
+        self.hot_reload.enabled.unwrap_or(self.dev_mode)
+    }
+
     /// Parse and validate loader configuration from a UTF-8 TOML document.
     pub fn from_toml(source: &str) -> Result<Self, FormatError> {
         let cfg: Self = toml::from_str(source)?;
@@ -136,6 +158,7 @@ impl LoaderConfig {
         Self::validate_threshold(root.developer_console.level)?;
         Ok(Self {
             dev_mode: root.dev_mode,
+            hot_reload: root.hot_reload.unwrap_or_default(),
             developer_console: root.developer_console,
             ..Self::default()
         })

@@ -528,6 +528,21 @@ impl ModManager {
         out
     }
 
+    /// Return package roots for effective script mods, excluding Base and native packages.
+    pub fn effective_script_mods(
+        &self,
+        region_overrides: &BTreeMap<String, bool>,
+    ) -> Vec<(String, PathBuf, ScriptModConfig, ModFingerprint)> {
+        let inner = self.lock_state();
+        Self::effective_ids(&inner, region_overrides).into_iter().filter_map(|id| {
+            let record = inner.records.get(&id)?;
+            let ModPayload::Authoring(data) = &record.definition.payload else { return None };
+            let script = data.scripts.as_ref()?;
+            (id != crate::RESERVED_BASE_MOD_ID && data.native.is_none())
+                .then(|| (id, record.definition.directory.clone(), script.clone(), record.fingerprint))
+        }).collect()
+    }
+
     fn refresh_locked(&self, inner: &mut InnerState) -> Result<(), ModError> {
         if self.is_stopping() {
             return Err(ModError::Lifecycle("Mod runtime is stopping".into()));

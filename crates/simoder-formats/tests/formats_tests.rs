@@ -183,6 +183,13 @@ fn creates_loads_and_validates_config_toon_and_toml() {
     )
     .unwrap();
     assert!(dev_mode_cfg.dev_mode);
+    assert!(dev_mode_cfg.hot_reload_enabled());
+    let disabled = LoaderConfig::from_toon(
+        "devMode: true\nhotReload:\n  enabled: false\ndeveloperConsole:\n  enabled: false\n",
+    ).unwrap();
+    assert!(!disabled.hot_reload_enabled());
+    let enabled = LoaderConfig::from_toml("dev_mode = false\n[hot_reload]\nenabled = true\n").unwrap();
+    assert!(enabled.hot_reload_enabled());
     assert!(dev_mode_cfg.developer_console.enabled);
     assert_eq!(dev_mode_cfg.developer_console.level, LogLevel::Trace);
 

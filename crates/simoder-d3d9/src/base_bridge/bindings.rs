@@ -16,7 +16,7 @@ use simoder_scripting::localization::{
     ModLocalizationCatalog, ModLocalizationConfig, ResolvedText, StagedLocaleFile,
 };
 
-use super::{ModsActionBackend, UiStateHost};
+use super::{ModsActionBackend, ReloadDraftSlot, UiStateHost};
 use crate::app_windows::AppWindowSpec;
 
 const SERDE_NIL_OPTIONS: SerializeOptions = SerializeOptions::new().serialize_none_to_null(false);
@@ -42,7 +42,8 @@ fn action_result_to_lua(lua: &Lua, res: Result<(), String>) -> mlua::Result<Valu
     lua.to_value_with(&dto, SERDE_NIL_OPTIONS)
 }
 
-pub(super) type ModCatalogMap = Arc<Mutex<BTreeMap<String, (PathBuf, String, ModLocalizationCatalog)>>>;
+pub(super) type ModCatalogMap =
+    Arc<Mutex<BTreeMap<String, (PathBuf, String, ModLocalizationCatalog)>>>;
 
 pub(super) fn load_mod_catalog(
     mod_id: &str,
@@ -62,8 +63,8 @@ pub(super) fn load_mod_catalog(
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+            let bytes =
+                fs::read(&path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
             files_owned.push((stem.to_string(), format!("locs/{stem}.toon"), bytes));
         }
     }
@@ -89,6 +90,8 @@ pub(super) fn install_private_host_table(
     runtime: Arc<dyn UiStateHost>,
     backend: Arc<dyn ModsActionBackend>,
     catalogs: ModCatalogMap,
+    allow_external_effects: bool,
+    reload_draft: ReloadDraftSlot,
 ) -> Result<(), String> {
     let host = lua.create_table().map_err(|e| e.to_string())?;
 
@@ -160,7 +163,8 @@ pub(super) fn install_private_host_table(
                 .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-    host.set("lifecycle", lifecycle).map_err(|e| e.to_string())?;
+    host.set("lifecycle", lifecycle)
+        .map_err(|e| e.to_string())?;
 
     let registry = lua.create_table().map_err(|e| e.to_string())?;
     registry
@@ -210,6 +214,7 @@ pub(super) fn install_private_host_table(
         )
         .map_err(|e| e.to_string())?;
     let rt_commit = runtime.clone();
+    let patch_reload = reload_draft.clone();
     ui_tbl
         .set(
             "commitPatches",
@@ -221,8 +226,16 @@ pub(super) fn install_private_host_table(
                     {
                         Vec::new()
                     }
-                    _ => lua.from_value(patches_val)?,
+                    _ => {
+                        let mut raw_val: serde_json::Value = lua.from_value(patches_val)?;
+                        normalize_empty_array_collections(&mut raw_val);
+                        serde_json::from_value(raw_val).map_err(mlua::Error::external)?
+                    }
                 };
+                if let Some(draft) = patch_reload.lock().as_mut() {
+                    draft.ui_patches = Some((rev, patches));
+                    return Ok(rev);
+                }
                 rt_commit
                     .commit_composed_ui_patches(rev, patches)
                     .map_err(mlua::Error::runtime)
@@ -262,11 +275,13 @@ pub(super) fn install_private_host_table(
         .map_err(|e| e.to_string())?;
     host.set("ui", ui_tbl).map_err(|e| e.to_string())?;
 
-    install_windows_bindings(lua, &host, &runtime)?;
+    install_windows_bindings(lua, &host, &runtime, allow_external_effects, reload_draft)?;
     install_i18n_bindings(lua, &host, &runtime, catalogs)?;
     install_mods_bindings(lua, &host, &backend)?;
     install_keybinds_bindings(lua, &host, &backend)?;
-    install_net_and_system_bindings(lua, &host)?;
+    if allow_external_effects {
+        install_net_and_system_bindings(lua, &host)?;
+    }
 
     lua.globals()
         .set("__simoder_base", host)
@@ -453,7 +468,9 @@ fn install_keybinds_bindings(
         .set(
             "rebind",
             lua.create_function(move |lua, (id, chord): (String, Option<String>)| {
-                let res = b_kb_rebind.rebind_keybind(&id, chord.as_deref()).map(|_| ());
+                let res = b_kb_rebind
+                    .rebind_keybind(&id, chord.as_deref())
+                    .map(|_| ());
                 action_result_to_lua(lua, res)
             })
             .map_err(|e| e.to_string())?,
@@ -469,7 +486,8 @@ fn install_keybinds_bindings(
             .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-    host.set("keybinds", keybinds_tbl).map_err(|e| e.to_string())
+    host.set("keybinds", keybinds_tbl)
+        .map_err(|e| e.to_string())
 }
 
 fn install_net_and_system_bindings(lua: &Lua, host: &Table) -> Result<(), String> {
@@ -499,8 +517,7 @@ fn install_net_and_system_bindings(lua: &Lua, host: &Table) -> Result<(), String
         .set(
             "downloadFile",
             lua.create_function(|lua, (url, dest_path): (String, String)| {
-                let res =
-                    crate::net::download_file(&url, Path::new(&dest_path), |_cur, _tot| {});
+                let res = crate::net::download_file(&url, Path::new(&dest_path), |_cur, _tot| {});
                 let tbl = lua.create_table()?;
                 match res {
                     Ok(()) => {
@@ -563,9 +580,24 @@ fn install_windows_bindings(
     lua: &Lua,
     host: &Table,
     runtime: &Arc<dyn UiStateHost>,
+    allow_external_effects: bool,
+    reload_draft: ReloadDraftSlot,
 ) -> Result<(), String> {
     let win_tbl = lua.create_table().map_err(|e| e.to_string())?;
+    win_tbl
+        .set("supportsFrame", true)
+        .map_err(|e| e.to_string())?;
+    win_tbl.set(
+        "invokeDevUi",
+        lua.create_function(move |_, (owner, window, mod_id, command): (String, String, String, String)| {
+            if !allow_external_effects {
+                return Ok("unavailable");
+            }
+            Ok(crate::app_windows::invoke_app_window_dev_ui(&owner, &window, &mod_id, &command))
+        }).map_err(|e| e.to_string())?,
+    ).map_err(|e| e.to_string())?;
     let rt_open = runtime.clone();
+    let open_reload = reload_draft.clone();
     win_tbl
         .set(
             "open",
@@ -578,11 +610,20 @@ fn install_windows_bindings(
                 let height: u32 = spec.get("height").unwrap_or(640);
                 let min_width: u32 = spec.get("minWidth").unwrap_or(520);
                 let min_height: u32 = spec.get("minHeight").unwrap_or(340);
+                let frame: Option<crate::app_windows::AppWindowFrame> =
+                    lua.from_value(spec.get::<Value>("frame")?)?;
+                if frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.close_action.trim().is_empty())
+                {
+                    return Err(mlua::Error::runtime("window frame requires a close action"));
+                }
                 let revision: u64 = spec.get("revision").unwrap_or(1);
                 let node_val: Value = spec.get("node")?;
-                let node: UiNode = lua.from_value(node_val)?;
-                rt_open
-                    .upsert_app_window(AppWindowSpec {
+                let mut raw_json: serde_json::Value = lua.from_value(node_val)?;
+                normalize_empty_array_collections(&mut raw_json);
+                let node = UiNode::from_value(raw_json).map_err(mlua::Error::runtime)?;
+                let spec = AppWindowSpec {
                         window_id,
                         owner_mod_id,
                         owner_generation,
@@ -591,19 +632,32 @@ fn install_windows_bindings(
                         height,
                         min_width,
                         min_height,
+                        frame,
                         revision,
                         node,
-                    })
-                    .map_err(mlua::Error::runtime)
+                };
+                if let Some(draft) = open_reload.lock().as_mut() {
+                    if spec.owner_mod_id != draft.owner || spec.owner_generation != draft.generation {
+                        return Err(mlua::Error::runtime("stale window owner during reload"));
+                    }
+                    draft.windows.insert(spec.window_id.clone(), spec);
+                    Ok(revision)
+                } else {
+                    rt_open.upsert_app_window(spec).map_err(mlua::Error::runtime)
+                }
             })
             .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
     let rt_close = runtime.clone();
+    let close_reload = reload_draft.clone();
     win_tbl
         .set(
             "close",
             lua.create_function(move |_, (owner_mod_id, window_id): (String, String)| {
+                if let Some(draft) = close_reload.lock().as_mut() {
+                    return Ok(draft.owner == owner_mod_id && draft.windows.remove(&window_id).is_some());
+                }
                 Ok(rt_close.close_app_window(&owner_mod_id, &window_id))
             })
             .map_err(|e| e.to_string())?,
@@ -672,4 +726,39 @@ fn install_i18n_bindings(
         )
         .map_err(|e| e.to_string())?;
     host.set("i18n", i18n_tbl).map_err(|e| e.to_string())
+}
+
+/// Convert empty Luau tables (`{}`) on known array-typed UI fields into JSON arrays (`[]`).
+fn normalize_empty_array_collections(val: &mut serde_json::Value) {
+    const ARRAY_KEYS: &[&str] = &[
+        "children",
+        "options",
+        "states",
+        "tabs",
+        "columns",
+        "rows",
+        "cells",
+        "layoutRefs",
+        "slides",
+    ];
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if ARRAY_KEYS.contains(&k.as_str())
+                    && let serde_json::Value::Object(inner) = v
+                    && inner.is_empty()
+                {
+                    *v = serde_json::Value::Array(Vec::new());
+                    continue;
+                }
+                normalize_empty_array_collections(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_empty_array_collections(item);
+            }
+        }
+        _ => {}
+    }
 }
