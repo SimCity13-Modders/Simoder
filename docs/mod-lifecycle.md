@@ -62,6 +62,39 @@ recreated; Simoder does not guess unverified consumer layouts.
 
 ## UI HotReload boundary
 
+The optional startup setting `hotReload.enabled` in `config.toon`
+(`hot_reload.enabled` in TOML) overrides the developer-mode default for
+script package change detection and Luau, JavaScript and TypeScript reload. Restart SimCity after changing this setting.
+The detector reports stable edits and validates manifest, script compilation and
+initialization. Luau stages replacement registrations inside a transaction in Base and
+JavaScript initializes in a detached QuickJS sandbox. An enabled JavaScript
+package runs in the script scheduler. Stable edits to emitted JavaScript can
+replace its VM when the active manifest and declared assets still match.
+The JavaScript host currently runs lifecycle callbacks and routes logs. PROP
+effects and delayed game actions are unavailable in this path.
+TypeScript packages declare `language = "typescript"` and a `.ts` or `.tsx`
+entry under `scripts/`. Simoder compiles local TypeScript modules without Node.js
+and stores generated JavaScript and source maps under `mods/cache/typescript`.
+TSX uses the installed Simoder-Base JSX runtime. Compilation checks syntax and
+module resolution; it does not check TypeScript types. Compilation errors and
+stale results leave the current QuickJS generation running. The obsolete
+`hotReload.typescriptToolchain` setting is accepted and ignored.
+Cache entries are authenticated with a key in the loader-owned `simoder/`
+directory. This protects against cache files supplied through a mod package;
+code that can modify the loader's data directory has the same user's access to
+the key. The compiler runs in a limited worker process and needs no Node.js.
+Luau stages the localization catalog, patches, window handlers, keybinds, interface
+exports and game flags together. Initializers can call
+`api.windows.wasOpenBeforeReload(id)` to republish an open window under the same ID.
+Syntax, initialization and publication errors retain the previous generation.
+
+Place display PNGs under `ui/images/` and TOON documents under `data/` or
+`locs/`. Access the immutable generation snapshot with `api.assets.image(path)`
+or `api.assets.toon(path)` in Luau, and `simoder.assets` in JavaScript and
+TypeScript. Paths are relative to the mod root. Image lookups return PNG data
+URLs, and document lookups return a fresh parsed value. A package can include
+up to 256 such files of up to 1 MiB each, totaling up to 4 MiB.
+
 HotReload is complete only when a committed source change can update the affected
 game UI, not merely the loader registry. The UI refresh transaction must refetch
 the data consumed by the affected view and invalidate or reconstruct the view when
