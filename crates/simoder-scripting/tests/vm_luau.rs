@@ -52,6 +52,7 @@ fn luau_vm_lifecycle_require_logs_and_sandbox() {
             },
         ],
     );
+    def.limits.budget_ms = 20;
 
     let mut vm = ScriptVm::spawn(
         mod_id("author.luau-demo", 1),
