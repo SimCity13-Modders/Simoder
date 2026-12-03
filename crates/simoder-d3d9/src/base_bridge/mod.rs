@@ -592,7 +592,7 @@ impl BaseRuntimeHost {
         let toon = lua.create_function(move |lua, path: String| {
             let Some(json) = assets.documents.get(&path) else { return Ok(Value::Nil) };
             let value: serde_json::Value = serde_json::from_str(json).map_err(mlua::Error::external)?;
-            lua.to_value(&value)
+            simoder_scripting::json_to_lua_value(lua, &value)
         }).map_err(|error| error.to_string())?;
         facade.set("toon", toon).map_err(|error| error.to_string())?;
         facade.set_readonly(true);
