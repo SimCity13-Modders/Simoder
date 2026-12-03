@@ -360,6 +360,7 @@ pub struct BaseRuntimeHost {
     _base_loader: Arc<Mutex<ModuleLoaderState>>,
     mod_loaders: Mutex<BTreeMap<String, Arc<Mutex<ModuleLoaderState>>>>,
     reload_draft: ReloadDraftSlot,
+    staging: bool,
 }
 
 impl BaseRuntimeHost {
@@ -423,10 +424,6 @@ impl BaseRuntimeHost {
         let host = Self::start_inner(
             scripts, runtime, backend, catalogs, true,
         )?;
-        {
-            let lua = host.lua.lock();
-            Self::bound_candidate_execution(&lua);
-        }
         let result = if let Ok(relative) = entry.strip_prefix(mod_dir.join("scripts")) {
             let key = relative.with_extension("");
             let key = key.to_str().ok_or("non-UTF-8 Luau entry path")?.replace('\\', "/");
@@ -500,6 +497,7 @@ impl BaseRuntimeHost {
             _base_loader: loader,
             mod_loaders: Mutex::new(BTreeMap::new()),
             reload_draft,
+            staging,
         })
     }
 
@@ -598,13 +596,22 @@ impl BaseRuntimeHost {
         facade.set_readonly(true);
         api.set("assets", facade).map_err(|error| error.to_string())?;
         api.set_readonly(true);
-        let mod_table = into_table(load_module(lua, loader, entry_key)?)?;
-        let entry: Function = mod_table
-            .get(entry_fn_name)
-            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
-        entry
-            .call::<()>(api)
-            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
+        if self.staging {
+            Self::bound_candidate_execution(lua);
+        }
+        let result = (|| {
+            let mod_table = into_table(load_module(lua, loader, entry_key)?)?;
+            let entry: Function = mod_table
+                .get(entry_fn_name)
+                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
+            entry
+                .call::<()>(api)
+                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
+        })();
+        if self.staging {
+            lua.remove_interrupt();
+        }
+        result
     }
 
     fn build_mod_api_table(
