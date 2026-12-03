@@ -203,7 +203,20 @@ impl ScriptScheduler {
 
     /// Atomically publish a staged candidate VM, cleanly retiring any older generation of the same mod.
     pub fn commit_staged(&self, identity: &ModIdentity) -> Result<CommitOutcome, ScriptError> {
-        let (old_vm, new_vm) = {
+        self.commit_staged_checked(identity, |_| Ok(()))
+    }
+
+    /// Publish a staged VM after validating its buffered startup commands.
+    ///
+    /// The validator must be read-only and must not call back into the scheduler. On
+    /// rejection, the candidate is discarded and the active VM remains registered. An
+    /// in-flight tick defers publication and leaves the staged candidate available to retry.
+    pub fn commit_staged_checked(
+        &self,
+        identity: &ModIdentity,
+        validate: impl FnOnce(&[ScriptPatchCommand]) -> Result<(), ScriptError>,
+    ) -> Result<CommitOutcome, ScriptError> {
+        let (old_vm, startup_logs, patch_commands) = {
             let mut state = self.state.lock();
             if state.shutting_down {
                 return Err(ScriptError::RuntimeClosed("scheduler is shutting down".into()));
@@ -217,34 +230,34 @@ impl ScriptScheduler {
                     identity.mod_id, identity.generation
                 )));
             }
-            let staged_vm = state.staged_vms.remove(&identity.mod_id).ok_or_else(|| {
-                ScriptError::StaleHandle(format!("no staged VM found for '{}'", identity.mod_id))
-            })?;
-            let prior = state.active_vms.remove(&identity.mod_id);
+            if state.active_generations.contains_key(&identity.mod_id)
+                && !state.active_vms.contains_key(&identity.mod_id)
+            {
+                return Err(ScriptError::SchedulerError(format!(
+                    "mod '{}' has a tick in flight; retry publication after the tick",
+                    identity.mod_id
+                )));
+            }
+            let staged_vm = state.staged_vms.remove(&identity.mod_id)
+                .expect("staged candidate under the same lock");
+            let patch_commands = staged_vm.take_patch_commands();
+            validate(&patch_commands)?;
+            // Commit before retiring the live VM while publication remains serialized.
+            staged_vm.commit()?;
+            let startup_logs = staged_vm.drain_logs();
+            let prior = state.active_vms.insert(identity.mod_id.clone(), staged_vm);
             if let Some(ref old) = prior {
                 retire_generation_metadata(&mut state, old.identity());
             }
-            (prior, staged_vm)
+            state.active_generations.insert(identity.mod_id.clone(), identity.generation);
+            state.hooks.activate_generation(identity);
+            if !state.turn_order.iter().any(|id| id == &identity.mod_id) {
+                state.turn_order.push_back(identity.mod_id.clone());
+            }
+            (prior, startup_logs, patch_commands)
         };
 
         let retired_generation = old_vm.map(|vm| retire_active_vm(vm).identity);
-
-        new_vm.commit()?;
-        let startup_logs = new_vm.drain_logs();
-        let patch_commands = new_vm.take_patch_commands();
-
-        let mut state = self.state.lock();
-        if state.shutting_down {
-            drop(state);
-            let _ = retire_active_vm(new_vm);
-            return Err(ScriptError::RuntimeClosed("scheduler is shutting down".into()));
-        }
-        state.active_generations.insert(identity.mod_id.clone(), identity.generation);
-        state.hooks.activate_generation(identity);
-        if !state.turn_order.iter().any(|id| id == &identity.mod_id) {
-            state.turn_order.push_back(identity.mod_id.clone());
-        }
-        state.active_vms.insert(identity.mod_id.clone(), new_vm);
 
         Ok(CommitOutcome {
             identity: identity.clone(),

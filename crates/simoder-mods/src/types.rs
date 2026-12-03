@@ -528,7 +528,7 @@ pub struct BinaryResourceDefinition {
 /// Validated `[scripts]` entry configuration declared in a `mod.toml` manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptModConfig {
-    /// Script runtime language (`"luau"` or `"js"`).
+    /// Script source language (`"luau"`, `"js"` or `"typescript"`).
     pub language: String,
     /// Normalized relative POSIX path to the entrypoint script inside the mod directory.
     pub entry: String,

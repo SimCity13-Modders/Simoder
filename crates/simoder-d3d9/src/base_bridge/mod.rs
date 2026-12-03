@@ -4,13 +4,14 @@
 //! `services/mods-ui.luau`) and binding private `__simoder_base.{ui, mods, keybinds}` capabilities.
 
 mod bindings;
+mod reload;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use mlua::{Function, Lua, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 use parking_lot::Mutex;
 use simoder_mods::{
     KeybindDescriptor, KeybindSnapshotEntry, UiPatchDescriptor, UiPatchEvent, UiViewObservation,
@@ -21,8 +22,25 @@ use self::bindings::{ModCatalogMap, install_private_host_table, load_mod_catalog
 use crate::app_windows::{AppWindowEvent, AppWindowSpec};
 use crate::runtime::{IntegratedSimoderRuntime, ModsUiSnapshot};
 
+/// Native effects accumulated by one initializer before it is committed.
+pub struct ModReloadDraft {
+    pub owner: String,
+    pub generation: u64,
+    pub windows: BTreeMap<String, AppWindowSpec>,
+    pub keybinds: Vec<KeybindDescriptor>,
+    pub skip_intro: bool,
+    /// Composed UI replacement supplied by Base if any pending patches changed.
+    pub ui_patches: Option<(u64, Vec<UiPatchDescriptor>)>,
+}
+
+type ReloadDraftSlot = Arc<Mutex<Option<ModReloadDraft>>>;
+
 /// Host UI transport state contract shared between runtime-owned and static global runtimes.
 pub trait UiStateHost: Send + Sync {
+    /// Commit the complete set of native effects for one script generation.
+    fn publish_mod_reload(&self, _draft: ModReloadDraft) -> Result<(), String> {
+        Err("script reload publication is unavailable".into())
+    }
     /// Read the latest cached EAWebKit view observation.
     fn get_ui_observation(&self) -> UiViewObservation;
     /// Replace active composed patches committed by `Simoder-Base`'s `ui-manager`.
@@ -64,6 +82,12 @@ pub trait UiStateHost: Send + Sync {
 }
 
 impl UiStateHost for IntegratedSimoderRuntime {
+    fn publish_mod_reload(&self, draft: ModReloadDraft) -> Result<(), String> {
+        self.replace_mod_authoring_effects(
+            &draft.owner, draft.generation, draft.windows.into_values().collect(),
+            Some((draft.keybinds, draft.skip_intro)), draft.ui_patches,
+        )
+    }
     fn get_ui_observation(&self) -> UiViewObservation {
         IntegratedSimoderRuntime::get_ui_observation(self)
     }
@@ -114,6 +138,9 @@ impl UiStateHost for IntegratedSimoderRuntime {
 }
 
 impl UiStateHost for &'static IntegratedSimoderRuntime {
+    fn publish_mod_reload(&self, draft: ModReloadDraft) -> Result<(), String> {
+        <IntegratedSimoderRuntime as UiStateHost>::publish_mod_reload(self, draft)
+    }
     fn get_ui_observation(&self) -> UiViewObservation {
         IntegratedSimoderRuntime::get_ui_observation(self)
     }
@@ -317,10 +344,11 @@ impl ModsActionBackend for RuntimeOnlyModsBackend {
 }
 
 struct ModuleLoaderState {
+    assets: Arc<simoder_scripting::ScriptAssets>,
+    trusted_base: bool,
     scripts: BTreeMap<String, String>,
     loaded: BTreeMap<String, Value>,
     loading: HashSet<String>,
-    stack: Vec<String>,
 }
 
 /// Embedded sandboxed `mlua` Luau runtime hosting `Simoder-Base` UI composition and `mods-ui`.
@@ -329,6 +357,9 @@ pub struct BaseRuntimeHost {
     runtime: Arc<dyn UiStateHost>,
     backend: Arc<dyn ModsActionBackend>,
     catalogs: ModCatalogMap,
+    _base_loader: Arc<Mutex<ModuleLoaderState>>,
+    mod_loaders: Mutex<BTreeMap<String, Arc<Mutex<ModuleLoaderState>>>>,
+    reload_draft: ReloadDraftSlot,
 }
 
 impl BaseRuntimeHost {
@@ -348,7 +379,7 @@ impl BaseRuntimeHost {
                 (base_dir.to_path_buf(), loc, cat),
             );
         }
-        Self::start_inner(scripts, runtime, backend, catalogs)
+        Self::start_inner(scripts, runtime, backend, catalogs, false)
     }
 
     /// Boot `Simoder-Base` from an explicit canonical map (`"init"`, `"services/ui-manager"`, ...).
@@ -362,7 +393,61 @@ impl BaseRuntimeHost {
             runtime,
             backend,
             Arc::new(Mutex::new(BTreeMap::new())),
+            false,
         )
+    }
+
+    /// Run a mod initializer against a separate in-memory host before publication.
+    #[cfg(windows)]
+    pub(crate) fn stage_mod_for_reload(
+        base_dir: &Path,
+        mod_dir: &Path,
+        mod_id: &str,
+        entry: &Path,
+        mut observation: UiViewObservation,
+    ) -> Result<(), String> {
+        let runtime = Arc::new(IntegratedSimoderRuntime::new());
+        if observation.locale.is_empty() {
+            observation.locale = simoder_formats::config::DEFAULT_LOCALE_TAG.into();
+        }
+        let locale = observation.locale.clone();
+        let base_catalog = load_mod_catalog(simoder_mods::RESERVED_BASE_MOD_ID, base_dir, &locale)?;
+        load_mod_catalog(mod_id, mod_dir, &locale)?;
+        runtime.set_ui_observation(observation);
+        let backend = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+        let scripts = read_luau_scripts_tree(&base_dir.join("scripts"))?;
+        let catalogs = Arc::new(Mutex::new(BTreeMap::from([(
+            simoder_mods::RESERVED_BASE_MOD_ID.to_owned(),
+            (base_dir.to_owned(), locale, base_catalog),
+        )])));
+        let host = Self::start_inner(
+            scripts, runtime, backend, catalogs, true,
+        )?;
+        {
+            let lua = host.lua.lock();
+            Self::bound_candidate_execution(&lua);
+        }
+        let result = if let Ok(relative) = entry.strip_prefix(mod_dir.join("scripts")) {
+            let key = relative.with_extension("");
+            let key = key.to_str().ok_or("non-UTF-8 Luau entry path")?.replace('\\', "/");
+            host.run_sandboxed_mod_from_dir(mod_id, mod_id, 1, mod_dir, &key, "onEnable")
+        } else {
+            let source = fs::read_to_string(entry).map_err(|error| error.to_string())?;
+            host.run_sandboxed_mod_script(mod_id, 1, &source, "onEnable")
+        };
+        result.and_then(|()| host.refresh_ui())
+    }
+
+    /// Bound candidate startup and initialization without changing the live VM budget.
+    fn bound_candidate_execution(lua: &Lua) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        lua.set_interrupt(move |_| {
+            if std::time::Instant::now() >= deadline {
+                Err(mlua::Error::runtime("Luau candidate exceeded its execution budget"))
+            } else {
+                Ok(mlua::VmState::Continue)
+            }
+        });
     }
 
     fn start_inner(
@@ -370,6 +455,7 @@ impl BaseRuntimeHost {
         runtime: Arc<dyn UiStateHost>,
         backend: Arc<dyn ModsActionBackend>,
         catalogs: ModCatalogMap,
+        staging: bool,
     ) -> Result<Self, String> {
         if !scripts.contains_key("init") {
             return Err("Simoder-Base script tree is missing 'init.luau'".into());
@@ -377,15 +463,21 @@ impl BaseRuntimeHost {
 
         let lua = Lua::new();
         let _ = lua.set_memory_limit(BASE_MEMORY_LIMIT_BYTES);
-        install_private_host_table(&lua, runtime.clone(), backend.clone(), catalogs.clone())?;
+        if staging {
+            Self::bound_candidate_execution(&lua);
+        }
+        let reload_draft = Arc::new(Mutex::new(None));
+        install_private_host_table(
+            &lua, runtime.clone(), backend.clone(), catalogs.clone(), !staging, reload_draft.clone(),
+        )?;
 
         let loader = Arc::new(Mutex::new(ModuleLoaderState {
+            assets: Default::default(),
+            trusted_base: true,
             scripts,
             loaded: BTreeMap::new(),
             loading: HashSet::new(),
-            stack: Vec::new(),
         }));
-        install_require(&lua, loader.clone())?;
         lua.sandbox(true).map_err(|e| format!("failed enabling Luau sandbox: {e}"))?;
 
         let init_table = load_module(&lua, &loader, "init")?;
@@ -405,6 +497,9 @@ impl BaseRuntimeHost {
             runtime,
             backend,
             catalogs,
+            _base_loader: loader,
+            mod_loaders: Mutex::new(BTreeMap::new()),
+            reload_draft,
         })
     }
 
@@ -448,18 +543,10 @@ impl BaseRuntimeHost {
         entry_fn_name: &str,
     ) -> Result<(), String> {
         let lua = self.lua.lock();
-        let api = self.build_mod_api_table(&lua, mod_id, mod_id, generation)?;
-        let mod_table: Table = lua
-            .load(source)
-            .set_name(format!("@mod/{mod_id}"))
-            .eval()
-            .map_err(|e| format!("mod '{mod_id}' load error: {e}"))?;
-        let entry: Function = mod_table
-            .get(entry_fn_name)
-            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
-        entry
-            .call::<()>(api)
-            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
+        let loader = ModuleLoaderState::for_mod(BTreeMap::from([("init".into(), source.into())]));
+        self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, "init", entry_fn_name)?;
+        self.mod_loaders.lock().insert(mod_id.to_owned(), loader);
+        Ok(())
     }
 
     /// Load a multi-file Luau mod from `mod_dir/scripts` with scoped `require`, `locs/*.toon`,
@@ -474,6 +561,7 @@ impl BaseRuntimeHost {
         entry_fn_name: &str,
     ) -> Result<(), String> {
         let scripts = read_luau_scripts_tree(&mod_dir.join("scripts"))?;
+        let lua = self.lua.lock();
         let loc = self.runtime.get_ui_observation().locale;
         if let Ok(cat) = load_mod_catalog(mod_id, mod_dir, &loc) {
             self.catalogs
@@ -481,31 +569,41 @@ impl BaseRuntimeHost {
                 .insert(mod_id.to_string(), (mod_dir.to_path_buf(), loc, cat));
         }
 
-        let lua = self.lua.lock();
-        let api = self.build_mod_api_table(&lua, mod_id, mod_name, generation)?;
-        let prev_require: Value = lua
-            .globals()
-            .get("require")
-            .map_err(|e| format!("missing base require: {e}"))?;
-        let mod_loader = Arc::new(Mutex::new(ModuleLoaderState {
-            scripts,
-            loaded: BTreeMap::new(),
-            loading: HashSet::new(),
-            stack: Vec::new(),
-        }));
-        install_require(&lua, mod_loader.clone())?;
-        let load_res = (|| -> Result<(), String> {
-            let mod_val = load_module(&lua, &mod_loader, entry_key)?;
-            let mod_table = into_table(mod_val)?;
-            let entry: Function = mod_table
-                .get(entry_fn_name)
-                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
-            entry
-                .call::<()>(api)
-                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
-        })();
-        let _ = lua.globals().set("require", prev_require);
-        load_res
+        let mod_loader = ModuleLoaderState::for_mod(scripts);
+        mod_loader.lock().assets = crate::script_assets::load(mod_dir)?;
+        self.initialize_mod(&lua, mod_id, mod_name, generation, &mod_loader, entry_key, entry_fn_name)?;
+        self.mod_loaders.lock().insert(mod_id.to_owned(), mod_loader);
+        Ok(())
+    }
+
+    /// Bind the same scoped API and module resolver at startup and on replacement.
+    fn initialize_mod(
+        &self, lua: &Lua, mod_id: &str, mod_name: &str, generation: u64,
+        loader: &Arc<Mutex<ModuleLoaderState>>, entry_key: &str, entry_fn_name: &str,
+    ) -> Result<(), String> {
+        let api = self.build_mod_api_table(lua, mod_id, mod_name, generation)?;
+        let assets = loader.lock().assets.clone();
+        let facade = lua.create_table().map_err(|error| error.to_string())?;
+        let images = assets.clone();
+        let image = lua.create_function(move |_, path: String| Ok(images.images.get(&path).cloned()))
+            .map_err(|error| error.to_string())?;
+        facade.set("image", image).map_err(|error| error.to_string())?;
+        let toon = lua.create_function(move |lua, path: String| {
+            let Some(json) = assets.documents.get(&path) else { return Ok(Value::Nil) };
+            let value: serde_json::Value = serde_json::from_str(json).map_err(mlua::Error::external)?;
+            lua.to_value(&value)
+        }).map_err(|error| error.to_string())?;
+        facade.set("toon", toon).map_err(|error| error.to_string())?;
+        facade.set_readonly(true);
+        api.set("assets", facade).map_err(|error| error.to_string())?;
+        api.set_readonly(true);
+        let mod_table = into_table(load_module(lua, loader, entry_key)?)?;
+        let entry: Function = mod_table
+            .get(entry_fn_name)
+            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
+        entry
+            .call::<()>(api)
+            .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
     }
 
     fn build_mod_api_table(
@@ -561,6 +659,7 @@ impl BaseRuntimeHost {
 
         let kb_api = lua.create_table().map_err(|e| e.to_string())?;
         let kb_backend = self.backend.clone();
+        let kb_reload = self.reload_draft.clone();
         let kb_mod_id = mod_id.to_string();
         let kb_svc: Table = services
             .get("keybind-dispatcher")
@@ -600,9 +699,16 @@ impl BaseRuntimeHost {
                             .map_err(mlua::Error::runtime)?,
                         default_chord,
                     };
-                    let full_id = kb_backend
-                        .register_keybind(desc)
-                        .map_err(mlua::Error::runtime)?;
+                    let full_id = if let Some(draft) = kb_reload.lock().as_mut() {
+                        if draft.owner != kb_mod_id || draft.generation != generation {
+                            return Err(mlua::Error::runtime("stale keybind owner during reload"));
+                        }
+                        let full_id = desc.canonical_id();
+                        draft.keybinds.push(desc);
+                        full_id
+                    } else {
+                        kb_backend.register_keybind(desc).map_err(mlua::Error::runtime)?
+                    };
                     if let Some(cb) = handler {
                         let bind_fn: Function = lua.registry_value(&kb_bind_key)?;
                         bind_fn.call::<()>((kb_mod_id.as_str(), action_id.as_str(), cb))?;
@@ -616,12 +722,20 @@ impl BaseRuntimeHost {
 
         let game_api = lua.create_table().map_err(|e| e.to_string())?;
         let rt_for_skip = self.runtime.clone();
+        let skip_reload = self.reload_draft.clone();
         let mod_id_for_skip = mod_id.to_string();
         game_api
             .set(
                 "setSkipIntro",
                 lua.create_function(move |_, enabled: bool| {
-                    rt_for_skip.set_mod_skip_intro(&mod_id_for_skip, enabled);
+                    if let Some(draft) = skip_reload.lock().as_mut() {
+                        if draft.owner != mod_id_for_skip || draft.generation != generation {
+                            return Err(mlua::Error::runtime("stale game action owner during reload"));
+                        }
+                        draft.skip_intro = enabled;
+                    } else {
+                        rt_for_skip.set_mod_skip_intro(&mod_id_for_skip, enabled);
+                    }
                     Ok(())
                 })
                 .map_err(|e| e.to_string())?,
@@ -639,7 +753,6 @@ impl BaseRuntimeHost {
         api.set("keybinds", kb_api).map_err(|e| e.to_string())?;
         api.set("i18n", mod_i18n).map_err(|e| e.to_string())?;
         api.set("game", game_api).map_err(|e| e.to_string())?;
-        api.set_readonly(true);
         Ok(api)
     }
 
@@ -658,10 +771,10 @@ impl BaseRuntimeHost {
 
     /// Revoke all UI patches, windows, devTools, interfaces, keybinds, and game flags owned by `mod_id`.
     pub fn revoke_mod_in_base(&self, mod_id: &str) {
+        let lua = self.lua.lock();
         self.runtime.revoke_mod_game_actions(mod_id);
         self.runtime.close_mod_app_windows(mod_id);
         self.catalogs.lock().remove(mod_id);
-        let lua = self.lua.lock();
         if let Ok(exports) = lua.globals().get::<Table>("__simoder_base_exports")
             && let Ok(services) = exports.get::<Table>("services")
         {
@@ -679,6 +792,7 @@ impl BaseRuntimeHost {
                 }
             }
         }
+        self.mod_loaders.lock().remove(mod_id);
     }
 
     /// Invoke `exports.onDisable()` during clean shutdown.
@@ -705,7 +819,8 @@ fn into_table(val: Value) -> Result<Table, String> {
     }
 }
 
-fn read_luau_scripts_tree(scripts_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+/// Read the module tree used by the Base host and script candidate validator.
+pub(crate) fn read_luau_scripts_tree(scripts_dir: &Path) -> Result<BTreeMap<String, String>, String> {
     let meta = fs::symlink_metadata(scripts_dir).map_err(|e| {
         format!(
             "Simoder-Base scripts directory unavailable '{}': {e}",
@@ -794,7 +909,7 @@ fn load_module(lua: &Lua, state: &Arc<Mutex<ModuleLoaderState>>, key: &str) -> R
     if let Some(cached) = state.lock().loaded.get(key) {
         return Ok(cached.clone());
     }
-    let source = {
+    let (source, trusted_base) = {
         let mut st = state.lock();
         if st.loading.contains(key) {
             return Err(format!("cyclic require detected for '{key}'"));
@@ -803,33 +918,126 @@ fn load_module(lua: &Lua, state: &Arc<Mutex<ModuleLoaderState>>, key: &str) -> R
             return Err(format!("module '{key}' not found in Simoder-Base scripts"));
         };
         st.loading.insert(key.to_string());
-        st.stack.push(key.to_string());
-        src
+        (src, st.trusted_base)
     };
 
-    let result = lua
-        .load(&source)
-        .set_name(format!("@simoder.base/{key}.luau"))
-        .eval::<Value>();
+    let result = (|| {
+        let environment = lua.create_table()?;
+        if trusted_base {
+            let fallback = lua.create_table()?;
+            fallback.set("__index", lua.globals())?;
+            fallback.set_readonly(true);
+            environment.set_metatable(Some(fallback))?;
+        } else {
+            // Only copy public sandbox primitives. The shared VM also hosts Base's private capabilities.
+            let globals = lua.globals();
+            for name in [
+                "_VERSION", "assert", "bit32", "buffer", "coroutine", "error", "gcinfo",
+                "getmetatable", "ipairs", "math", "next", "os", "pairs", "pcall", "print",
+                "rawequal", "rawget", "rawlen", "rawset", "select", "setmetatable", "string",
+                "table", "tonumber", "tostring", "type", "typeof", "unpack", "utf8", "vector",
+                "xpcall",
+            ] {
+                environment.raw_set(name, globals.get::<Value>(name)?)?;
+            }
+            environment.raw_set("_G", environment.clone())?;
+        }
+        let caller = key.to_owned();
+        let resolver = Arc::downgrade(state);
+        environment.set("require", lua.create_function(move |lua, request: String| {
+            let resolver = resolver.upgrade().ok_or_else(|| mlua::Error::runtime("module generation retired"))?;
+            let requested = resolve_require_path(Some(&caller), &request).map_err(mlua::Error::runtime)?;
+            load_module(lua, &resolver, &requested).map_err(mlua::Error::runtime)
+        })?)?;
+        environment.set_readonly(true);
+        lua.load(&source)
+            .set_name(format!("@{key}.luau"))
+            .set_environment(environment)
+            .eval::<Value>()
+    })();
 
     let mut st = state.lock();
-    st.stack.pop();
     st.loading.remove(key);
     let val = result.map_err(|e| format!("error loading '{key}.luau': {e}"))?;
     st.loaded.insert(key.to_string(), val.clone());
     Ok(val)
 }
 
-fn install_require(lua: &Lua, state: Arc<Mutex<ModuleLoaderState>>) -> Result<(), String> {
-    let require_fn = lua
-        .create_function(move |lua, req: String| {
-            let caller = state.lock().stack.last().cloned();
-            let resolved =
-                resolve_require_path(caller.as_deref(), &req).map_err(mlua::Error::runtime)?;
-            load_module(lua, &state, &resolved).map_err(mlua::Error::runtime)
-        })
-        .map_err(|e| e.to_string())?;
-    lua.globals()
-        .set("require", require_fn)
-        .map_err(|e| e.to_string())
+#[cfg(test)]
+mod module_generation_tests {
+    use super::*;
+
+    /// A failing initializer can write to its draft host without touching active state.
+    #[cfg(windows)]
+    #[test]
+    fn stages_luau_with_detached_effects() {
+        let package = tempfile::tempdir().unwrap();
+        let base = package.path().join("base");
+        let base_scripts = base.join("scripts");
+        std::fs::create_dir_all(&base_scripts).unwrap();
+        std::fs::write(base_scripts.join("init.luau"), r#"
+local host = __simoder_base
+assert(host.net == nil and host.system == nil)
+assert(host.windows.invokeDevUi("owner", "window", "inspector", "show") == "unavailable")
+local function service()
+    return { forMod = function() return {} end }
+end
+return {
+    onEnable = function() end,
+    services = {
+        ["ui-manager"] = service(),
+        ["window-manager"] = service(),
+        ["mod-interfaces"] = service(),
+        ["dev-tools"] = service(),
+        ["i18n"] = service(),
+        ["keybind-dispatcher"] = { register = function() end },
+        ["mods-ui"] = { refresh = function() end },
+    },
 }
+"#).unwrap();
+        let root = package.path().join("mod");
+        let scripts = root.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let entry = scripts.join("init.luau");
+        let stage = || BaseRuntimeHost::stage_mod_for_reload(
+            &base, &root, "test.luau", &entry, UiViewObservation::default(),
+        );
+        std::fs::write(&entry, "return { onEnable = function(api) api.game.setSkipIntro(true) end }").unwrap();
+        stage().unwrap();
+        std::fs::write(&entry, r#"
+return { onEnable = function(api)
+    api.game.setSkipIntro(true)
+    error("initializer rejected")
+end }
+"#).unwrap();
+        let error = stage().unwrap_err();
+        assert!(error.contains("initializer rejected"), "{error}");
+    }
+
+    /// Resolve a lazy relative import against the function's original generation.
+    #[test]
+    fn callback_resolves_its_own_modules_after_a_second_generation_loads() {
+        let lua = Lua::new();
+        let generation = |value: &str| {
+            Arc::new(Mutex::new(ModuleLoaderState {
+                assets: Default::default(),
+                trusted_base: false,
+                scripts: BTreeMap::from([
+                    ("ui/init".into(), "return function() return require('./value') end".into()),
+                    ("ui/value".into(), format!("return '{value}'")),
+                ]),
+                loaded: BTreeMap::new(),
+                loading: HashSet::new(),
+            }))
+        };
+        let first = generation("first");
+        let second = generation("second");
+        let Value::Function(old) = load_module(&lua, &first, "ui/init").unwrap() else { panic!("expected function") };
+        let Value::Function(new) = load_module(&lua, &second, "ui/init").unwrap() else { panic!("expected function") };
+        assert_eq!(new.call::<String>(()).unwrap(), "second");
+        assert_eq!(old.call::<String>(()).unwrap(), "first");
+        drop(first);
+        assert!(old.call::<String>(()).is_err());
+    }
+}
+
