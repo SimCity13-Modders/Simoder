@@ -93,7 +93,7 @@ pub fn interpolate_template(template: &str, params: &HashMap<String, String>) ->
             }
             let start = idx + 1;
             let mut end = None;
-            while let Some((j, c2)) = chars.next() {
+            for (j, c2) in chars.by_ref() {
                 if c2 == '}' {
                     end = Some(j);
                     break;
@@ -186,7 +186,7 @@ fn flatten_toon_locale_object(
             format!("{prefix}.{k}")
         };
         match v {
-            ToonValue::Object(nested) => flatten_toon_locale_object(&full_key, &nested, out)?,
+            ToonValue::Object(nested) => flatten_toon_locale_object(&full_key, nested, out)?,
             ToonValue::String(s) => insert_bounded_locale_entry(out, full_key, s.clone())?,
             ToonValue::Bool(b) => insert_bounded_locale_entry(out, full_key, b.to_string())?,
             ToonValue::Number(n) => insert_bounded_locale_entry(out, full_key, n.to_string())?,
