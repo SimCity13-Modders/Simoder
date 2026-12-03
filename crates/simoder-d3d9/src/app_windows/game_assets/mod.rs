@@ -4,11 +4,14 @@
 //! shared across external `AppWindow`s, Launcher `EAWebKit` fallback injection, and `UiKit.GameLayout`.
 
 pub mod css;
+pub mod fonts;
 pub mod layouts;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use dbpf::{IndexEntry, Package, ResourceId};
@@ -17,11 +20,12 @@ use serde_json::Value;
 use walkdir::WalkDir;
 
 pub use css::{
-    COMPATIBILITY_BASE_STYLE_IDS, COMPATIBILITY_FALLBACK_CSS, COMPATIBILITY_HUD_STYLE_IDS,
+    COMPATIBILITY_BASE_STYLE_IDS, COMPATIBILITY_HUD_STYLE_IDS,
     LAUNCHER_ACTIVE_AUTOGEN_CLASSES, active_autogen_styles, compatibility_hud_gradients,
     detect_stylesheet_name, inline_css_asset_data_urls, rewrite_css_asset_urls,
     sanitize_stylesheet_text, sanitize_virtual_asset_path,
 };
+pub use fonts::{GameFontDescriptor, format_font_face_css, parse_opentype_descriptor};
 pub use layouts::{
     GROUP_LAYOUT, GameLayoutSummary, TYPE_LAYOUT, extract_layout_comment, fnv1_lower,
     load_and_inline_layout, resolve_layout_instance,
@@ -31,23 +35,67 @@ const TYPE_CSS: u32 = 0x2C97_8DB6;
 const TYPE_PNG: u32 = 0x2F7D_0004;
 const TYPE_JPG: u32 = 0x3F86_62EA;
 const TYPE_GIF: u32 = 0x2F7D_0007;
+const TYPE_FONT: u32 = 0x276C_A4B9;
+const TYPE_JS: u32 = 0x6777_1F5C;
+const GROUP_JS: u32 = 0x4046_4200;
+const INSTANCE_SCRUI_JS: u32 = 0x7D14_BE70;
 
 static SHARED_GAME_ASSETS: OnceLock<Mutex<Option<Arc<GameUiAssetProvider>>>> = OnceLock::new();
+static SHARED_GAME_DATA_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 fn shared_assets_slot() -> &'static Mutex<Option<Arc<GameUiAssetProvider>>> {
     SHARED_GAME_ASSETS.get_or_init(|| Mutex::new(None))
 }
 
+fn shared_data_dir_slot() -> &'static Mutex<Option<PathBuf>> {
+    SHARED_GAME_DATA_DIR.get_or_init(|| Mutex::new(None))
+}
+
+/// Record the `SimCityData` directory for lazy initialization of [`shared_game_assets`]
+/// and pre-warm the index on a background thread so neither `simoder-bootstrap` nor
+/// WebView2's STA thread stalls on first CSS load.
+pub fn configure_shared_game_data_dir(simcity_data_dir: &Path) {
+    *shared_data_dir_slot().lock() = Some(simcity_data_dir.to_path_buf());
+    #[cfg(not(test))]
+    {
+        static WARMUP_STARTED: AtomicBool = AtomicBool::new(false);
+        if simcity_data_dir.is_dir()
+            && shared_assets_slot().lock().is_none()
+            && WARMUP_STARTED
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _ = std::thread::Builder::new()
+                .name("simoder-assets-warmup".to_string())
+                .spawn(|| {
+                    let _ = shared_game_assets();
+                });
+        }
+    }
+}
+
 /// Index `simcity_data_dir` once and store it as the process-wide shared [`GameUiAssetProvider`].
 pub fn set_shared_game_assets(simcity_data_dir: &Path) -> Arc<GameUiAssetProvider> {
+    configure_shared_game_data_dir(simcity_data_dir);
     let provider = GameUiAssetProvider::open_data_dir(simcity_data_dir);
     *shared_assets_slot().lock() = Some(Arc::clone(&provider));
     provider
 }
 
-/// Return the currently configured process-wide [`GameUiAssetProvider`], if initialized.
+/// Return the currently configured process-wide [`GameUiAssetProvider`], initializing lazily
+/// from [`configure_shared_game_data_dir`] when needed.
 pub fn shared_game_assets() -> Option<Arc<GameUiAssetProvider>> {
-    shared_assets_slot().lock().clone()
+    if let Some(existing) = shared_assets_slot().lock().clone() {
+        return Some(existing);
+    }
+    let dir = shared_data_dir_slot().lock().clone()?;
+    let provider = GameUiAssetProvider::open_data_dir(&dir);
+    let mut slot = shared_assets_slot().lock();
+    if let Some(existing) = slot.as_ref() {
+        return Some(Arc::clone(existing));
+    }
+    *slot = Some(Arc::clone(&provider));
+    Some(provider)
 }
 
 fn package_sort_rank(path: &Path) -> (u8, String) {
@@ -70,14 +118,14 @@ fn package_sort_rank(path: &Path) -> (u8, String) {
     (rank, path.to_string_lossy().to_ascii_lowercase())
 }
 
-/// @summary File-backed package index that does not retain a full-file memory mapping.
+/// File-backed package index that does not retain a full-file memory mapping.
 struct PackageIndex {
     path: PathBuf,
     entries: HashMap<ResourceId, IndexEntry>,
 }
 
 impl PackageIndex {
-    /// @summary Read and decode one indexed resource using bounded file I/O.
+    /// Read and decode one indexed resource using bounded file I/O.
     fn read(&self, id: ResourceId) -> Option<Vec<u8>> {
         let entry = self.entries.get(&id)?;
         let len = usize::try_from(entry.stored_len()).ok()?;
@@ -99,7 +147,11 @@ pub struct GameUiAssetProvider {
     packages: Vec<PackageIndex>,
     by_type_instance: HashMap<(u32, u32), (usize, ResourceId)>,
     by_instance: HashMap<u32, (usize, ResourceId)>,
-    layout_summaries: Vec<GameLayoutSummary>,
+    font_entries: Vec<(u32, usize, ResourceId)>,
+    scrui_js_entry: Option<(usize, ResourceId)>,
+    layout_entries: Vec<(u32, usize, ResourceId, u32)>,
+    cached_layout_summaries: OnceLock<Vec<GameLayoutSummary>>,
+    cached_layouts: Mutex<HashMap<u32, Arc<Value>>>,
     cached_bundle_css: Option<String>,
     cached_launcher_css: OnceLock<String>,
 }
@@ -110,6 +162,8 @@ impl GameUiAssetProvider {
         let mut packages = Vec::new();
         let mut by_type_instance = HashMap::new();
         let mut by_instance = HashMap::new();
+        let mut font_entries: BTreeMap<u32, (usize, ResourceId)> = BTreeMap::new();
+        let mut scrui_js_entry: Option<(usize, ResourceId)> = None;
         let mut layout_entries: BTreeMap<u32, (usize, ResourceId, u32)> = BTreeMap::new();
 
         if simcity_data_dir.is_dir() {
@@ -157,7 +211,14 @@ impl GameUiAssetProvider {
                     by_type_instance.insert((entry.id.type_id, entry.id.instance), (pkg_idx, entry.id));
                     by_instance.insert(entry.id.instance, (pkg_idx, entry.id));
                     entries.entry(entry.id).or_insert_with(|| entry.clone());
-                    if entry.id.type_id == TYPE_LAYOUT && entry.id.group == GROUP_LAYOUT {
+                    if entry.id.type_id == TYPE_FONT {
+                        font_entries.insert(entry.id.instance, (pkg_idx, entry.id));
+                    } else if entry.id.type_id == TYPE_JS
+                        && entry.id.group == GROUP_JS
+                        && entry.id.instance == INSTANCE_SCRUI_JS
+                    {
+                        scrui_js_entry = Some((pkg_idx, entry.id));
+                    } else if entry.id.type_id == TYPE_LAYOUT && entry.id.group == GROUP_LAYOUT {
                         layout_entries.insert(
                             entry.id.instance,
                             (pkg_idx, entry.id, entry.decompressed_size),
@@ -168,25 +229,25 @@ impl GameUiAssetProvider {
             }
         }
 
-        let mut layout_summaries = Vec::with_capacity(layout_entries.len());
-        for (inst, (pkg_idx, res_id, size_bytes)) in layout_entries {
-            let comment = packages
-                .get(pkg_idx)
-                .and_then(|pkg| pkg.read(res_id))
-                .map(|bytes| extract_layout_comment(&bytes))
-                .unwrap_or_default();
-            layout_summaries.push(GameLayoutSummary {
-                instance: format!("{inst:08X}"),
-                comment,
-                size_bytes,
-            });
-        }
+        let indexed_fonts: Vec<(u32, usize, ResourceId)> = font_entries
+            .into_iter()
+            .map(|(inst, (pkg_idx, res_id))| (inst, pkg_idx, res_id))
+            .collect();
+
+        let indexed_layouts: Vec<(u32, usize, ResourceId, u32)> = layout_entries
+            .into_iter()
+            .map(|(inst, (pkg_idx, res_id, size_bytes))| (inst, pkg_idx, res_id, size_bytes))
+            .collect();
 
         let mut provider = Self {
             packages,
             by_type_instance,
             by_instance,
-            layout_summaries,
+            font_entries: indexed_fonts,
+            scrui_js_entry,
+            layout_entries: indexed_layouts,
+            cached_layout_summaries: OnceLock::new(),
+            cached_layouts: Mutex::default(),
             cached_bundle_css: None,
             cached_launcher_css: OnceLock::new(),
         };
@@ -200,6 +261,14 @@ impl GameUiAssetProvider {
 
     fn build_stylesheet_bundle(&self) -> String {
         let mut parts = Vec::new();
+        for &(inst, pkg_idx, res_id) in &self.font_entries {
+            let Some(bytes) = self.read_resource(pkg_idx, res_id) else {
+                continue;
+            };
+            if let Some(desc) = parse_opentype_descriptor(inst, &bytes) {
+                parts.push(format_font_face_css(&desc));
+            }
+        }
         for inst in COMPATIBILITY_HUD_STYLE_IDS {
             let Some(&(pkg_idx, res_id)) = self.by_type_instance.get(&(TYPE_CSS, inst)) else {
                 continue;
@@ -214,7 +283,6 @@ impl GameUiAssetProvider {
             let grads = compatibility_hud_gradients(&cleaned);
             parts.push(rewrite_css_asset_urls(&grads));
         }
-        parts.push(COMPATIBILITY_FALLBACK_CSS.to_string());
         parts.join("\n")
     }
 
@@ -244,7 +312,6 @@ impl GameUiAssetProvider {
             let grads = compatibility_hud_gradients(&filtered);
             parts.push(inline_css_asset_data_urls(&grads, |p| self.read_asset(p)));
         }
-        parts.push(COMPATIBILITY_FALLBACK_CSS.to_string());
         parts.join("\n")
     }
 
@@ -286,17 +353,62 @@ impl GameUiAssetProvider {
         Some((mime, bytes))
     }
 
-    /// Load and recursively inline a declarative `.layout` JSON resource from `SimCityData`.
-    pub fn load_layout(&self, reference: &str) -> Result<Value, String> {
-        load_and_inline_layout(reference, &|inst| {
-            let &(pkg_idx, res_id) = self.by_type_instance.get(&(TYPE_LAYOUT, inst))?;
-            self.read_resource(pkg_idx, res_id)
-        })
+    /// Read an indexed OpenType/TrueType font resource (`0x276CA4B9`) by its hex instance ID.
+    pub fn read_font(&self, instance: u32) -> Option<(&'static str, Vec<u8>)> {
+        let &(pkg_idx, res_id) = self.by_type_instance.get(&(TYPE_FONT, instance))?;
+        let bytes = self.read_resource(pkg_idx, res_id)?;
+        let mime = if bytes.starts_with(b"OTTO") {
+            "font/otf"
+        } else {
+            "font/ttf"
+        };
+        Some((mime, bytes))
     }
 
-    /// Return summaries of all indexed declarative `.layout` resources.
+    /// Read SimCity's compiled `window.scrui` runtime (`7D14BE70.js`) directly from `SimCityData`.
+    pub fn read_scrui_runtime_js(&self) -> Option<Vec<u8>> {
+        let (pkg_idx, res_id) = self.scrui_js_entry?;
+        self.read_resource(pkg_idx, res_id)
+    }
+
+    /// Load and recursively inline a declarative `.layout` JSON resource from `SimCityData`.
+    pub fn load_layout(&self, reference: &str) -> Result<Value, String> {
+        let instance = resolve_layout_instance(reference)?;
+        if let Some(layout) = self.cached_layouts.lock().get(&instance).cloned() {
+            return Ok((*layout).clone());
+        }
+        let layout = load_and_inline_layout(reference, &|inst| {
+            let &(pkg_idx, res_id) = self.by_type_instance.get(&(TYPE_LAYOUT, inst))?;
+            self.read_resource(pkg_idx, res_id)
+        })?;
+        let mut cached = self.cached_layouts.lock();
+        // Keep the cache bounded when tools enumerate every layout in the installation.
+        if cached.len() < 128 {
+            cached.insert(instance, Arc::new(layout.clone()));
+        }
+        Ok(layout)
+    }
+
+    /// Return summaries of all indexed declarative `.layout` resources, extracting comments lazily.
     pub fn list_layouts(&self) -> &[GameLayoutSummary] {
-        &self.layout_summaries
+        self.cached_layout_summaries
+            .get_or_init(|| {
+                self.layout_entries
+                    .iter()
+                    .map(|&(inst, pkg_idx, res_id, size_bytes)| {
+                        let comment = self
+                            .read_resource(pkg_idx, res_id)
+                            .map(|bytes| extract_layout_comment(&bytes))
+                            .unwrap_or_default();
+                        GameLayoutSummary {
+                            instance: format!("{inst:08X}"),
+                            comment,
+                            size_bytes,
+                        }
+                    })
+                    .collect()
+            })
+            .as_slice()
     }
 }
 
@@ -309,7 +421,7 @@ mod tests {
 
 
 
-    /// @summary Resources remain readable after the initial package mapping is dropped.
+    /// Resources remain readable after the initial package mapping is dropped.
     #[test]
     fn reads_indexed_resources_without_retaining_package_mapping() {
         let dir = tempfile::tempdir().unwrap();
@@ -324,7 +436,7 @@ mod tests {
         assert!(provider.read_asset("example.png").is_none());
     }
 
-    /// @summary Compressed resource reads use the indexed file offset and RefPack decoder.
+    /// Compressed resource reads use the indexed file offset and RefPack decoder.
     #[test]
     fn reads_compressed_resource_from_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -404,7 +516,8 @@ mod tests {
         })
         .expect("module inline should succeed");
         assert_eq!(inlined["children"][0]["width"], 120);
-        assert_eq!(inlined["children"][0]["children"][0]["instanceID"], "10::2");
+        assert!(inlined["children"][0].get("layoutPath").is_none());
+        assert_eq!(inlined["children"][0]["children"][0]["instanceID"], fnv1_lower("10::2"));
 
         // Cycle must fail cleanly rather than recursing infinitely.
         let cyclic = serde_json::json!({

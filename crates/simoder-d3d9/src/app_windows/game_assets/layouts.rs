@@ -115,7 +115,7 @@ fn merge_module(
         children.extend(extra.iter().cloned());
     }
     for (key, value) in wrapper {
-        if key != "children" && key != "exposedProperties" {
+        if key != "children" && key != "exposedProperties" && key != "layoutPath" {
             result.insert(key.clone(), value.clone());
         }
     }
@@ -130,7 +130,7 @@ fn namespace_child_ids(node: &mut Value, prefix: &str) {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| id.to_string());
-        node["instanceID"] = Value::String(format!("{prefix}::{id_str}"));
+        node["instanceID"] = Value::Number(u64::from(fnv1_lower(&format!("{prefix}::{id_str}"))).into());
     }
     if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
         for child in children {
