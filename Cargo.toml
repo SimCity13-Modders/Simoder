@@ -5,6 +5,7 @@ members = [
     "crates/simoder-formats",
     "crates/simoder-mods",
     "crates/simoder-scripting",
+    "crates/simoder-typescript",
     "crates/simoder-crash",
     "crates/simoder-d3d9",
 ]
@@ -15,10 +16,10 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-dbpf = { git = "https://github.com/FluffyChi-Xing/fluffy-open-scp", rev = "42fd54a9390fa2fa354330cdd1451f5aa3e07538" }
-sc-properties = { git = "https://github.com/FluffyChi-Xing/fluffy-open-scp", rev = "42fd54a9390fa2fa354330cdd1451f5aa3e07538" }
-sc-format = { git = "https://github.com/FluffyChi-Xing/fluffy-open-scp", rev = "42fd54a9390fa2fa354330cdd1451f5aa3e07538" }
-rw4 = { git = "https://github.com/FluffyChi-Xing/fluffy-open-scp", rev = "42fd54a9390fa2fa354330cdd1451f5aa3e07538" }
+dbpf = "0.12"
+sc-properties = "0.12"
+sc-format = "0.12"
+rw4 = "0.12"
 goblin = { version = "0.9", default-features = false, features = ["pe32", "std", "alloc"] }
 anstyle = "1.0"
 base64 = "0.22"
