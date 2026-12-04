@@ -13,7 +13,7 @@ use common::{MockPropHost, luau_def, mod_id, sample_tgi};
 fn luau_vm_lifecycle_require_logs_and_sandbox() {
     let pool = AggregateMemoryPool::new();
     let host = MockPropHost::new();
-    let def = luau_def(
+    let mut def = luau_def(
         "author.luau-demo",
         r#"
             local helper = require("./helper")
