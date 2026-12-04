@@ -23,7 +23,7 @@ pub(crate) struct TypeScriptBuild {
     result: Receiver<Result<simoder_typescript::CompiledTypeScript, String>>,
     deadline: Instant,
     #[cfg(not(test))]
-    _job: OwnedHandle,
+    _job: Option<OwnedHandle>,
 }
 
 impl TypeScriptBuild {

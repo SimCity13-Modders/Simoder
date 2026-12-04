@@ -62,13 +62,30 @@ pub extern "system" fn SimoderTypeScriptCompilerW(
     }
 }
 
-/// Spawn the exact loaded DLL in an isolated, memory-limited system worker.
+/// Return a cached bundle directly or spawn the exact loaded DLL in an isolated, memory-limited worker.
 #[cfg(not(test))]
-pub(crate) fn start(root: &Path, entry: &str) -> Result<(Receiver<Result<simoder_typescript::CompiledTypeScript, String>>, OwnedHandle), String> {
+pub(crate) fn start(root: &Path, entry: &str) -> Result<(Receiver<Result<simoder_typescript::CompiledTypeScript, String>>, Option<OwnedHandle>), String> {
     let dll = crate::win32_loader::proxy_module_path().ok_or("cannot locate the loaded proxy DLL")?;
     let cache_key = CACHE_KEY.get_or_init(|| load_cache_key(&dll))
         .as_ref().map_err(|error| format!("cannot initialize TypeScript cache: {error}"))?;
-    start_with_dll(root, entry, &dll, cache_key)
+    start_cached_or_with_dll(root, entry, &dll, cache_key)
+}
+
+fn start_cached_or_with_dll(
+    root: &Path,
+    entry: &str,
+    dll: &Path,
+    cache_key: &[u8; 32],
+) -> Result<(Receiver<Result<simoder_typescript::CompiledTypeScript, String>>, Option<OwnedHandle>), String> {
+    if let Some(cached) = simoder_typescript::read_cached_with_key(root, entry, cache_key)
+        .map_err(|error| format!("TypeScript compilation failed: {error:#}"))?
+    {
+        let (sender, receiver) = mpsc::channel();
+        let _ = sender.send(Ok(cached));
+        return Ok((receiver, None));
+    }
+    let (receiver, job) = start_with_dll(root, entry, dll, cache_key)?;
+    Ok((receiver, Some(job)))
 }
 
 fn start_with_dll(root: &Path, entry: &str, dll: &Path, cache_key: &[u8; 32]) -> Result<(Receiver<Result<simoder_typescript::CompiledTypeScript, String>>, OwnedHandle), String> {
@@ -331,6 +348,23 @@ mod tests {
         assert!(keys.iter().all(|key| key == &keys[0]));
         std::fs::write(temporary.path().join("simoder/typescript-cache.key"), b"invalid").unwrap();
         assert!(load_cache_key(&dll).is_err());
+    }
+
+    /// A valid cache hit returns the bundle directly without spawning a worker process.
+    #[test]
+    fn cache_hit_skips_worker_process() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("mods").join("cached_mod");
+        std::fs::create_dir_all(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/main.ts"), "export function onEnable() { simoder.log('cached'); }").unwrap();
+        let key = [19; 32];
+        let compiled = simoder_typescript::compile_cached_with_key(&root, "scripts/main.ts", &key).unwrap();
+        let missing_dll = temporary.path().join("nonexistent-d3d9.dll");
+        let (receiver, job) = start_cached_or_with_dll(&root, "scripts/main.ts", &missing_dll, &key).unwrap();
+        assert!(job.is_none());
+        let cached = receiver.recv().unwrap().unwrap();
+        assert!(cached.cache_hit);
+        assert_eq!(cached.javascript, compiled.javascript);
     }
 
     /// Closing the job terminates a worker that is still compiling.

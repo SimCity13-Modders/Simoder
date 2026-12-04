@@ -1,30 +1,28 @@
 #![forbid(unsafe_code)]
 //! Compile a bounded snapshot of a mod's TypeScript without Node.js.
 
-use std::borrow::Cow;
-use std::collections::BTreeMap;
+mod esm;
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
-use std::path::{Component, Path};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, bail};
 use oxc::ast::ast::{Argument, CallExpression, Expression, ImportExpression};
 use oxc::ast_visit::{Visit, walk};
-use rolldown::{Bundler, BundlerOptions, OutputFormat, SourceMapType, TsConfig};
-use rolldown::plugin::{
-    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
-    HookResolveIdReturn, HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
-};
-use rolldown_common::{BundlerTransformOptions, Either, JsxOptions, Output};
+use oxc::codegen::{Codegen, CodegenOptions};
+use oxc::semantic::SemanticBuilder;
+use oxc::transformer::{JsxOptions, JsxRuntime, Module, TransformOptions, Transformer};
+use oxc_sourcemap::ConcatSourceMapBuilder;
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
 const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILES: usize = 256;
 const MAX_TREE_ENTRIES: usize = 2048;
-const PREFIX: &str = "/simoder/";
 /// Identifies the compiler and output contract for cache invalidation.
-pub const CACHE_VERSION: &str = "rolldown-1.3.2-simoder-4";
+pub const CACHE_VERSION: &str = "oxc-0.158.0-simoder-5";
 static CACHE_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
 
 /// Compiled JavaScript and its V3 source map.
@@ -42,10 +40,9 @@ pub struct CompiledTypeScript {
 
 #[derive(Debug)]
 struct Snapshot {
-    files: BTreeMap<String, Arc<str>>,
+    files: BTreeMap<String, String>,
     entry: String,
-    cwd: std::path::PathBuf,
-    diagnostic: Arc<Mutex<Option<String>>>,
+    cwd: PathBuf,
 }
 
 /// Normalize module identifiers according to the host filesystem's case rules.
@@ -98,6 +95,18 @@ pub fn compile_cached(root: &Path, entry: &str) -> anyhow::Result<CompiledTypeSc
     compile_cached_with_key(root, entry, key)
 }
 
+/// Check whether a valid authenticated bundle already exists in the cache.
+/// root: The mod directory directly below the mods directory.
+/// entry: The manifest entry relative to the mod directory.
+/// key: A cryptographically random session secret shared only with trusted workers.
+/// Returns `Ok(Some(bundle))` on cache hit, `Ok(None)` on cache miss, or an input diagnostic.
+pub fn read_cached_with_key(root: &Path, entry: &str, key: &[u8; 32]) -> anyhow::Result<Option<CompiledTypeScript>> {
+    let snapshot = Snapshot::read(root, entry)?;
+    let fingerprint = snapshot.fingerprint();
+    let (_, generation) = cache_paths(root, &fingerprint, key, false)?;
+    Ok(read_cache(&generation, &fingerprint, key))
+}
+
 /// Load or compile using a private per-session cache authentication key.
 /// root: The mod directory directly below the mods directory.
 /// entry: The manifest entry relative to the mod directory.
@@ -106,11 +115,7 @@ pub fn compile_cached(root: &Path, entry: &str) -> anyhow::Result<CompiledTypeSc
 pub fn compile_cached_with_key(root: &Path, entry: &str, key: &[u8; 32]) -> anyhow::Result<CompiledTypeScript> {
     let snapshot = Snapshot::read(root, entry)?;
     let fingerprint = snapshot.fingerprint();
-    let mods = root.parent().context("mod directory has no parent")?;
-    let cache = ensure_directory(&mods.join("cache"))?;
-    let cache = ensure_directory(&cache.join("typescript"))?;
-    let key_id = blake3::hash(key).to_hex().to_string();
-    let generation = cache.join(format!("{fingerprint}-{}", &key_id[..16]));
+    let (cache, generation) = cache_paths(root, &fingerprint, key, true)?;
     if let Some(result) = read_cache(&generation, &fingerprint, key) { return Ok(result); }
     let result = compile_snapshot(snapshot)?;
     let hashes = (
@@ -135,6 +140,21 @@ pub fn compile_cached_with_key(root: &Path, entry: &str, key: &[u8; 32]) -> anyh
     if let Err(error) = std::fs::rename(staging.path(), &generation)
         && std::fs::symlink_metadata(&generation).is_err() { return Err(error.into()); }
     Ok(result)
+}
+
+fn cache_paths(root: &Path, fingerprint: &str, key: &[u8; 32], create: bool) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let mods = root.parent().context("mod directory has no parent")?;
+    let cache_root = mods.join("cache");
+    let ts_cache = cache_root.join("typescript");
+    let cache = if create {
+        let _ = ensure_directory(&cache_root)?;
+        ensure_directory(&ts_cache)?
+    } else {
+        ts_cache
+    };
+    let key_id = blake3::hash(key).to_hex().to_string();
+    let generation = cache.join(format!("{fingerprint}-{}", &key_id[..16]));
+    Ok((cache, generation))
 }
 
 fn cache_signature(key: &[u8; 32], fingerprint: &str, script: &str, map: &str) -> String {
@@ -175,55 +195,151 @@ fn read_cache(path: &Path, fingerprint: &str, key: &[u8; 32]) -> Option<Compiled
 
 fn compile_snapshot(snapshot: Snapshot) -> anyhow::Result<CompiledTypeScript> {
     let fingerprint = snapshot.fingerprint();
-    let entry_id = format!("{PREFIX}{}", snapshot.entry);
-    let cwd = snapshot.cwd.clone();
-    let diagnostic = Arc::clone(&snapshot.diagnostic);
-    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-    runtime.block_on(async move {
-        let options = BundlerOptions {
-            input: Some(vec![entry_id.into()]),
-            cwd: Some(cwd),
-            format: Some(OutputFormat::Iife),
-            name: Some("__simoderTypescriptBundle".into()),
-            file: Some("script.js".into()),
-            sourcemap: Some(SourceMapType::File),
-            tsconfig: Some(TsConfig::Auto(false)),
-            transform: Some(BundlerTransformOptions {
-                target: Some(Either::Left("es2020".into())),
-                jsx: Some(Either::Right(JsxOptions {
-                    import_source: Some("simoder-base/ui".into()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }),
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(snapshot.entry.clone());
+    queue.push_back(snapshot.entry.clone());
+
+    let mut modules = Vec::new();
+    let mut resolutions: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    while let Some(module_path) = queue.pop_front() {
+        let code = snapshot.files.get(&module_path).context("module absent from snapshot")?;
+        let compiled = compile_module(&snapshot.cwd, &module_path, code)?;
+        let mut module_resolutions = BTreeMap::new();
+        for specifier in compiled.requires {
+            let resolved = snapshot.resolve_import(&module_path, &specifier)?;
+            if visited.insert(resolved.clone()) {
+                queue.push_back(resolved.clone());
+            }
+            module_resolutions.insert(specifier, resolved);
+        }
+        resolutions.insert(module_path.clone(), module_resolutions);
+        modules.push((module_path, compiled.code, compiled.map));
+    }
+
+    let mut javascript = String::from(
+        "(function() {\n\
+         const __simoderModules = Object.create(null);\n\
+         const __simoderCache = Object.create(null);\n\
+         const __simoderResolutions = ",
+    );
+    javascript.push_str(&serde_json::to_string(&resolutions)?);
+    javascript.push_str(
+        ";\n\
+         function __simoderLoad(id) {\n\
+           if (Object.prototype.hasOwnProperty.call(__simoderCache, id)) return __simoderCache[id].exports;\n\
+           const factory = __simoderModules[id];\n\
+           if (!factory) throw new Error('Module factory missing: ' + id);\n\
+           const module = { exports: {} };\n\
+           __simoderCache[id] = module;\n\
+           factory((next) => __simoderRequire(id, next), module, module.exports);\n\
+           return module.exports;\n\
+         }\n\
+         function __simoderRequire(from, specifier) {\n\
+           const table = __simoderResolutions[from];\n\
+           const id = table && table[specifier];\n\
+           if (!id) throw new Error('Module not found: ' + specifier);\n\
+           return __simoderLoad(id);\n\
+         }\n",
+    );
+
+    let mut line_offset = javascript.bytes().filter(|&byte| byte == b'\n').count() as u32;
+    let mut owned_maps = Vec::new();
+
+    for (module_path, code, map) in modules {
+        let header = format!("__simoderModules[{}] = function(require, module, exports) {{\n", serde_json::to_string(&module_path)?);
+        javascript.push_str(&header);
+        line_offset += 1;
+        if let Some(map) = map {
+            owned_maps.push((map, line_offset));
+        }
+        javascript.push_str(&code);
+        if !code.ends_with('\n') {
+            javascript.push('\n');
+        }
+        line_offset += code.bytes().filter(|&byte| byte == b'\n').count() as u32 + u32::from(!code.ends_with('\n'));
+        javascript.push_str("};\n");
+        line_offset += 1;
+    }
+
+    javascript.push_str(&format!(
+        "const __simoderLifecycle = __simoderLoad({}) || {{}};\n\
+         if (typeof module === 'object' && module) module.exports = __simoderLifecycle;\n\
+         globalThis.onEnable = __simoderLifecycle.onEnable;\n\
+         globalThis.onTick = __simoderLifecycle.onTick;\n\
+         globalThis.onDisable = __simoderLifecycle.onDisable;\n\
+         }})();\n",
+        serde_json::to_string(&snapshot.entry)?,
+    ));
+
+    if javascript.len() > MAX_SOURCE_BYTES {
+        bail!("TypeScript bundle exceeds the script size limit");
+    }
+    let source_map = ConcatSourceMapBuilder::from_owned_sourcemaps(owned_maps)
+        .into_sourcemap()
+        .to_json_string();
+    Ok(CompiledTypeScript { javascript, source_map, fingerprint, cache_hit: false })
+}
+
+struct CompiledModule {
+    code: String,
+    map: Option<oxc_sourcemap::SourceMap<'static>>,
+    requires: Vec<String>,
+}
+
+fn compile_module(cwd: &Path, path: &str, code: &str) -> anyhow::Result<CompiledModule> {
+    let allocator = oxc::allocator::Allocator::default();
+    let source_type = oxc::span::SourceType::from_path(Path::new(path))?;
+    let parsed = oxc::parser::Parser::new(&allocator, code, source_type).parse();
+    if !parsed.diagnostics.is_empty() {
+        bail!("invalid TypeScript syntax in {path}: {:?}", parsed.diagnostics);
+    }
+    let mut program = parsed.program;
+    if path.ends_with(".ts") || path.ends_with(".tsx") {
+        let mut validator = ImportValidator::default();
+        validator.visit_program(&program);
+        if validator.unsupported {
+            bail!("dynamic imports and nonliteral require are not supported in {path}");
+        }
+    }
+
+    let semantic = SemanticBuilder::new().with_excess_capacity(2.0).build(&program);
+    if !semantic.diagnostics.is_empty() {
+        bail!("invalid TypeScript semantics in {path}: {:?}", semantic.diagnostics);
+    }
+
+    let mut options = TransformOptions::from_target("es2020").map_err(|error| anyhow::anyhow!(error))?;
+    options.cwd = cwd.to_path_buf();
+    options.env.module = Module::CommonJS;
+    options.jsx = JsxOptions {
+        runtime: JsxRuntime::Automatic,
+        import_source: Some("simoder-base/ui".into()),
+        ..Default::default()
+    };
+
+    let ret = Transformer::new(&allocator, Path::new(path), &options)
+        .build_with_scoping(semantic.semantic.into_scoping(), &mut program);
+    if !ret.diagnostics.is_empty() {
+        bail!("TypeScript transform failed in {path}: {:?}", ret.diagnostics);
+    }
+
+    esm::lower_to_commonjs(&allocator, &mut program);
+
+    let mut collector = RequireCollector::default();
+    collector.visit_program(&program);
+
+    let generated = Codegen::new()
+        .with_options(CodegenOptions {
+            source_map_path: Some(PathBuf::from(path)),
             ..Default::default()
-        };
-        let mut bundler = Bundler::with_plugins(options, vec![Snapshot::new_shared(snapshot)])?;
-        let output = bundler.generate().await.map_err(|error| {
-            let detail = diagnostic.lock().ok().and_then(|value| value.clone());
-            anyhow::anyhow!("{}", detail.unwrap_or_else(|| error.to_string()))
-        })?;
-        let mut chunks = output.assets.iter().filter_map(|asset| match asset {
-            Output::Chunk(chunk) => Some(chunk),
-            Output::Asset(_) => None,
-        });
-        let chunk = chunks.next().context("TypeScript compilation produced no bundle")?;
-        if chunks.next().is_some() || !chunk.imports.is_empty() || !chunk.dynamic_imports.is_empty() {
-            bail!("TypeScript compilation must produce one self-contained bundle");
-        }
-        let source_map = chunk.map.as_ref().context("TypeScript source map is missing")?.to_json_string();
-        let javascript = format!(
-            "{}\n;const __simoderLifecycle = typeof __simoderTypescriptBundle === 'undefined' ? {{}} : __simoderTypescriptBundle;\n\
-             if (typeof module === 'object' && module) module.exports = __simoderLifecycle;\n\
-             globalThis.onEnable = __simoderLifecycle.onEnable;\n\
-             globalThis.onTick = __simoderLifecycle.onTick;\n\
-             globalThis.onDisable = __simoderLifecycle.onDisable;\n",
-            chunk.code
-        );
-        if javascript.len() > MAX_SOURCE_BYTES {
-            bail!("TypeScript bundle exceeds the script size limit");
-        }
-        Ok(CompiledTypeScript { javascript, source_map, fingerprint, cache_hit: false })
+        })
+        .build(&program);
+
+    Ok(CompiledModule {
+        code: generated.code,
+        map: generated.map.map(|map| map.into_owned()),
+        requires: collector.requires,
     })
 }
 
@@ -271,7 +387,7 @@ impl Snapshot {
             total = total.checked_add(bytes.len()).context("source size overflow")?;
             if total > MAX_SOURCE_BYTES || files.len() >= MAX_FILES { bail!("TypeScript source limits exceeded"); }
             let text = String::from_utf8(bytes).context("TypeScript source must be UTF-8")?;
-            if files.insert(relative.clone(), Arc::from(text)).is_some() { bail!("ambiguous TypeScript path: {relative}"); }
+            if files.insert(relative.clone(), text).is_some() { bail!("ambiguous TypeScript path: {relative}"); }
         }
         // Base owns this shared JSX runtime; it is the only permitted non-local module.
         if let Some(mods) = root.parent() {
@@ -285,12 +401,38 @@ impl Snapshot {
                 let bytes = read_bounded(&runtime, MAX_SOURCE_BYTES - total)?;
                 total = total.checked_add(bytes.len()).context("source size overflow")?;
                 if total > MAX_SOURCE_BYTES { bail!("TypeScript source limits exceeded"); }
-                files.insert("__simoder_base__/jsx-runtime.js".into(), Arc::from(String::from_utf8(bytes)?));
+                files.insert("__simoder_base__/jsx-runtime.js".into(), String::from_utf8(bytes)?);
             }
         }
         if !files.contains_key(&entry) { bail!("TypeScript entry not found"); }
         let cwd = root.parent().context("mod directory has no parent")?.canonicalize()?;
-        Ok(Self { files, entry, cwd, diagnostic: Arc::new(Mutex::new(None)) })
+        Ok(Self { files, entry, cwd })
+    }
+
+    fn resolve_import(&self, importer: &str, specifier: &str) -> anyhow::Result<String> {
+        if specifier == "simoder-base/ui/jsx-runtime" {
+            let path = "__simoder_base__/jsx-runtime.js";
+            if !self.files.contains_key(path) { bail!("Simoder-Base JSX runtime is missing"); }
+            return Ok(path.to_owned());
+        }
+        if !specifier.starts_with("./") && !specifier.starts_with("../") {
+            bail!("only relative TypeScript imports are supported: {specifier}");
+        }
+        let mut parts: Vec<&str> = importer.split('/').collect();
+        parts.pop();
+        for part in specifier.split('/') {
+            match part {
+                "" | "." => {},
+                ".." => { if parts.pop().is_none() { bail!("import escapes scripts/"); } },
+                value if value.contains('\\') || value.contains(':') => bail!("invalid import path"),
+                value => parts.push(value),
+            }
+        }
+        let base = module_key(&parts.join("/"));
+        let stem = base.strip_suffix(".js").unwrap_or(&base);
+        let candidates = [base.clone(), format!("{stem}.ts"), format!("{stem}.tsx"), format!("{base}/index.ts"), format!("{base}/index.tsx")];
+        candidates.into_iter().find(|candidate| self.files.contains_key(candidate))
+            .with_context(|| format!("TypeScript import not found: {specifier}"))
     }
 }
 
@@ -315,62 +457,21 @@ fn read_bounded(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-impl Plugin for Snapshot {
-    fn name(&self) -> Cow<'static, str> { "simoder-typescript-snapshot".into() }
-    fn register_hook_usage(&self) -> HookUsage { HookUsage::ResolveId | HookUsage::Load }
-
-    async fn resolve_id(&self, _: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
-        if args.is_entry {
-            return Ok(Some(HookResolveIdOutput::from_id(format!("{PREFIX}{}", self.entry))));
-        }
-        if args.specifier == "simoder-base/ui/jsx-runtime" {
-            let path = "__simoder_base__/jsx-runtime.js";
-            if !self.files.contains_key(path) { bail!("Simoder-Base JSX runtime is missing"); }
-            return Ok(Some(HookResolveIdOutput::from_id(format!("{PREFIX}{path}"))));
-        }
-        if !args.specifier.starts_with("./") && !args.specifier.starts_with("../") {
-            bail!("only relative TypeScript imports are supported: {}", args.specifier);
-        }
-        let importer = args.importer.and_then(|id| id.strip_prefix(PREFIX)).context("invalid importer")?;
-        let mut parts: Vec<&str> = importer.split('/').collect();
-        parts.pop();
-        for part in args.specifier.split('/') {
-            match part {
-                "" | "." => {},
-                ".." => { if parts.pop().is_none() { bail!("import escapes scripts/"); } },
-                value if value.contains('\\') || value.contains(':') => bail!("invalid import path"),
-                value => parts.push(value),
-            }
-        }
-        let base = module_key(&parts.join("/"));
-        let stem = base.strip_suffix(".js").unwrap_or(&base);
-        let candidates = [base.clone(), format!("{stem}.ts"), format!("{stem}.tsx"), format!("{base}/index.ts"), format!("{base}/index.tsx")];
-        let path = candidates.iter().find(|candidate| self.files.contains_key(*candidate))
-            .with_context(|| format!("TypeScript import not found: {}", args.specifier))?;
-        Ok(Some(HookResolveIdOutput::from_id(format!("{PREFIX}{path}"))))
-    }
-
-    async fn load(&self, _: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
-        let path = args.id.strip_prefix(PREFIX).context("invalid module identifier")?;
-        let code = self.files.get(path).context("module absent from snapshot")?;
-        if (path.ends_with(".ts") || path.ends_with(".tsx"))
-            && let Err(error) = validate_imports(path, code) {
-            if let Ok(mut diagnostic) = self.diagnostic.lock() { *diagnostic = Some(error.to_string()); }
-            return Err(error);
-        }
-        Ok(Some(HookLoadOutput { code: code.as_ref().into(), ..Default::default() }))
-    }
+#[derive(Default)]
+struct RequireCollector {
+    requires: Vec<String>,
 }
 
-fn validate_imports(path: &str, code: &str) -> anyhow::Result<()> {
-    let allocator = oxc::allocator::Allocator::default();
-    let source_type = oxc::span::SourceType::from_path(Path::new(path))?;
-    let parsed = oxc::parser::Parser::new(&allocator, code, source_type).parse();
-    if !parsed.diagnostics.is_empty() { bail!("invalid TypeScript syntax in {path}: {:?}", parsed.diagnostics); }
-    let mut validator = ImportValidator::default();
-    validator.visit_program(&parsed.program);
-    if validator.unsupported { bail!("dynamic imports and nonliteral require are not supported in {path}"); }
-    Ok(())
+impl<'a> Visit<'a> for RequireCollector {
+    fn visit_call_expression(&mut self, node: &CallExpression<'a>) {
+        if matches!(&node.callee, Expression::Identifier(name) if name.name == "require")
+            && let Some(Argument::StringLiteral(literal)) = node.arguments.first()
+            && let Some(specifier) = literal.value.as_str()
+        {
+            self.requires.push(specifier.to_owned());
+        }
+        walk::walk_call_expression(self, node);
+    }
 }
 
 #[derive(Default)]
@@ -482,5 +583,44 @@ mod tests {
         let result = compile_cached_with_key(&package, "scripts/main.ts", &key).unwrap();
         assert!(result.javascript.contains("safe"));
         assert!(!result.javascript.contains("injected"));
+    }
+
+    /// Cache lookup returns `None` on miss and `Some` with `cache_hit` on valid hit.
+    #[test]
+    fn reads_authenticated_cache_without_recompiling() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("mods").join("example");
+        let scripts = package.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("main.ts"), "export function onEnable() { simoder.log('ok'); }").unwrap();
+        let key = [7; 32];
+
+        assert!(read_cached_with_key(&package, "scripts/main.ts", &key).unwrap().is_none());
+        let compiled = compile_cached_with_key(&package, "scripts/main.ts", &key).unwrap();
+        assert!(!compiled.cache_hit);
+
+        let hit = read_cached_with_key(&package, "scripts/main.ts", &key).unwrap().unwrap();
+        assert!(hit.cache_hit);
+        assert_eq!(hit.javascript, compiled.javascript);
+        assert_eq!(hit.source_map, compiled.source_map);
+
+        std::fs::write(scripts.join("main.ts"), "export function onEnable() { simoder.log('changed'); }").unwrap();
+        assert!(read_cached_with_key(&package, "scripts/main.ts", &key).unwrap().is_none());
+    }
+
+    /// Lower default, namespace, and re-export ESM declarations into CommonJS.
+    #[test]
+    fn lowers_reexports_and_default_exports() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("mods").join("example");
+        let scripts = package.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("leaf.ts"), "export default function greet() { return 'hi'; } export const tag = 'v1';").unwrap();
+        std::fs::write(scripts.join("barrel.ts"), "export { default as greet, tag } from './leaf'; export * from './leaf';").unwrap();
+        std::fs::write(scripts.join("main.ts"), "import * as barrel from './barrel'; export function onEnable() { simoder.log(barrel.greet() + barrel.tag); }").unwrap();
+
+        let result = compile(&package, "scripts/main.ts").unwrap();
+        assert!(result.javascript.contains("greet"));
+        assert!(result.javascript.contains("Object.assign(exports"));
     }
 }
