@@ -33,6 +33,13 @@
   simoder/crashes/            # Redacted crash reports
 ```
 
+To opt in to automatic approval of updates to previously approved native DLLs, add
+`autoApproveNativeUpdates: true` at the root of `simoder/config.toon` and restart
+the game. The default is `false`. Initial approval is still required, and a denied
+mod or a changed DLL entry is not approved automatically. This option trusts future
+code changes for an approved mod and DLL name; native DLLs run unrestricted code.
+Dev UI scripts are unaffected.
+
 ---
 
 ## Crate Architecture

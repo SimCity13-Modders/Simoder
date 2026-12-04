@@ -318,7 +318,10 @@ pub(crate) fn scan_and_load_native_mods(
         }
 
         if let Some(native_cfg) = def.native() {
-            try_admit_native_mod(paths, &trust_path, &mut trust_store, &def, native_cfg);
+            try_admit_native_mod(
+                paths, &trust_path, &mut trust_store, &def, native_cfg,
+                config.auto_approve_native_updates,
+            );
         }
     }
 }
@@ -343,6 +346,7 @@ fn try_admit_native_mod(
     trust_store: &mut NativeTrustStore,
     def: &ModDefinition,
     native_cfg: &NativeModConfig,
+    auto_approve_updates: bool,
 ) {
     let mod_id = &def.manifest.id;
     let runtime = global_simoder_runtime();
@@ -420,7 +424,29 @@ fn try_admit_native_mod(
     };
     runtime.register_native_candidate(base_candidate);
 
-    match trust_store.decision_for(mod_id, &sha256) {
+    let mut decision = trust_store.decision_for(mod_id, &sha256);
+    if decision.is_none()
+        && auto_approve_updates
+        && trust_store.permits_update(mod_id, &native_cfg.entry)
+    {
+        let mut updated_store = trust_store.clone();
+        let result = updated_store
+            .set_decision(mod_id, &native_cfg.entry, &sha256, NativeTrustDecision::Approved)
+            .and_then(|()| updated_store.save(trust_path));
+        match result {
+            Ok(()) => {
+                *trust_store = updated_store;
+                decision = Some(NativeTrustDecision::Approved);
+                emit_log(LogLevel::Info, LogSourceType::Loader, mod_id, &format!(
+                    "Automatically approved native DLL update '{}' (sha256={sha256})", native_cfg.entry
+                ));
+            }
+            Err(err) => emit_log(LogLevel::Error, LogSourceType::Loader, mod_id, &format!(
+                "Could not save automatic native update approval: {err}"
+            )),
+        }
+    }
+    match decision {
         Some(NativeTrustDecision::Approved) => {
             match stage_and_admit_native_dll(
                 &paths.data_root,

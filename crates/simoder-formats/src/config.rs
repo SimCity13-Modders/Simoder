@@ -84,6 +84,9 @@ pub struct HotReloadConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoaderConfig {
+    /// @summary Automatically approve updated DLLs of previously approved native mods.
+    #[serde(alias = "autoApproveNativeUpdates")]
+    pub auto_approve_native_updates: bool,
     /// Master switch for activating Simoder runtime hooks.
     pub enabled: bool,
     /// Fallback BCP-47 locale tag used when resolving mod localization tables.
@@ -103,6 +106,7 @@ pub struct LoaderConfig {
 impl Default for LoaderConfig {
     fn default() -> Self {
         Self {
+            auto_approve_native_updates: false,
             enabled: true,
             default_locale: DEFAULT_LOCALE_TAG.to_string(),
             mods_dir: DEFAULT_MODS_DIR.to_string(),
@@ -117,6 +121,8 @@ impl Default for LoaderConfig {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ToonBootstrapConfig {
+    #[serde(default, rename = "autoApproveNativeUpdates")]
+    auto_approve_native_updates: bool,
     #[serde(rename = "developerConsole")]
     developer_console: DeveloperConsoleConfig,
     #[serde(default, rename = "devMode", skip_serializing_if = "std::ops::Not::not")]
@@ -157,6 +163,7 @@ impl LoaderConfig {
     fn from_toon_bootstrap(root: ToonBootstrapConfig) -> Result<Self, FormatError> {
         Self::validate_threshold(root.developer_console.level)?;
         Ok(Self {
+            auto_approve_native_updates: root.auto_approve_native_updates,
             dev_mode: root.dev_mode,
             hot_reload: root.hot_reload.unwrap_or_default(),
             developer_console: root.developer_console,

@@ -1,8 +1,8 @@
 //! Atomic persistent storage for explicit user trust decisions on native `.dll` mods (`native_trust.toon`).
 //!
 //! Enforces `ADR 0001` and `docs/architecture/native-module-boundary.md`: native `.dll` modules
-//! execute unrestricted machine code outside the script sandbox and must never be loaded automatically
-//! without explicit user approval bound to both `mod_id` and exact DLL `SHA-256`.
+//! execute unrestricted machine code outside the script sandbox. Updates may be approved by an
+//! explicit opt-in policy after an earlier approval for the same mod and DLL entry.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -112,13 +112,25 @@ impl NativeTrustStore {
 
     /// Look up the recorded decision requiring BOTH exact `mod_id` and case-insensitive `sha256` match.
     ///
-    /// Any change to the `.dll` bytes invalidates the stored approval and returns `None`, forcing
-    /// fresh user confirmation before execution.
+    /// Any change to the `.dll` bytes invalidates the stored approval and returns `None`.
+    /// The caller may apply the opt-in update policy before requesting fresh confirmation.
     pub fn decision_for(&self, mod_id: &str, sha256: &str) -> Option<NativeTrustDecision> {
         self.entries
             .iter()
             .find(|e| e.mod_id == mod_id && e.sha256.eq_ignore_ascii_case(sha256))
             .map(|e| e.decision)
+    }
+
+    /// @summary Check whether an earlier approved native DLL permits an automatic update.
+    /// @param mod_id Canonical mod identifier.
+    /// @param dll Declared DLL entry, which must match the earlier approval.
+    /// @return Whether the prior decision authorizes an update.
+    pub fn permits_update(&self, mod_id: &str, dll: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.mod_id == mod_id
+                && entry.dll == dll
+                && entry.decision == NativeTrustDecision::Approved
+        })
     }
 
     /// Record or replace the user trust decision for `mod_id`.
