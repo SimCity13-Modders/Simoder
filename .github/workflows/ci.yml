@@ -1,7 +1,7 @@
 name: Build and test Simoder Rust runtime
 on:
   push:
-    branches: [main, master, alpha-v0.3.0, u4-u5-development]
+    branches: [main, master, alpha-v0.3.0, alpha-v0.4.0, u4-u5-development]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -23,12 +23,12 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-Base
-          ref: main
+          ref: 9a1d9e0fcc02372a59913e83094c7f54dea79fe1
           path: Simoder-Base
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-UI-Gallery
-          ref: main
+          ref: 80f1fd89899ba84d9fbf0f510758747010299807
           path: Simoder-UI-Gallery
       - uses: Swatinem/rust-cache@v2
         with:
@@ -52,12 +52,12 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-Base
-          ref: main
+          ref: 9a1d9e0fcc02372a59913e83094c7f54dea79fe1
           path: Simoder-Base
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-UI-Gallery
-          ref: main
+          ref: 80f1fd89899ba84d9fbf0f510758747010299807
           path: Simoder-UI-Gallery
       - name: Install i686-pc-windows-msvc target
         run: rustup target add i686-pc-windows-msvc
