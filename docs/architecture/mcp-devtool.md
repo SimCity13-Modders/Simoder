@@ -16,7 +16,8 @@ The optional semantic host table supports a size-checked v4 extension for a
 game-thread global authoring-mod toggle and a read-only loader snapshot. A toggle
 acknowledges the persisted global setting; region overrides and asynchronous VM
 initialization determine its effective behavior. The snapshot reports package
-state and available scheduler generations separately. Its component observations
+state, available scheduler generations, and script reload progress and errors
+separately. Its component observations
 are current but not atomic. A queued action that times out before starting is
 canceled; after it starts, a timeout reports an unknown outcome and must not be
 automatically retried. Older tables remain supported without these callbacks.

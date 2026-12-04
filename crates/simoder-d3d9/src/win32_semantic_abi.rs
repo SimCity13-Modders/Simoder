@@ -411,6 +411,7 @@ extern "C" fn host_runtime_snapshot(out: *mut u8, cap: usize, len: *mut usize) -
     });
     let mut snapshot = match serde_json::to_value(mods) { Ok(value) => value, Err(_) => return SdResult::OperationFailed as u32 };
     snapshot["scriptStatuses"] = serde_json::json!(scripts);
+    snapshot["scriptReloadStatuses"] = serde_json::json!(crate::win32_ui_sync::script_reload_statuses());
     snapshot["activeRegionId"] = serde_json::json!(runtime.active_region());
     match serde_json::to_vec(&snapshot) {
         Ok(bytes) => write_bytes_to_out_buf(&bytes, out, cap, len),

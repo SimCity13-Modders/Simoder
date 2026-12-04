@@ -162,6 +162,7 @@ fn creates_loads_and_validates_config_toon_and_toml() {
 
     let dir = tempfile::tempdir().unwrap();
     let cfg = load_or_create_config(dir.path()).unwrap();
+    assert!(!cfg.auto_approve_native_updates);
     assert!(!cfg.developer_console.enabled);
     assert!(cfg.developer_console.capture_game_logs);
     assert_eq!(cfg.developer_console.level, LogLevel::Info);
@@ -174,6 +175,7 @@ fn creates_loads_and_validates_config_toon_and_toml() {
     .unwrap();
     let updated = load_or_create_config(dir.path()).unwrap();
     assert!(updated.developer_console.enabled);
+    assert!(!updated.auto_approve_native_updates);
     assert!(!updated.developer_console.capture_game_logs);
     assert!(!updated.dev_mode);
     assert_eq!(updated.developer_console.level, LogLevel::Debug);
@@ -190,6 +192,8 @@ fn creates_loads_and_validates_config_toon_and_toml() {
     assert!(!disabled.hot_reload_enabled());
     let enabled = LoaderConfig::from_toml("dev_mode = false\n[hot_reload]\nenabled = true\n").unwrap();
     assert!(enabled.hot_reload_enabled());
+    assert!(LoaderConfig::from_toon("autoApproveNativeUpdates: true\ndeveloperConsole:\n  enabled: false\n").unwrap().auto_approve_native_updates);
+    assert!(LoaderConfig::from_toml("auto_approve_native_updates = true\n").unwrap().auto_approve_native_updates);
     assert!(dev_mode_cfg.developer_console.enabled);
     assert_eq!(dev_mode_cfg.developer_console.level, LogLevel::Trace);
 

@@ -138,3 +138,17 @@ fn native_trust_store_persists_decisions_and_invalidates_on_sha256_change() {
         Some(NativeTrustDecision::Denied)
     );
 }
+
+/// @summary Automatic updates require an earlier approval for the same mod and DLL.
+#[test]
+fn native_update_permission_follows_latest_decision_and_entry() {
+    let mut store = NativeTrustStore::new();
+    let hash = "a".repeat(64);
+    assert!(!store.permits_update("example.mod", "mod.dll"));
+    store.set_decision("example.mod", "mod.dll", &hash, NativeTrustDecision::Approved).unwrap();
+    assert!(store.permits_update("example.mod", "mod.dll"));
+    assert!(!store.permits_update("example.other", "mod.dll"));
+    assert!(!store.permits_update("example.mod", "other.dll"));
+    store.set_decision("example.mod", "mod.dll", &hash, NativeTrustDecision::Denied).unwrap();
+    assert!(!store.permits_update("example.mod", "mod.dll"));
+}

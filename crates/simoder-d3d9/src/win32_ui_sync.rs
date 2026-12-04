@@ -74,6 +74,8 @@ struct WatchedScriptMod {
     path: PathBuf,
     revision: simoder_mods::ModFingerprint,
     is_javascript: bool,
+    language: String,
+    last_error: Option<String>,
     changes: ScriptModChanges,
     build: Option<(TypeScriptBuild, ScriptFingerprint)>,
     retry_typescript: bool,
@@ -84,6 +86,19 @@ struct WatchedScriptMod {
 const MAX_ACTIVE_TYPESCRIPT_BUILDS: usize = 2;
 
 static SCRIPT_MOD_CHANGES: Mutex<Option<ScriptModPoll>> = Mutex::new(None);
+
+/// @summary Observe script build progress separately from package enablement and active VMs.
+pub(crate) fn script_reload_statuses() -> Vec<serde_json::Value> {
+    let guard = SCRIPT_MOD_CHANGES.lock();
+    guard.as_ref().map(|watcher| watcher.changes.iter().filter(|(_, status)| status.is_javascript).map(|(id, status)| {
+        serde_json::json!({
+            "modId": id,
+            "language": status.language,
+            "pending": status.initial_scan || status.build.is_some() || status.retry_typescript,
+            "lastError": status.last_error,
+        })
+    }).collect()).unwrap_or_default()
+}
 
 fn base_host_slot() -> &'static Mutex<Option<BaseRuntimeHost>> {
     BASE_HOST_SLOT.get_or_init(|| Mutex::new(None))
@@ -287,25 +302,25 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
             }
             same
         });
-        if is_ts && !previous.as_ref().is_some_and(|state| state.build.is_some())
+        let compiler_full = is_ts && !previous.as_ref().is_some_and(|state| state.build.is_some())
             && watcher.changes.values().chain(desired.values()).filter(|state| state.build.is_some()).count()
-                >= MAX_ACTIVE_TYPESCRIPT_BUILDS
-        {
-            if let Some(previous) = previous {
-                desired.insert(id, previous);
-            }
-            continue;
-        }
+                >= MAX_ACTIVE_TYPESCRIPT_BUILDS;
         let mut status = previous.unwrap_or_else(|| WatchedScriptMod {
             path: root.clone(),
             revision,
             is_javascript: is_js,
+            language: script.language.clone(),
+            last_error: None,
             changes: ScriptModChanges::default(),
             build: None,
             retry_typescript: false,
             initial_scan: true,
             scan: None,
         });
+        if compiler_full {
+            desired.insert(id, status);
+            continue;
+        }
         let first = status.initial_scan;
         if let Some((mut build, fingerprint)) = status.build.take() {
             match build.poll() {
@@ -322,9 +337,11 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
                     } else if result.as_ref().is_err_and(|error| error.contains("changed during") || error.contains("files changed during")) {
                         status.retry_typescript = true;
                     }
+                    status.last_error = result.as_ref().err().cloned();
                     log_javascript_activation(&id, result);
                 }
                 Err(error) => {
+                    status.last_error = Some(error.clone());
                     log_javascript_activation(&id, Err(error));
                 }
             }
@@ -341,7 +358,7 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
                 match start_script_scan(&root, is_ts) {
                     Ok(scan) => status.scan = Some(scan),
                     Err(error) if error == "script scanner is busy" => {},
-                    Err(error) => emit_log(LogLevel::Warning, LogSourceType::Mod, &id, &error),
+                    Err(error) => { status.last_error = Some(error.clone()); emit_log(LogLevel::Warning, LogSourceType::Mod, &id, &error); },
                 }
                 desired.insert(id, status);
                 continue;
@@ -367,10 +384,12 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
                             Ok(build) => { status.build = Some((build, fingerprint)); status.retry_typescript = false; },
                             Err(error) => {
                                 if error == "TypeScript compiler is busy" { status.retry_typescript = true; }
+                                status.last_error = Some(error.clone());
                                 log_javascript_activation(&id, Err(error));
                             },
                         }
                     } else if edits.is_some() {
+                        status.last_error = Some("package data changed; package reload is required".into());
                         log_javascript_activation(&id, Err("package data changed; package reload is required".into()));
                     }
                 } else if is_js && (first || edits.as_deref().is_some_and(|paths| {
@@ -381,6 +400,7 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
                     if result.is_ok() {
                         status.changes.accept(fingerprint);
                     }
+                    status.last_error = result.as_ref().err().cloned();
                     log_javascript_activation(&id, result);
                 } else if let Some(paths) = edits {
                     if !is_js && paths.iter().all(|path| path == &script.entry
@@ -421,9 +441,9 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
             }
             Err(error) => {
                 status.changes.interrupt();
+                status.last_error = Some(error.clone());
                 if first {
                     emit_log(LogLevel::Warning, LogSourceType::Mod, &id, &error);
-                    continue;
                 }
             }
         }
