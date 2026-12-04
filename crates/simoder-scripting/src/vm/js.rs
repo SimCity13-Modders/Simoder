@@ -179,6 +179,19 @@ fn install_environment<'js>(
 ) -> Result<(), ScriptError> {
     let globals = ctx.globals();
     let simoder = Object::new(ctx.clone()).map_js(ctx, last_err)?;
+    let assets = Object::new(ctx.clone()).map_js(ctx, last_err)?;
+    let images = bridge.assets.clone();
+    assets.prop("image", Function::new(ctx.clone(), move |path: String| images.images.get(&path).cloned())
+        .map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+    let docs = bridge.assets.clone();
+    assets.prop("toon", Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| {
+        match docs.documents.get(&path) {
+            Some(json) => ctx.json_parse(json.as_bytes()),
+            None => Ok(Value::new_null(ctx)),
+        }
+    }).map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+    freeze_js_object(ctx, &assets, last_err)?;
+    simoder.prop("assets", assets).map_js(ctx, last_err)?;
     simoder.prop("apiVersion", SCRIPT_API_VERSION).map_js(ctx, last_err)?;
     simoder.prop("modId", bridge.identity.mod_id.as_str()).map_js(ctx, last_err)?;
 

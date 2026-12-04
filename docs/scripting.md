@@ -29,10 +29,9 @@ The schema is shared with Simoder-OpenSCP. Script-only projects require no resou
 lock. Resource projects retain `.simoder/resources.lock.toml` and originals.
 Mod Studio lists `.luau`, `.ts` and `.d.ts` files and saves them with the same
 revision checks as property documents. **Build native resources** exports the
-classic native package. The loader compiles Luau in-process. TypeScript compilation
-uses the compiler and toolchain registered by an enabled developer service mod;
-Node.js must be available separately. Disabling that service mod revokes its
-authoring tools. Already committed gameplay scripts retain their own VM lifecycle.
+classic native package. The loader compiles Luau in-process and compiles TypeScript
+in an isolated worker using the installed Simoder DLL. No Node.js installation or
+developer service is needed to load TypeScript script mods.
 
 ## Lifecycle and host API
 
@@ -48,7 +47,7 @@ Each mod owns a separate Luau VM. Local Luau modules use `require("./helper")`,
 relative to the requiring file. They are compiled together, loaded from memory,
 cached per VM and checked for cyclic imports. Traversal outside `scripts/` and
 filesystem/package/native-library loading are rejected. TypeScript modules are
-bundled before Luau compilation.
+bundled into JavaScript and executed in a separate QuickJS VM.
 
 | API | Meaning |
 | --- | --- |
@@ -60,6 +59,10 @@ bundled before Luau compilation.
 | `simoder.props.getFloat(resource, property)` | Copied historical scalar-float observation or nil |
 | `simoder.props.setFloat(resource, property, value)` | Queued owner-scoped absolute float override |
 | `simoder.props.clearFloat(resource, property)` | Queued removal of this mod's scripted override |
+
+The current JavaScript/TypeScript host supports lifecycle callbacks, logs and
+the generation asset snapshot. Its PROP commands and delayed game actions are
+not available yet; the PROP entries above describe the Luau host.
 
 `simoder` and builtin library tables are read-only. `io`, OS process execution,
 `package`, `loadstring`, `getfenv`, `setfenv` and unrestricted `debug` are absent.
@@ -85,67 +88,48 @@ The DLL statically links the Luau compiler and interpreter. Script-only Luau
 mods compile in-process on the owned lifecycle worker, outside the render thread.
 No external Luau worker or Node.js installation is required for those mods.
 
-TypeScript and native-resource authoring belong to Simoder-DevTools. Its
-simoder-build worker uses the pinned TypeScriptToLua toolchain and optional
-OpenSCP converter. Current external tool discovery still needs integration with
-enabled developer-mod ownership; do not deploy worker executables beside the game
-as a permanent runtime requirement. No Node VM executes gameplay scripts.
+TypeScript script mods are compiled by the shared Rust compiler in Simoder and
+`simoder-build`. Native-resource authoring remains a separate DevTools workflow.
+The TypeScript compiler checks syntax and module resolution, but does not check
+types. Local TS/TSX imports are restricted to `scripts/`; TSX may also import
+the installed Simoder-Base JSX runtime. Dynamic `import()` and nonliteral
+`require()` are currently rejected during compilation.
+For non-ASCII characters, import paths must match the spelling and case of the
+corresponding file names, including on Windows.
 
 ```text
 mods/MyMod/mod.toml
 mods/MyMod/scripts/...
-mods/cache/<hash-of-source-path-and-ID>/<generation-hash>/
-  generation.toml
-  script.luau.bin
-  modules/...
-  script.luau          # TypeScript bundle, when applicable
-  script.luau.map      # source map, when emitted
-  runtime/mod.toml
-  runtime/assets/...
+mods/cache/typescript/<source-fingerprint-and-key-id>/
+  generation.json
+  script.js
+  script.js.map
 ```
 
-Generation keys include declared inputs, local scripts, manifest-declared catalogs, technical originals, the
-worker binary, optional native compiler binary, compiler profile and TypeScript
-toolchain sources/lock. Cache is reusable and generations are immutable. A private
-staging directory is atomically published only after input hashes are rechecked.
-The classic `mod.package` is removed from this direct source-mod cache to prevent
-accidental duplicate loading. A damaged generation fails checksum validation;
-remove that generated directory and refresh to rebuild it. Do not distribute
-bytecode caches as mod sources: the VM accepts only compiler-produced generations.
+The runtime TypeScript cache keys the source snapshot, compiler version and
+installed Base JSX runtime. A staged directory is published atomically; cache
+artifacts are checked against an authenticated descriptor before reuse. Changed
+inputs are checked again before the candidate generation is published.
+`simoder-build` has its own generation descriptor and cache layout.
 
-Filesystem watching uses `ReadDirectoryChangesW`, ignores `cache` case-insensitively
-and coalesces writes at the diagnostics interval. A five-second rescan is used only
-when the native watch is unavailable. Overlay operations are queued to a worker;
-rendering uses the last complete snapshot while compilation is in progress.
-Compiler processes receive only their explicit standard handles and are contained
-in a kill-on-close Windows job with a 60-second outer timeout. Compilation does
-not execute mod-owned `tsconfig` plugins, transformers or package scripts.
+The runtime scans script packages on bounded background workers and polls for
+stable edits when HotReload is enabled. Commit revalidates the candidate inputs.
+The TypeScript worker receives only explicit standard handles and is contained in
+a kill-on-close Windows job with a 30-second timeout and process memory limit.
+Compilation does not execute mod-owned `tsconfig` plugins or package scripts.
 
 `simoder-build.exe --check <mod-folder>` explicitly executes script-only lifecycle
 callbacks in a bounded standalone VM for diagnostics. Normal compilation does not
 execute scripts. The standalone check does not provide a game simulation or asset APIs.
 
-Build the runtime using its normal x86 CMake presets. Install authoring
-toolchains and examples separately from Simoder-DevTools; none are embedded or
-extracted by the runtime DLL. Copy selected examples from DevTools into mods/
-and enable them explicitly. Toolchain setup and external compiler configuration
-belong to the DevTools build/install guide.
-
-TypeScript follows TypeScriptToLua semantics and supported features; it is not a
-JavaScript/Node runtime. Source maps are retained in cache, but automatic remapping
-of runtime traceback lines to TypeScript source is not implemented. Additional
-source languages can supply an external compiler producing Luau under this same
-runtime contract; this release supports only Luau and TypeScript.
+Build the integrated runtime for `i686-pc-windows-msvc`. Copy selected example
+mods into `mods/` and enable them explicitly. Source maps are retained in cache;
+automatic remapping of runtime traceback lines to TypeScript is not implemented.
 
 ## Verification and remaining integration boundary
 
-Runtime acceptance tests execute embedded compilation and the x86 VM without
-external helpers. Separate DevTools authoring tests execute its actual worker:
-modules, TypeScript bundles and helper libraries, cache reuse, initialization and
-disable logs, sandbox isolation, memory/time limits, tick errors, stale previews,
-syntax errors and preservation of the active VM after rejected reload.
-The converter retains its native-resource tests and adds Studio script-project
-round trips. CI uses synthetic fixtures exclusively.
+Automated tests cover compilation, cache handling and script lifecycle using
+synthetic fixtures. Actual in-game loading and reload must be verified separately.
 
 The six Project Agua resources compile into `mods/cache` and pass payload hash
 validation. This confirms source compilation and preservation of their native
@@ -156,5 +140,4 @@ textures, models and native JavaScript need verified stream/resource registratio
 allocator/destructor, cache release and safe-thread boundaries. No guessed ABI is
 called and no partial source project is reported as active.
 
-References: [Luau sandbox and interruption](https://luau.org/sandbox/),
-[TypeScriptToLua configuration and Luau target](https://typescripttolua.github.io/docs/configuration/).
+Reference: [Luau sandbox and interruption](https://luau.org/sandbox/).

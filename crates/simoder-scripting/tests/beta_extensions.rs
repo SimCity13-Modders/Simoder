@@ -78,6 +78,42 @@ fn patch_reducer_merges_clears_and_enforces_256_override_cap() {
     ));
 }
 
+/// Keep the running JavaScript callback until a replacement initializes successfully.
+#[test]
+fn replaces_live_javascript_only_after_successful_initialization() {
+    let scheduler = ScriptScheduler::new(FaultPolicy::Regular);
+    let stage = |code| scheduler.stage_script(
+        &js_def("author.reload-js", code, vec![]),
+        PropHostAccess::Detached,
+    );
+    let original = stage(r#"module.exports = {
+        onTick() { simoder.log("original"); }
+    };"#).unwrap();
+    scheduler.commit_staged(&original).unwrap();
+
+    let failed = stage(r#"module.exports = {
+        onEnable() { throw new Error("broken edit"); }
+    };"#);
+    assert!(failed.unwrap_err().to_string().contains("broken edit"));
+    let mut sink = RecordingTickSink::new();
+    assert_eq!(
+        scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink).ticked_mods,
+        std::slice::from_ref(&original)
+    );
+
+    let replacement = stage(r#"module.exports = {
+        onTick() { simoder.log("replacement"); }
+    };"#).unwrap();
+    let commit = scheduler.commit_staged(&replacement).unwrap();
+    assert_eq!(commit.retired_generation, Some(original));
+    assert_eq!(
+        scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink).ticked_mods,
+        std::slice::from_ref(&replacement)
+    );
+    assert_eq!(scheduler.remove_mod(&replacement.mod_id).unwrap().identity, replacement);
+}
+
+/// Exercise both script engines and isolate failures in the scheduler.
 #[test]
 fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() {
     let scheduler = ScriptScheduler::new(FaultPolicy::Regular);
@@ -134,6 +170,21 @@ fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() 
 
     let luau_commit: CommitOutcome = scheduler.commit_staged(&luau_id).unwrap();
     assert_eq!(luau_commit.startup_logs, vec!["luau-start"]);
+    // Reject buffered startup commands without losing the live generation.
+    let replacement = scheduler
+        .stage_script(&luau_ok, PropHostAccess::Attached(host.clone()))
+        .unwrap();
+    assert!(matches!(
+        scheduler.commit_staged_checked(&replacement, |_| {
+            Err(ScriptError::PermissionDenied("startup command rejected".into()))
+        }),
+        Err(ScriptError::PermissionDenied(_))
+    ));
+    assert_eq!(
+        scheduler.status_snapshot(&luau_id.mod_id).unwrap().identity,
+        luau_id
+    );
+    assert!(scheduler.commit_staged(&replacement).is_err());
     let js_commit = scheduler.commit_staged(&js_id).unwrap();
     assert_eq!(js_commit.startup_logs, vec!["js-start"]);
 

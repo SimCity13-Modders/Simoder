@@ -219,32 +219,34 @@ unsafe fn hook_module_iat(module: HModule) -> usize {
     let base = module as usize;
     // SAFETY: `module` is a live loaded PE base handle returned by `GetModuleHandleW`.
     unsafe {
-        if *(base as *const u16) != 0x5A4D {
+        if read_image_value::<u16>(base) != 0x5A4D {
             return 0;
         }
-        let e_lfanew = *((base + 0x3C) as *const u32) as usize;
+        let e_lfanew = read_image_value::<u32>(base + 0x3C) as usize;
         let nt_headers = base + e_lfanew;
-        if *(nt_headers as *const u32) != 0x0000_4550 {
+        if read_image_value::<u32>(nt_headers) != 0x0000_4550 {
             return 0;
         }
         let opt_header = nt_headers + 24;
-        let magic = *(opt_header as *const u16);
+        let magic = read_image_value::<u16>(opt_header);
         let data_dir_offset = match magic {
             0x010B => 96,  // PE32
             0x020B => 112, // PE32+
             _ => return 0,
         };
-        let import_dir =
-            *((opt_header + data_dir_offset + IMAGE_DIRECTORY_ENTRY_IMPORT * 8)
-                as *const ImageDataDirectory);
+        let import_dir: ImageDataDirectory = read_image_value(
+            opt_header + data_dir_offset + IMAGE_DIRECTORY_ENTRY_IMPORT * 8,
+        );
         if import_dir.virtual_address == 0 {
             return 0;
         }
 
         let mut patched = 0usize;
-        let mut desc_ptr = (base + import_dir.virtual_address as usize) as *const ImageImportDescriptor;
+        let desc_base = base + import_dir.virtual_address as usize;
+        let mut desc_idx = 0usize;
         loop {
-            let desc = *desc_ptr;
+            let desc: ImageImportDescriptor =
+                read_image_value(desc_base + desc_idx * size_of::<ImageImportDescriptor>());
             if desc.original_first_thunk == 0 && desc.first_thunk == 0 {
                 break;
             }
@@ -258,7 +260,8 @@ unsafe fn hook_module_iat(module: HModule) -> usize {
                 };
                 let mut idx = 0usize;
                 loop {
-                    let oft_entry = *((base + oft_rva as usize + idx * size_of::<usize>()) as *const usize);
+                    let oft_entry: usize =
+                        read_image_value(base + oft_rva as usize + idx * size_of::<usize>());
                     if oft_entry == 0 {
                         break;
                     }
@@ -285,7 +288,7 @@ unsafe fn hook_module_iat(module: HModule) -> usize {
                     idx += 1;
                 }
             }
-            desc_ptr = desc_ptr.add(1);
+            desc_idx += 1;
         }
         patched
     }
@@ -329,6 +332,13 @@ struct ImageSectionHeader {
     characteristics: u32,
 }
 
+/// Read a copied PE value without assuming the image address is naturally aligned.
+unsafe fn read_image_value<T: Copy>(address: usize) -> T {
+    // SAFETY: Callers pass an address into a loaded module image and validate the relevant PE
+    // offsets before calling. `read_unaligned` avoids imposing Rust alignment on PE data.
+    unsafe { (address as *const T).read_unaligned() }
+}
+
 unsafe fn hook_unpacked_iat_pointers(
     module: HModule,
     targets_a: &[usize],
@@ -339,22 +349,23 @@ unsafe fn hook_unpacked_iat_pointers(
     }
     let base = module as usize;
     // SAFETY: `module` is a live loaded PE base handle; section headers and `.rdata`/`.idata`
-    // ranges are validated within the PE header before scanning aligned `usize` slots.
+    // ranges are validated within the PE header before scanning `usize` slots.
     unsafe {
-        if *(base as *const u16) != 0x5A4D {
+        if read_image_value::<u16>(base) != 0x5A4D {
             return 0;
         }
-        let e_lfanew = *((base + 0x3C) as *const u32) as usize;
+        let e_lfanew = read_image_value::<u32>(base + 0x3C) as usize;
         let nt_headers = base + e_lfanew;
-        if *(nt_headers as *const u32) != 0x0000_4550 {
+        if read_image_value::<u32>(nt_headers) != 0x0000_4550 {
             return 0;
         }
-        let num_sections = *((nt_headers + 6) as *const u16) as usize;
-        let opt_size = *((nt_headers + 20) as *const u16) as usize;
-        let sec_ptr = (nt_headers + 24 + opt_size) as *const ImageSectionHeader;
+        let num_sections = read_image_value::<u16>(nt_headers + 6) as usize;
+        let opt_size = read_image_value::<u16>(nt_headers + 20) as usize;
+        let sec_base = nt_headers + 24 + opt_size;
         let mut patched = 0usize;
         for i in 0..num_sections {
-            let sec = *sec_ptr.add(i);
+            let sec: ImageSectionHeader =
+                read_image_value(sec_base + i * size_of::<ImageSectionHeader>());
             let name_end = sec.name.iter().position(|&b| b == 0).unwrap_or(8);
             let sec_name = std::str::from_utf8(&sec.name[..name_end]).unwrap_or("");
             if sec_name != ".rdata" && sec_name != ".idata" {
@@ -366,7 +377,7 @@ unsafe fn hook_unpacked_iat_pointers(
             let mut off = 0usize;
             while off + step <= len {
                 let slot_addr = start + off;
-                let val = *(slot_addr as *const usize);
+                let val: usize = read_image_value(slot_addr);
                 let matched = (targets_a.contains(&val)
                     && patch_iat_slot(slot_addr, hook_ods_a as *const () as usize, &ORIG_ODS_A))
                     || (targets_w.contains(&val)

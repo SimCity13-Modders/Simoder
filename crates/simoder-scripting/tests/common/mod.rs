@@ -129,6 +129,7 @@ pub fn luau_def(mod_id_str: &str, entry_code: &str, modules: Vec<ScriptModuleSou
         limits: ScriptLimits::default(),
         resource_aliases,
         property_aliases,
+        assets: Default::default(),
         bootstrap_base: false,
     }
 }

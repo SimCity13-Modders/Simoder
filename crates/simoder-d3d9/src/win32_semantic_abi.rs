@@ -141,6 +141,8 @@ pub(crate) struct SdSemanticHostApiV2Raw {
         out_cap: usize,
         out_len: *mut usize,
     ) -> u32,
+    pub(crate) set_mod_enabled: extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32,
+    pub(crate) runtime_snapshot: extern "C" fn(*mut u8, usize, *mut usize) -> u32,
 }
 
 fn write_bytes_to_out_buf(
@@ -372,11 +374,57 @@ extern "C" fn host_invoke_mod_tool(
     }
 }
 
+/// Toggle a mod via the game-thread lifecycle path and return a bounded diagnostic.
+extern "C" fn host_set_mod_enabled(id_ptr: *const u8, id_len: usize, enabled: u32, out: *mut u8, cap: usize, len: *mut usize) -> u32 {
+    if id_ptr.is_null() || id_len == 0 || id_len > 256 || enabled > 1 || out.is_null() || len.is_null() || cap < 4096 {
+        return SdResult::Invalid as u32;
+    }
+    // SAFETY: The caller supplies a readable slice of the checked length.
+    let bytes = unsafe { std::slice::from_raw_parts(id_ptr, id_len) };
+    let Ok(id) = std::str::from_utf8(bytes) else { return SdResult::Invalid as u32; };
+    if id.eq_ignore_ascii_case("simoder.devtools.mcp") || id.eq_ignore_ascii_case("simoder.devtools") {
+        let _ = write_bytes_to_out_buf(b"MCP cannot toggle its own hosting mod", out, cap, len);
+        return SdResult::OperationFailed as u32;
+    }
+    match crate::win32_window_dispatch::set_mod_enabled_on_game_thread(id, enabled == 1) {
+        Ok(()) => write_bytes_to_out_buf(b"", out, cap, len),
+        Err(error) => {
+            let bytes = error.as_bytes();
+            let _ = write_bytes_to_out_buf(&bytes[..bytes.len().min(cap)], out, cap, len);
+            SdResult::OperationFailed as u32
+        }
+    }
+}
+
+/// Serialize the loader's current mod snapshot without mutating runtime state.
+extern "C" fn host_runtime_snapshot(out: *mut u8, cap: usize, len: *mut usize) -> u32 {
+    if out.is_null() || len.is_null() {
+        return SdResult::Invalid as u32;
+    }
+    let runtime = global_simoder_runtime();
+    if !runtime.with_mod_manager_mut(|manager| manager.is_some()) { return SdResult::CapabilityUnavailable as u32; }
+    let mods = runtime.mods_ui_snapshot();
+    let scripts: Vec<_> = runtime.with_script_scheduler_mut(|scheduler| {
+        mods.authoring_mods.iter().filter_map(|item| scheduler.status_snapshot(&item.id).map(|status| {
+            serde_json::json!({"modId": item.id, "generation": status.identity.generation.get(), "language": format!("{:?}", status.language), "state": format!("{:?}", status.state)})
+        })).collect()
+    });
+    let mut snapshot = match serde_json::to_value(mods) { Ok(value) => value, Err(_) => return SdResult::OperationFailed as u32 };
+    snapshot["scriptStatuses"] = serde_json::json!(scripts);
+    snapshot["activeRegionId"] = serde_json::json!(runtime.active_region());
+    match serde_json::to_vec(&snapshot) {
+        Ok(bytes) => write_bytes_to_out_buf(&bytes, out, cap, len),
+        Err(_) => SdResult::OperationFailed as u32,
+    }
+}
+
 pub(crate) static SEMANTIC_HOST_API_V2: SdSemanticHostApiV2Raw = SdSemanticHostApiV2Raw {
     size: size_of::<SdSemanticHostApiV2Raw>() as u32,
-    version: 3,
+    version: 4,
     eval_ui_js: host_eval_ui_js,
     log_message: host_log_message,
     list_mod_tools: host_list_mod_tools,
     invoke_mod_tool: host_invoke_mod_tool,
+    set_mod_enabled: host_set_mod_enabled,
+    runtime_snapshot: host_runtime_snapshot,
 };

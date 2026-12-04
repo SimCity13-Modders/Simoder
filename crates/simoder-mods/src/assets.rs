@@ -176,6 +176,17 @@ fn validate_png(bytes: &[u8], path_hint: &str) -> Result<(), ModError> {
     Ok(())
 }
 
+/// Decode a bounded static PNG completely before replacing an image in a live window.
+pub fn validate_display_png(bytes: &[u8], path_hint: &str) -> Result<(), ModError> {
+    let invalid = |e: png::DecodingError| ModError::AssetValidation(format!("{path_hint}: {e}"));
+    let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().map_err(invalid)?;
+    if reader.info().animation_control.is_some() || reader.output_buffer_size().is_none_or(|size| size > 16 * 1024 * 1024) {
+        return Err(ModError::AssetValidation(format!("{path_hint}: expected a static PNG of at most 16 MiB decoded")));
+    }
+    while reader.next_row().map_err(invalid)?.is_some() {}
+    reader.finish().map_err(invalid)
+}
+
 fn validate_glb(bytes: &[u8], path_hint: &str) -> Result<(), ModError> {
     let glb = gltf::Glb::from_slice(bytes).map_err(|err| {
         ModError::AssetValidation(format!("{path_hint}: invalid GLB container: {err}"))

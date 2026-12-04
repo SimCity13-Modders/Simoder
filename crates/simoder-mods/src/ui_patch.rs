@@ -1,21 +1,31 @@
 #![forbid(unsafe_code)]
 
 //! Compositional declarative UI patch descriptors, deterministic multi-mod composition,
-//! `replace_slot` conflict detection, and view/event envelopes for the EAWebKit DOM patch host.
+//! `replace_slot` conflict detection, and low-level security/resource-bound validation.
+//!
+//! All component schemas, widget kinds, and native `.layout` semantics belong to `Simoder-Base`;
+//! this crate enforces only ownership boundaries, structural bounds, and XSS/CSS sanitization.
 
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use serde_with::DeserializeFromStr;
 use strum::{EnumString, IntoStaticStr, VariantArray};
 
 use crate::types::{ModError, is_valid_mod_id};
 
-const MAX_UI_NODE_DEPTH: usize = 12;
-const MAX_UI_NODES_PER_PATCH: usize = 256;
+const MAX_UI_NODE_DEPTH: usize = 32;
+const MAX_UI_NODES_PER_PATCH: usize = 2048;
+const MAX_UI_COLLECTION_LEN: usize = 256;
+const MAX_UI_OBJECT_KEYS: usize = 64;
+const MAX_UI_KEY_LEN: usize = 64;
 const MAX_UI_TEXT_LEN: usize = 4096;
-const MAX_UI_SELECT_OPTIONS: usize = 128;
 const MAX_UI_CLASS_NAME_LEN: usize = 256;
+const MAX_UI_STYLE_ENTRIES: usize = 32;
+const MAX_UI_STYLE_KEY_LEN: usize = 64;
+const MAX_UI_STYLE_VALUE_LEN: usize = 128;
 
 /// Placement operation specifying how a [`UiPatchDescriptor`] composes into a `(view, slot)` container.
 #[derive(
@@ -44,6 +54,8 @@ pub enum UiPatchOp {
     InsertAfter,
     /// Replace the target element/slot named by [`UiPatchDescriptor::target`]; concurrent writers record a conflict.
     ReplaceSlot,
+    /// Modify safe properties on an existing control/element.
+    ModifyProps,
 }
 
 impl UiPatchOp {
@@ -53,130 +65,75 @@ impl UiPatchOp {
     }
 }
 
-/// Closed set of safe declarative UI element kinds rendered by the EAWebKit DOM patch applicator.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    DeserializeFromStr,
-    EnumString,
-    IntoStaticStr,
-    VariantArray,
-)]
-#[strum(serialize_all = "snake_case", ascii_case_insensitive)]
-#[serde(rename_all = "snake_case")]
-pub enum UiNodeKind {
-    /// Clickable GlassBox-styled menu or dialog button.
-    Button,
-    /// Grouped vertical or horizontal container card.
-    #[default]
-    Panel,
-    /// Top-level modal overlay dialog (`modal.overlay` slot).
-    Modal,
-    /// Single horizontal layout row inside a panel or modal.
-    Row,
-    /// Plain-text paragraph or heading (`textContent` only; zero raw HTML).
-    Text,
-    /// Compact pill status or counter badge.
-    Badge,
-    /// Boolean switch control emitting click/toggle events.
-    Toggle,
-    /// Visual horizontal rule separating groups.
-    Divider,
-    /// Single-line text input field emitting commit/change events.
-    Input,
-    /// Dropdown option selector pairing values and localized labels.
-    Select,
-    /// Bounded numeric range slider emitting change events.
-    Slider,
-    /// Standard labelled checkbox control emitting boolean string state.
-    Checkbox,
-    /// Tabbed container selecting one active [`UiNodeKind::Tab`] child by ID.
-    Tabs,
-    /// Tab strip page belonging inside a [`UiNodeKind::Tabs`] container.
-    Tab,
-    /// Bounded horizontal progress bar rendered from `min..max` and `value`.
-    Progress,
-    /// Interactive key-chord capture button emitting canonical chord strings.
-    Keybind,
-}
+/// Widget-agnostic declarative UI node map owned semantically by `Simoder-Base`.
+///
+/// The Rust transport layer enforces only low-level structural bounds (tree depth,
+/// object/collection counts, string byte lengths) and XSS/CSS injection sanitization,
+/// preserving arbitrary component kinds and properties losslessly across Luau, JS, and IPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UiNode(pub Map<String, Value>);
 
-impl UiNodeKind {
-    /// Return the canonical snake_case element kind.
-    pub fn as_str(self) -> &'static str {
-        self.into()
+impl UiNode {
+    /// Create an empty [`UiNode`] map.
+    pub fn new() -> Self {
+        Self(Map::new())
+    }
+
+    /// Construct and validate a [`UiNode`] from a JSON [`Value::Object`].
+    pub fn from_value(value: Value) -> Result<Self, ModError> {
+        let Value::Object(map) = value else {
+            return Err(ModError::ManifestValidation(
+                "UI node root must be a JSON object".into(),
+            ));
+        };
+        let node = Self(map);
+        validate_node_tree(&node)?;
+        Ok(node)
+    }
+
+    /// Borrow the underlying JSON property map.
+    pub fn as_map(&self) -> &Map<String, Value> {
+        &self.0
+    }
+
+    /// Mutably borrow the underlying JSON property map.
+    pub fn as_map_mut(&mut self) -> &mut Map<String, Value> {
+        &mut self.0
+    }
+
+    /// Return a string property by key when present and typed as JSON string.
+    pub fn get_str(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(Value::as_str)
+    }
+
+    /// Return child node values when `"children"` is present as a JSON array.
+    pub fn children(&self) -> Option<&[Value]> {
+        self.0
+            .get("children")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
     }
 }
 
-/// Option entry inside a [`UiNodeKind::Select`] dropdown node.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UiSelectOption {
-    /// Option identifier returned in [`UiPatchEvent::value`] when selected.
-    pub value: String,
-    /// Human-readable option label rendered via `textContent`.
-    pub label: String,
+impl Deref for UiNode {
+    type Target = Map<String, Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
-/// Safe declarative UI node tree (zero raw HTML or inline JavaScript allowed).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UiNode {
-    /// Element kind rendered via safe `document.createElement` + `textContent`.
-    pub kind: UiNodeKind,
-    /// Optional DOM sub-identifier used as `targetId` in click events and sibling anchors.
-    #[serde(default)]
-    pub id: Option<String>,
-    /// Optional primary button/control label.
-    #[serde(default)]
-    pub label: Option<String>,
-    /// Optional descriptive or body text content.
-    #[serde(default)]
-    pub text: Option<String>,
-    /// Optional badge counter or status pill text (for example `"1"`).
-    #[serde(default)]
-    pub badge: Option<String>,
-    /// Optional action identifier sent back in [`UiPatchEvent`] when clicked/changed.
-    #[serde(default)]
-    pub action: Option<String>,
-    /// Optional visual tone hint (`"primary"`, `"danger"`, `"warning"`, `"muted"`, `"scroll"`, `"footer"`).
-    #[serde(default)]
-    pub tone: Option<String>,
-    /// Optional toggle/checkbox checked state.
-    #[serde(default)]
-    pub checked: Option<bool>,
-    /// Disables user interaction on clickable controls when `true`.
-    #[serde(default)]
-    pub disabled: bool,
-    /// Optional current text/numeric/active-tab value for `input`, `select`, `slider`, `tabs`, or `progress`.
-    #[serde(default)]
-    pub value: Option<String>,
-    /// Optional placeholder hint for [`UiNodeKind::Input`].
-    #[serde(default)]
-    pub placeholder: Option<String>,
-    /// Optional inclusive minimum integer bound for [`UiNodeKind::Slider`] or [`UiNodeKind::Progress`].
-    #[serde(default)]
-    pub min: Option<i64>,
-    /// Optional inclusive maximum integer bound for [`UiNodeKind::Slider`] or [`UiNodeKind::Progress`].
-    #[serde(default)]
-    pub max: Option<i64>,
-    /// Optional positive integer step increment for [`UiNodeKind::Slider`].
-    #[serde(default)]
-    pub step: Option<i64>,
-    /// Optional space-separated native or utility CSS class names (`[A-Za-z0-9 _-]`, max 256 bytes).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub class_name: Option<String>,
-    /// Selectable entries for [`UiNodeKind::Select`].
-    #[serde(default)]
-    pub options: Vec<UiSelectOption>,
-    /// Nested child declarative nodes.
-    #[serde(default)]
-    pub children: Vec<UiNode>,
+impl DerefMut for UiNode {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl From<Map<String, Value>> for UiNode {
+    fn from(map: Map<String, Value>) -> Self {
+        Self(map)
+    }
 }
 
 /// Owner-scoped declarative UI patch targeting a game view and slot.
@@ -225,11 +182,14 @@ pub struct UiPatchConflict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiPatchEvent {
+    /// Generation captured when the emitting control was mounted.
+    #[serde(default)]
+    pub owner_generation: Option<u64>,
     /// Namespaced patch identifier owning the interacted control.
     pub patch_id: String,
-    /// Declared action string from the clicked control's [`UiNode::action`].
+    /// Declared action string from the clicked control.
     pub action: String,
-    /// Optional sub-control [`UiNode::id`] within the patch subtree.
+    /// Optional sub-control `id` within the patch subtree.
     #[serde(default)]
     pub target_id: Option<String>,
     /// Optional string payload (for example toggle state `"true"` / `"false"`).
@@ -270,6 +230,14 @@ impl UiPatchRegistry {
     /// Return the current monotonic UI patch revision (`0` when unchanged).
     pub const fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Look up the owning mod and generation rendered for a fully qualified patch ID.
+    pub fn owner_for_patch(&self, patch_id: &str) -> Option<(&str, u64)> {
+        self.patches
+            .iter()
+            .find(|patch| patch.patch_id == patch_id)
+            .map(|patch| (patch.owner_mod_id.as_str(), patch.owner_generation))
     }
 
     /// Validate and register (or replace same-ID owned) declarative [`UiPatchDescriptor`].
@@ -460,84 +428,253 @@ fn validate_patch_descriptor(patch: &mut UiPatchDescriptor) -> Result<(), ModErr
     Ok(())
 }
 
-fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
-    fn walk(node: &UiNode, depth: usize, count: &mut usize) -> Result<(), ModError> {
+fn is_forbidden_dom_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "html" | "innerhtml" | "outerhtml" | "srcdoc" | "script" | "js"
+    ) {
+        return true;
+    }
+    // Block camelCase event handlers (`onClick`, `onChange`, ...) and lowercase DOM event attrs.
+    if key.len() >= 3
+        && key.starts_with("on")
+        && key.as_bytes()[2].is_ascii_uppercase()
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "onclick"
+            | "ondblclick"
+            | "onmousedown"
+            | "onmouseup"
+            | "onmouseover"
+            | "onmouseout"
+            | "onmousemove"
+            | "onkeydown"
+            | "onkeyup"
+            | "onkeypress"
+            | "oninput"
+            | "onchange"
+            | "onfocus"
+            | "onblur"
+            | "onload"
+            | "onerror"
+            | "onsubmit"
+            | "onscroll"
+            | "onwheel"
+            | "oncontextmenu"
+    )
+}
+
+/// Enforce low-level structural bounds and XSS/CSS injection safety on a [`UiNode`] tree.
+pub fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
+    fn walk_object(
+        map: &Map<String, Value>,
+        depth: usize,
+        objects: &mut usize,
+        image_bytes: &mut usize,
+    ) -> Result<(), ModError> {
         if depth > MAX_UI_NODE_DEPTH {
             return Err(ModError::ManifestValidation(format!(
                 "UI node tree exceeds max depth {MAX_UI_NODE_DEPTH}"
             )));
         }
-        *count += 1;
-        if *count > MAX_UI_NODES_PER_PATCH {
+        *objects += 1;
+        if *objects > MAX_UI_NODES_PER_PATCH {
             return Err(ModError::ManifestValidation(format!(
                 "UI node tree exceeds max node count {MAX_UI_NODES_PER_PATCH}"
             )));
         }
-        for opt in [
-            &node.id,
-            &node.label,
-            &node.text,
-            &node.badge,
-            &node.action,
-            &node.tone,
-            &node.value,
-            &node.placeholder,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if opt.len() > MAX_UI_TEXT_LEN {
-                return Err(ModError::ManifestValidation(format!(
-                    "UI node text field exceeds {MAX_UI_TEXT_LEN} bytes"
-                )));
-            }
-        }
-        if let Some(cls) = &node.class_name {
-            if cls.len() > MAX_UI_CLASS_NAME_LEN {
-                return Err(ModError::ManifestValidation(format!(
-                    "UI node className exceeds {MAX_UI_CLASS_NAME_LEN} bytes"
-                )));
-            }
-            if !cls
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
-            {
-                return Err(ModError::ManifestValidation(
-                    "UI node className contains disallowed characters".into(),
-                ));
-            }
-        }
-        if node.options.len() > MAX_UI_SELECT_OPTIONS {
+        if map.len() > MAX_UI_OBJECT_KEYS {
             return Err(ModError::ManifestValidation(format!(
-                "UI select options exceed max count {MAX_UI_SELECT_OPTIONS}"
+                "UI node object exceeds max key count {MAX_UI_OBJECT_KEYS}"
             )));
         }
-        for sel in &node.options {
-            if sel.value.len() > MAX_UI_TEXT_LEN || sel.label.len() > MAX_UI_TEXT_LEN {
+        for (key, value) in map {
+            if key.is_empty() || key.len() > MAX_UI_KEY_LEN {
                 return Err(ModError::ManifestValidation(format!(
-                    "UI select option text exceeds {MAX_UI_TEXT_LEN} bytes"
+                    "UI node key must be 1..={MAX_UI_KEY_LEN} bytes"
                 )));
             }
-        }
-        if let (Some(lo), Some(hi)) = (node.min, node.max)
-            && lo > hi
-        {
-            return Err(ModError::ManifestValidation(
-                "UI range min cannot exceed max".into(),
-            ));
-        }
-        if let Some(step) = node.step
-            && step <= 0
-        {
-            return Err(ModError::ManifestValidation(
-                "UI range step must be greater than zero".into(),
-            ));
-        }
-        for child in &node.children {
-            walk(child, depth + 1, count)?;
+            if is_forbidden_dom_key(key) {
+                return Err(ModError::ManifestValidation(format!(
+                    "UI node contains forbidden raw execution key '{key}'"
+                )));
+            }
+            if key == "style" {
+                match value {
+                    Value::Null => {}
+                    Value::Object(style_map) => validate_style_overrides(style_map)?,
+                    _ => {
+                        return Err(ModError::ManifestValidation(
+                            "UI node style must be a property map".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if key == "className"
+                && let Value::String(cls) = value
+            {
+                validate_class_name(cls)?;
+                continue;
+            }
+            if matches!(key.as_str(), "icon" | "image") && let Some(data) = value.as_str().and_then(|v| v.strip_prefix("data:image/png;base64,")) {
+                if data.len() > (1024 * 1024usize).div_ceil(3) * 4
+                    || !data.starts_with("iVBORw0KGgo")
+                    || !data.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')) {
+                    return Err(ModError::ManifestValidation("invalid inline PNG image".into()));
+                }
+                *image_bytes += data.len();
+                if *image_bytes > 6 * 1024 * 1024 {
+                    return Err(ModError::ManifestValidation("inline images exceed the UI patch budget".into()));
+                }
+                continue;
+            }
+            walk_value(value, depth + 1, objects, image_bytes)?;
         }
         Ok(())
     }
-    let mut count = 0;
-    walk(root, 0, &mut count)
+
+    fn walk_value(value: &Value, depth: usize, objects: &mut usize, image_bytes: &mut usize) -> Result<(), ModError> {
+        if depth > MAX_UI_NODE_DEPTH {
+            return Err(ModError::ManifestValidation(format!(
+                "UI node tree exceeds max depth {MAX_UI_NODE_DEPTH}"
+            )));
+        }
+        match value {
+            Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+            Value::String(s) => {
+                if s.len() > MAX_UI_TEXT_LEN {
+                    return Err(ModError::ManifestValidation(format!(
+                        "UI node text field exceeds {MAX_UI_TEXT_LEN} bytes"
+                    )));
+                }
+                Ok(())
+            }
+            Value::Array(arr) => {
+                if arr.len() > MAX_UI_COLLECTION_LEN {
+                    return Err(ModError::ManifestValidation(format!(
+                        "UI node array exceeds max length {MAX_UI_COLLECTION_LEN}"
+                    )));
+                }
+                for item in arr {
+                    walk_value(item, depth + 1, objects, image_bytes)?;
+                }
+                Ok(())
+            }
+            Value::Object(map) => walk_object(map, depth, objects, image_bytes),
+        }
+    }
+
+    let mut objects = 0usize;
+    walk_object(&root.0, 0, &mut objects, &mut 0)
+}
+
+fn validate_class_name(cls: &str) -> Result<(), ModError> {
+    if cls.len() > MAX_UI_CLASS_NAME_LEN {
+        return Err(ModError::ManifestValidation(format!(
+            "UI node className exceeds {MAX_UI_CLASS_NAME_LEN} bytes"
+        )));
+    }
+    if !cls
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_'))
+    {
+        return Err(ModError::ManifestValidation(
+            "UI node className contains disallowed characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_style_overrides(style: &Map<String, Value>) -> Result<(), ModError> {
+    if style.len() > MAX_UI_STYLE_ENTRIES {
+        return Err(ModError::ManifestValidation(format!(
+            "UI style overrides exceed max entries {MAX_UI_STYLE_ENTRIES}"
+        )));
+    }
+    for (key, raw_val) in style {
+        if key.is_empty()
+            || key.len() > MAX_UI_STYLE_KEY_LEN
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !key.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        {
+            return Err(ModError::ManifestValidation(
+                "UI style property name contains disallowed characters".into(),
+            ));
+        }
+        let value_str = match raw_val {
+            Value::String(s) => s.as_str().to_owned(),
+            Value::Number(n) => n.to_string(),
+            Value::Null => continue,
+            _ => {
+                return Err(ModError::ManifestValidation(
+                    "UI style value must be a string or number".into(),
+                ));
+            }
+        };
+        if value_str.is_empty() || value_str.len() > MAX_UI_STYLE_VALUE_LEN {
+            return Err(ModError::ManifestValidation(format!(
+                "UI style value must be 1..={MAX_UI_STYLE_VALUE_LEN} bytes"
+            )));
+        }
+        let lower = value_str.to_ascii_lowercase();
+        if value_str
+            .bytes()
+            .any(|b| matches!(b, b';' | b'{' | b'}' | b'<' | b'>') || b.is_ascii_control())
+            || lower.contains("url(")
+            || lower.contains("expression(")
+            || lower.contains("javascript:")
+            || lower.contains("@import")
+        {
+            return Err(ModError::ManifestValidation(
+                "UI style value contains disallowed token".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn lossless_custom_node_round_trip_and_bounds() {
+        let raw = serde_json::json!({
+            "kind": "tree_table",
+            "id": "nav_table",
+            "columns": [
+                { "key": "name", "label": "Component", "width": 200 },
+                { "key": "origin", "label": "Type", "width": 80 }
+            ],
+            "style": { "color": "#ffffff", "height": 28 },
+            "children": [
+                { "kind": "notification_indicator", "visible": true, "count": 4 }
+            ]
+        });
+        let node = UiNode::from_value(raw.clone()).unwrap();
+        let decoded: UiNode = serde_json::from_str(&serde_json::to_string(&node).unwrap()).unwrap();
+        assert_eq!(decoded.0, node.0);
+        assert_eq!(decoded.get_str("kind"), Some("tree_table"));
+        assert_eq!(decoded.children().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejects_raw_html_event_handlers_and_unsafe_styles() {
+        for bad in [
+            serde_json::json!({ "kind": "panel", "html": "<script>alert(1)</script>" }),
+            serde_json::json!({ "kind": "panel", "innerHTML": "<b>x</b>" }),
+            serde_json::json!({ "kind": "button", "onClick": "alert(1)" }),
+            serde_json::json!({ "kind": "button", "onclick": "alert(1)" }),
+            serde_json::json!({ "kind": "panel", "style": "color:red" }),
+            serde_json::json!({ "kind": "panel", "style": { "background": "url(javascript:alert(1))" } }),
+            serde_json::json!({ "kind": "panel", "className": "bad;class" }),
+        ] {
+            assert!(UiNode::from_value(bad).is_err());
+        }
+    }
 }

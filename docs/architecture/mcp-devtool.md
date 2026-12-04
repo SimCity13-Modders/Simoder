@@ -12,6 +12,15 @@ The production Simoder core remains one integrated x86 `d3d9.dll`. MCP is an opt
 
 Simoder supplies generic low-level lifecycle, resource ownership, grants and validated game-operation primitives. `base` remains entirely Luau and supplies public, project-authored facades, lifecycle events and service management. Facades such as `GameManager` describe our abstraction, not published EA source or an assertion that such a Lua class exists in SimCity. No EA code or assets are required in this public API.
 
+The optional semantic host table supports a size-checked v4 extension for a
+game-thread global authoring-mod toggle and a read-only loader snapshot. A toggle
+acknowledges the persisted global setting; region overrides and asynchronous VM
+initialization determine its effective behavior. The snapshot reports package
+state and available scheduler generations separately. Its component observations
+are current but not atomic. A queued action that times out before starting is
+canceled; after it starts, a timeout reports an unknown outcome and must not be
+automatically retried. Older tables remain supported without these callbacks.
+
 The accepted lifecycle design combines typed events with a managed service scope.
 The 2026-10-25 [Beta script extensions](beta-script-extensions.md) additionally
 require PreHook/PostHook, OverrideFunction and named cross-mod script interception

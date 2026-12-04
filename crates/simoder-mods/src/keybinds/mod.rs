@@ -118,7 +118,7 @@ struct KeybindsFile {
 }
 
 /// Central registry managing mod keybind descriptors, user overrides, conflict detection, and TOON persistence.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct KeybindRegistry {
     descriptors: BTreeMap<String, KeybindDescriptor>,
     overrides: BTreeMap<String, Option<KeyChord>>,
@@ -126,6 +126,27 @@ pub struct KeybindRegistry {
 }
 
 impl KeybindRegistry {
+    /// Prepare one owner's new bindings while preserving user overrides and other owners.
+    pub fn prepare_mod_replacement(
+        &self,
+        mod_id: &str,
+        descriptors: impl IntoIterator<Item = KeybindDescriptor>,
+    ) -> Result<Self, String> {
+        let mut candidate = self.clone();
+        candidate.revoke_mod(mod_id);
+        for descriptor in descriptors {
+            if descriptor.owner_mod_id != mod_id {
+                return Err("keybind owner does not match the reloading mod".into());
+            }
+            let id = descriptor.canonical_id();
+            if candidate.descriptors.contains_key(&id) {
+                return Err(format!("duplicate or conflicting keybind '{id}'"));
+            }
+            candidate.register(descriptor)?;
+        }
+        Ok(candidate)
+    }
+
     /// Create an empty [`KeybindRegistry`].
     pub fn new() -> Self {
         Self::default()

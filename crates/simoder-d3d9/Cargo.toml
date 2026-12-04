@@ -8,10 +8,13 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64.workspace = true
+dbpf.workspace = true
 flate2.workspace = true
 goblin.workspace = true
 mlua.workspace = true
 parking_lot.workspace = true
+rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 simoder-core = { path = "../simoder-core" }
@@ -19,10 +22,19 @@ simoder-crash = { path = "../simoder-crash" }
 simoder-formats = { path = "../simoder-formats" }
 simoder-mods = { path = "../simoder-mods" }
 simoder-scripting = { path = "../simoder-scripting" }
+simoder-typescript = { path = "../simoder-typescript" }
 strum.workspace = true
 thiserror.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
-rquickjs.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(all(target_arch = "x86", target_os = "windows"))'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }
+
+[target.'cfg(windows)'.dependencies]
+tempfile.workspace = true
+tao.workspace = true
+wry.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading"] }

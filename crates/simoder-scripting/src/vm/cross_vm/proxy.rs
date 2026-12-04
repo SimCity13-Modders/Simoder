@@ -4,10 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use mlua::{
-    Lua, LuaSerdeExt as _, MetaMethod, MultiValue, RegistryKey, Table, UserData, UserDataMethods,
-    Value, serde::SerializeOptions as LuaSerdeOptions,
-};
+use mlua::{Lua, MetaMethod, MultiValue, RegistryKey, Table, UserData, UserDataMethods, Value};
 use parking_lot::Mutex;
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 use slotmap::SlotMap;
@@ -447,18 +444,41 @@ pub(crate) fn hook_value_to_plain_lua(lua: &Lua, val: &HookValue) -> mlua::Resul
     }
 }
 
-fn plain_lua_serde_options() -> LuaSerdeOptions {
-    // Preserve JSON null as real Lua nil instead of mlua's LightUserData null sentinel.
-    LuaSerdeOptions::new()
-        .serialize_none_to_null(false)
-        .serialize_unit_to_null(false)
+/// Convert a [`JsonValue`] directly to a Luau [`Value`] without `serde_json/arbitrary_precision`
+/// wrapping numbers in `$serde_json::private::Number` tables.
+pub fn json_to_lua_value(lua: &Lua, json: &JsonValue) -> mlua::Result<Value> {
+    match json {
+        JsonValue::Null => Ok(Value::Nil),
+        JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64().and_then(|v| mlua::Integer::try_from(v).ok()) {
+                Ok(Value::Integer(i))
+            } else if let Some(f) = n.as_f64() {
+                Ok(Value::Number(f))
+            } else {
+                Err(mlua::Error::external("JSON number out of Luau numeric range"))
+            }
+        }
+        JsonValue::String(s) => lua.create_string(s).map(Value::String),
+        JsonValue::Array(arr) => {
+            let tbl = lua.create_table_with_capacity(arr.len(), 0)?;
+            for (idx, item) in arr.iter().enumerate() {
+                tbl.raw_set(idx + 1, json_to_lua_value(lua, item)?)?;
+            }
+            Ok(Value::Table(tbl))
+        }
+        JsonValue::Object(obj) => {
+            let tbl = lua.create_table_with_capacity(0, obj.len())?;
+            for (k, v) in obj {
+                tbl.raw_set(k.as_str(), json_to_lua_value(lua, v)?)?;
+            }
+            Ok(Value::Table(tbl))
+        }
+    }
 }
 
 fn hook_data_to_lua(lua: &Lua, json: &JsonValue) -> mlua::Result<Value> {
-    if json.is_null() {
-        return Ok(Value::Nil);
-    }
-    lua.to_value_with(json, plain_lua_serde_options())
+    json_to_lua_value(lua, json)
 }
 
 pub(crate) fn lua_value_to_hook(val: &Value) -> Result<HookValue, ScriptError> {

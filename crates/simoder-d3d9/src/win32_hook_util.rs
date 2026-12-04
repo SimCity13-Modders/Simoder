@@ -233,7 +233,11 @@ pub(crate) fn patch_pointer_slot(slot_addr: usize, value: usize) -> bool {
         {
             return false;
         }
-        write_volatile(slot_addr as *mut usize, value);
+        if slot_addr.is_multiple_of(std::mem::align_of::<usize>()) {
+            write_volatile(slot_addr as *mut usize, value);
+        } else {
+            (slot_addr as *mut usize).write_unaligned(value);
+        }
         let mut unused: u32 = 0;
         let _ = VirtualProtect(
             slot_addr as *mut c_void,

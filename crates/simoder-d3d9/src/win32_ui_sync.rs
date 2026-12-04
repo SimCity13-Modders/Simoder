@@ -3,39 +3,94 @@
 //! Owning-thread UI synchronization, `Simoder-Base` host lifecycle, hot-reload,
 //! sandboxed third-party Luau mod loading, and `EAWebKit` patch dispatch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use simoder_core::{LogLevel, LogSourceType};
 use simoder_mods::{KeybindDescriptor, KeybindSnapshotEntry, RESERVED_BASE_MOD_ID};
 
-use crate::base_bridge::{BaseRuntimeHost, ModsActionBackend};
-use crate::base_hot_reload::{BaseHotReloadState, load_applicator_script};
-use crate::eawebkit_bridge::{execute_eawebkit_packet, is_eawebkit_bridge_ready};
+use crate::base_bridge::{BaseRuntimeHost, ModsActionBackend, UiStateHost};
+use crate::base_hot_reload::{
+    BaseHotReloadState, ScriptFingerprint, ScriptModChanges, is_javascript_code_edit,
+    javascript_definition, javascript_limits, load_applicator_script,
+    validate_script_candidate,
+};
+use crate::base_ui_js_host::BaseUiQuickJsHost;
+use crate::eawebkit_bridge::{
+    eval_active_view_script, execute_eawebkit_packet, is_eawebkit_bridge_ready,
+};
 use crate::proxy_ffi::global_simoder_runtime;
 use crate::resource_bridge::{is_resource_bridge_ready, sync_in_memory_raw_resources};
+use crate::script_scanner::start_script_scan;
 use crate::runtime::ModsUiSnapshot;
-use crate::ui_patch_host::{
-    UI_PATCH_APPLICATOR_ES5, build_sync_packet_full, parse_sync_reply,
-};
+use crate::ui_patch_host::{applicator_body, build_sync_packet_ext, parse_sync_reply, prepare_native_ui};
 use crate::win32_console::unix_time_ms;
 use crate::win32_loader::{LOADER_STOPPING, emit_log, try_attach_eawebkit_debuglog_hook};
 use crate::win32_native::{approve_and_load_native_mod, deny_native_mod, revoke_native_mod};
+use crate::win32_script_runtime::{publish_javascript, remove_javascript, replace_javascript, tick_javascript};
+use crate::typescript_build::TypeScriptBuild;
 use crate::win32_window_dispatch::set_modal_overlay_active;
 
 static EAWEBKIT_VIEW_SEEN: AtomicBool = AtomicBool::new(false);
 static LAST_HOT_RELOAD_POLL_MS: AtomicU64 = AtomicU64::new(0);
 static BASE_HOST_SLOT: OnceLock<Mutex<Option<BaseRuntimeHost>>> = OnceLock::new();
+static BASE_JS_UI_HOST_SLOT: OnceLock<Mutex<Option<BaseUiQuickJsHost>>> = OnceLock::new();
 static BASE_HOT_RELOAD: OnceLock<Mutex<Option<BaseHotReloadState>>> = OnceLock::new();
 static ACTIVE_LUAU_MODS: OnceLock<Mutex<BTreeMap<String, u64>>> = OnceLock::new();
 static LUAU_MODS_DIRTY: AtomicBool = AtomicBool::new(true);
+static NEXT_LUAU_GENERATION: AtomicU64 = AtomicU64::new(1);
+static PENDING_UI_SOUNDS: OnceLock<Mutex<VecDeque<u32>>> = OnceLock::new();
+
+pub(crate) fn enqueue_ui_sound(sound_id: u32) {
+    if sound_id == 0 {
+        return;
+    }
+    let q = PENDING_UI_SOUNDS.get_or_init(|| Mutex::new(VecDeque::with_capacity(16)));
+    let mut guard = q.lock();
+    if guard.len() >= 16 {
+        guard.pop_front();
+    }
+    guard.push_back(sound_id);
+}
+
+fn drain_ui_sounds() -> Vec<u32> {
+    let Some(q) = PENDING_UI_SOUNDS.get() else {
+        return Vec::new();
+    };
+    q.lock().drain(..).collect()
+}
+struct ScriptModPoll {
+    hot_reload: bool,
+    changes: BTreeMap<String, WatchedScriptMod>,
+}
+
+/// Track the active package revision separately from source file edits.
+struct WatchedScriptMod {
+    path: PathBuf,
+    revision: simoder_mods::ModFingerprint,
+    is_javascript: bool,
+    changes: ScriptModChanges,
+    build: Option<(TypeScriptBuild, ScriptFingerprint)>,
+    retry_typescript: bool,
+    initial_scan: bool,
+    scan: Option<Receiver<Result<ScriptFingerprint, String>>>,
+}
+
+const MAX_ACTIVE_TYPESCRIPT_BUILDS: usize = 2;
+
+static SCRIPT_MOD_CHANGES: Mutex<Option<ScriptModPoll>> = Mutex::new(None);
 
 fn base_host_slot() -> &'static Mutex<Option<BaseRuntimeHost>> {
     BASE_HOST_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn base_js_ui_host_slot() -> &'static Mutex<Option<BaseUiQuickJsHost>> {
+    BASE_JS_UI_HOST_SLOT.get_or_init(|| Mutex::new(None))
 }
 
 fn base_hot_reload_slot() -> &'static Mutex<Option<BaseHotReloadState>> {
@@ -43,6 +98,11 @@ fn base_hot_reload_slot() -> &'static Mutex<Option<BaseHotReloadState>> {
 }
 
 struct Win32ModsBackend;
+
+/// Apply a mod toggle through the same game-thread path as the Mods UI.
+pub(crate) fn set_mod_enabled_from_host(mod_id: &str, enabled: bool) -> Result<(), String> {
+    Win32ModsBackend.set_enabled(mod_id, enabled)
+}
 
 impl ModsActionBackend for Win32ModsBackend {
     fn list_mods(&self) -> ModsUiSnapshot {
@@ -117,7 +177,8 @@ impl ModsActionBackend for Win32ModsBackend {
 }
 
 /// Boot `Simoder-Base`, initialize hot-reload state, and load enabled Luau authoring mods.
-pub(crate) fn start_base_ui_host(mods_root: &Path) {
+pub(crate) fn start_base_ui_host(mods_root: &Path, config: &simoder_formats::config::LoaderConfig) {
+    let script_hot_reload = config.hot_reload_enabled();
     let base_dir = mods_root.join(RESERVED_BASE_MOD_ID);
     match BaseRuntimeHost::start_from_base_dir(
         &base_dir,
@@ -126,16 +187,45 @@ pub(crate) fn start_base_ui_host(mods_root: &Path) {
     ) {
         Ok(host) => {
             sync_luau_authoring_mods(&host, 0);
+            *SCRIPT_MOD_CHANGES.lock() = Some(ScriptModPoll {
+                hot_reload: script_hot_reload,
+                changes: BTreeMap::new(),
+            });
+            poll_script_mod_changes(&base_dir, &host);
             *base_host_slot().lock() = Some(host);
+            match BaseUiQuickJsHost::start_from_base_dir(
+                &base_dir,
+                Arc::new(global_simoder_runtime()),
+                Arc::new(Win32ModsBackend),
+            ) {
+                Ok(Some(js_host)) => {
+                    *base_js_ui_host_slot().lock() = Some(js_host);
+                }
+                Ok(None) => {}
+                Err(err) => emit_log(
+                    LogLevel::Warning,
+                    LogSourceType::Mod,
+                    RESERVED_BASE_MOD_ID,
+                    &format!("QuickJS UI host skipped: {err}"),
+                ),
+            }
             let watcher = BaseHotReloadState::new(base_dir.clone());
             let (_, ext_app) = load_applicator_script(&base_dir);
+            if !ext_app {
+                emit_log(
+                    LogLevel::Warning,
+                    LogSourceType::Mod,
+                    RESERVED_BASE_MOD_ID,
+                    "Simoder UI suspended: missing or incompatible ui/applicator.js",
+                );
+            }
             *base_hot_reload_slot().lock() = Some(watcher);
             emit_log(
                 LogLevel::Info,
                 LogSourceType::Mod,
                 RESERVED_BASE_MOD_ID,
                 &format!(
-                    "Initialized Simoder-Base Luau UI composition & Mods UI services (hot_reload=true, external_applicator={ext_app})"
+                    "Initialized Simoder-Base Luau UI composition & Mods UI services (hot_reload={script_hot_reload}, external_applicator={ext_app})"
                 ),
             );
         }
@@ -150,12 +240,236 @@ pub(crate) fn start_base_ui_host(mods_root: &Path) {
 
 /// Release `Simoder-Base` and hot-reload watcher instances during safe DLL teardown.
 pub(crate) fn shutdown_base_ui_host() {
+    if let Some(mut changes) = SCRIPT_MOD_CHANGES.try_lock()
+        && let Some(watcher) = changes.take()
+    {
+            for (id, status) in watcher.changes {
+                if status.is_javascript {
+                    remove_javascript(&id);
+                }
+            }
+    }
+    if let Some(mut js_slot) = base_js_ui_host_slot().try_lock() {
+        *js_slot = None;
+    }
     if let Some(mut slot) = base_host_slot().try_lock() {
         *slot = None;
     }
     if let Some(mut watcher) = base_hot_reload_slot().try_lock() {
         *watcher = None;
     }
+}
+
+/// Reconcile JavaScript enablement and stage stable script edits.
+fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
+    let mut slot = SCRIPT_MOD_CHANGES.lock();
+    let Some(watcher) = slot.as_mut() else { return };
+    let runtime = global_simoder_runtime();
+    let mut desired = BTreeMap::new();
+    let overrides = runtime.active_region().map(|region| runtime.get_region_mods(&region)).unwrap_or_default();
+    let packages = runtime.with_mod_manager_mut(|manager| {
+        manager.map(|mgr| mgr.effective_script_mods(&overrides)).unwrap_or_default()
+    });
+    for (id, root, script, revision) in packages {
+        if crate::win32_dev_ui::is_dev_ui_mod(&id) {
+            continue;
+        }
+        let is_ts = script.language == "typescript";
+        let is_js = script.language == "js" || is_ts;
+        if !is_js && !watcher.hot_reload {
+            continue;
+        }
+        let previous = watcher.changes.remove(&id).filter(|previous| {
+            let same = previous.path == root && previous.revision == revision
+                && previous.is_javascript == is_js;
+            if !same && previous.is_javascript && !is_js {
+                remove_javascript(&id);
+            }
+            same
+        });
+        if is_ts && !previous.as_ref().is_some_and(|state| state.build.is_some())
+            && watcher.changes.values().chain(desired.values()).filter(|state| state.build.is_some()).count()
+                >= MAX_ACTIVE_TYPESCRIPT_BUILDS
+        {
+            if let Some(previous) = previous {
+                desired.insert(id, previous);
+            }
+            continue;
+        }
+        let mut status = previous.unwrap_or_else(|| WatchedScriptMod {
+            path: root.clone(),
+            revision,
+            is_javascript: is_js,
+            changes: ScriptModChanges::default(),
+            build: None,
+            retry_typescript: false,
+            initial_scan: true,
+            scan: None,
+        });
+        let first = status.initial_scan;
+        if let Some((mut build, fingerprint)) = status.build.take() {
+            match build.poll() {
+                Ok(None) => status.build = Some((build, fingerprint)),
+                Ok(Some(bundle)) => {
+                    let result = javascript_limits(&script).and_then(|limits| {
+                        let definition = javascript_definition(
+                            &id, "scripts/__compiled.js".into(), bundle.javascript, Vec::new(), limits,
+                        );
+                        publish_javascript(&root, revision, &fingerprint, &definition, Some((&script.entry, &bundle.fingerprint)))
+                    });
+                    if result.is_ok() {
+                        status.changes.accept(fingerprint);
+                    } else if result.as_ref().is_err_and(|error| error.contains("changed during") || error.contains("files changed during")) {
+                        status.retry_typescript = true;
+                    }
+                    log_javascript_activation(&id, result);
+                }
+                Err(error) => {
+                    log_javascript_activation(&id, Err(error));
+                }
+            }
+            desired.insert(id, status);
+            continue;
+        }
+        if !first && !watcher.hot_reload && !status.retry_typescript {
+            desired.insert(id, status);
+            continue;
+        }
+        let scan = match status.scan.take() {
+            Some(scan) => scan,
+            None => {
+                match start_script_scan(&root, is_ts) {
+                    Ok(scan) => status.scan = Some(scan),
+                    Err(error) if error == "script scanner is busy" => {},
+                    Err(error) => emit_log(LogLevel::Warning, LogSourceType::Mod, &id, &error),
+                }
+                desired.insert(id, status);
+                continue;
+            }
+        };
+        let result = match scan.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                status.scan = Some(scan);
+                desired.insert(id, status);
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => Err("script scanner worker failed".into()),
+        };
+        match result {
+            Ok(fingerprint) => {
+                status.initial_scan = false;
+                let edits = status.changes.observe(fingerprint.clone());
+                if is_ts {
+                    if first || status.retry_typescript || edits.as_deref().is_some_and(|paths| paths.iter().all(|path|
+                        is_script_asset(path) || is_typescript_code_edit(std::slice::from_ref(path)))) {
+                        match start_typescript_build(&root, &script.entry, revision) {
+                            Ok(build) => { status.build = Some((build, fingerprint)); status.retry_typescript = false; },
+                            Err(error) => {
+                                if error == "TypeScript compiler is busy" { status.retry_typescript = true; }
+                                log_javascript_activation(&id, Err(error));
+                            },
+                        }
+                    } else if edits.is_some() {
+                        log_javascript_activation(&id, Err("package data changed; package reload is required".into()));
+                    }
+                } else if is_js && (first || edits.as_deref().is_some_and(|paths| {
+                    let code: Vec<_> = paths.iter().filter(|path| !is_script_asset(path)).cloned().collect();
+                    code.is_empty() || is_javascript_code_edit(&code)
+                })) {
+                    let result = replace_javascript(&id, &root, &script, revision, &fingerprint);
+                    if result.is_ok() {
+                        status.changes.accept(fingerprint);
+                    }
+                    log_javascript_activation(&id, result);
+                } else if let Some(paths) = edits {
+                    if !is_js && paths.iter().all(|path| path == &script.entry
+                        || (path.starts_with("scripts/") && path.ends_with(".luau"))
+                        || is_script_asset(path)) {
+                        let generation = NEXT_LUAU_GENERATION.fetch_add(1, Ordering::Relaxed);
+                        let region = runtime.active_region();
+                        let result = host.reload_luau_mod(
+                            &id, generation, &root, &script.resolved_path, |draft| {
+                                crate::win32_script_runtime::publish_if_current(
+                                    &id, &root, revision, &fingerprint, region.as_deref(), false,
+                                    || runtime.publish_mod_reload(draft),
+                                )
+                            },
+                        );
+                        if result.is_ok() {
+                            status.changes.accept(fingerprint);
+                        }
+                        let (level, message) = match result {
+                            Ok(()) => (LogLevel::Info, format!("Activated Luau generation {generation}")),
+                            Err(error) => (LogLevel::Warning, format!("Luau generation rejected: {error}")),
+                        };
+                        emit_log(level, LogSourceType::Mod, &id, &message);
+                        desired.insert(id, status);
+                        continue;
+                    }
+                    let (level, message) = match validate_script_candidate(
+                        base_dir, &id, &root, runtime.get_ui_observation(),
+                    ) {
+                        Ok(()) => (LogLevel::Info, format!(
+                            "Script edit detected ({} files); live generation retained",
+                            paths.len()
+                        )),
+                        Err(error) => (LogLevel::Warning, format!("Script edit rejected: {error}")),
+                    };
+                    emit_log(level, LogSourceType::Mod, &id, &message);
+                }
+            }
+            Err(error) => {
+                status.changes.interrupt();
+                if first {
+                    emit_log(LogLevel::Warning, LogSourceType::Mod, &id, &error);
+                    continue;
+                }
+            }
+        }
+        desired.insert(id, status);
+    }
+    for (id, status) in &watcher.changes {
+        if status.is_javascript {
+            remove_javascript(id);
+        }
+    }
+    watcher.changes = desired;
+}
+
+/// Only source edits can rebuild a TypeScript generation without a package transaction.
+fn is_script_asset(path: &str) -> bool {
+    (path.starts_with("ui/images/") && path.ends_with(".png"))
+        || ((path.starts_with("locs/") || path.starts_with("data/")) && path.ends_with(".toon"))
+}
+
+/// Recognize TypeScript sources handled by the external compiler.
+fn is_typescript_code_edit(paths: &[String]) -> bool {
+    !paths.is_empty() && paths.iter().all(|path| {
+        path.starts_with("scripts/") && (path.ends_with(".ts") || path.ends_with(".tsx"))
+    })
+}
+
+/// Build only the source entry belonging to the currently admitted package revision.
+fn start_typescript_build(
+    root: &Path,
+    entry: &str,
+    revision: simoder_mods::ModFingerprint,
+) -> Result<TypeScriptBuild, String> {
+    let (_, current) = simoder_mods::load_stable_candidate(root).map_err(|error| error.to_string())?;
+    if current != revision {
+        return Err("manifest or declared assets changed; package reload is required".into());
+    }
+    TypeScriptBuild::start(root, entry)
+}
+
+/// Keep initialization diagnostics attached to the script mod rather than Base.
+fn log_javascript_activation(id: &str, outcome: Result<u64, String>) {
+    let (level, message) = match outcome {
+        Ok(generation) => (LogLevel::Info, format!("Activated JavaScript generation {generation}")),
+        Err(error) => (LogLevel::Warning, format!("JavaScript generation rejected: {error}")),
+    };
+    emit_log(level, LogSourceType::Mod, id, &message);
 }
 
 fn sync_luau_authoring_mods(base: &BaseRuntimeHost, reload_gen: u64) {
@@ -213,24 +527,48 @@ fn sync_luau_authoring_mods(base: &BaseRuntimeHost, reload_gen: u64) {
             );
             continue;
         }
-        let source = match fs::read_to_string(&entry_path) {
-            Ok(s) => s,
-            Err(err) => {
-                emit_log(
-                    LogLevel::Warning,
-                    LogSourceType::Mod,
-                    &mod_id,
-                    &format!("Failed reading Luau script '{}': {err}", entry_path.display()),
-                );
-                continue;
+        let mod_dir_and_entry = entry_path.ancestors().skip(1).find_map(|scripts_dir| {
+            if scripts_dir.file_name()?.to_str()? != "scripts" {
+                return None;
             }
+            let relative = entry_path.strip_prefix(scripts_dir).ok()?;
+            let key = relative.with_extension("");
+            Some((scripts_dir.parent()?, key.to_str()?.replace('\\', "/")))
+        });
+        let generation = NEXT_LUAU_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let load_res = if let Some((mod_dir, entry_key)) = mod_dir_and_entry {
+            base.run_sandboxed_mod_from_dir(
+                &mod_id,
+                &mod_id,
+                generation,
+                mod_dir,
+                &entry_key,
+                "onEnable",
+            )
+        } else {
+            let source = match fs::read_to_string(&entry_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    emit_log(
+                        LogLevel::Warning,
+                        LogSourceType::Mod,
+                        &mod_id,
+                        &format!(
+                            "Failed reading Luau script '{}': {err}",
+                            entry_path.display()
+                        ),
+                    );
+                    continue;
+                }
+            };
+            base.run_sandboxed_mod_script(
+                &mod_id,
+                generation,
+                &source,
+                "onEnable",
+            )
         };
-        match base.run_sandboxed_mod_script(
-            &mod_id,
-            reload_gen.saturating_add(1),
-            &source,
-            "onEnable",
-        ) {
+        match load_res {
             Ok(()) => {
                 active.insert(mod_id.clone(), reload_gen);
                 emit_log(
@@ -276,9 +614,29 @@ fn sync_raw_resources_on_game_thread() {
     }
 }
 
+/// Unmount Simoder-owned UI when there is no valid Base renderer.
+const SUSPEND_SIMODER_UI: &str = r#"(function() {
+    var host = window.__simoderUiHost;
+    if (!host) return "{}";
+    var controls = host.nativeLayoutControls || [];
+    for (var i = 0; i < controls.length; ++i) {
+        if (controls[i] && typeof controls[i].DestroyControl === "function") controls[i].DestroyControl();
+    }
+    var owned = host.nativeLayoutRegistrations || [];
+    for (var j = 0; j < owned.length; ++j) {
+        if (owned[j].cache[owned[j].key] === owned[j].tree) delete owned[j].cache[owned[j].key];
+    }
+    var slots = document.querySelectorAll("[data-simoder-slot]");
+    for (var k = 0; k < slots.length; ++k) {
+        if (slots[k].parentNode) slots[k].parentNode.removeChild(slots[k]);
+    }
+    window.__simoderUiHost = null;
+    return "{}";
+})"#;
+
 /// Periodic owning-thread UI sync tick registered on `win32_window_dispatch`.
 pub(crate) fn on_ui_sync_tick(hwnd: usize) {
-    if LOADER_STOPPING.load(Ordering::Acquire) || !is_eawebkit_bridge_ready() {
+    if LOADER_STOPPING.load(Ordering::Acquire) {
         return;
     }
     sync_raw_resources_on_game_thread();
@@ -294,9 +652,23 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
             base_host_slot().lock().as_mut(),
         )
     {
-        match watcher.check_and_reload(host, Arc::new(runtime), Arc::new(Win32ModsBackend)) {
+        poll_script_mod_changes(watcher.base_dir(), host);
+        let enabled = SCRIPT_MOD_CHANGES.lock().as_ref().is_some_and(|state| state.hot_reload);
+        match if enabled {
+            watcher.check_and_reload(host, Arc::new(runtime), Arc::new(Win32ModsBackend))
+        } else { Ok(None) } {
             Ok(Some(report)) => {
-                LUAU_MODS_DIRTY.store(true, Ordering::Release);
+                if !report.external_applicator {
+                    emit_log(
+                        LogLevel::Warning,
+                        LogSourceType::Mod,
+                        RESERVED_BASE_MOD_ID,
+                        "Simoder UI suspended: missing or incompatible ui/applicator.js",
+                    );
+                }
+                if report.lua_reloaded {
+                    LUAU_MODS_DIRTY.store(true, Ordering::Release);
+                }
                 emit_log(
                     LogLevel::Info,
                     LogSourceType::Mod,
@@ -316,22 +688,42 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
             ),
         }
     }
+    tick_javascript();
+    if !is_eawebkit_bridge_ready() {
+        return;
+    }
+    for sound_id in drain_ui_sounds() {
+        let script = format!(
+            "(function(){{if(window.scrui&&typeof window.scrui.Play2DSound==='function'){{window.scrui.Play2DSound({sound_id});}}return '{{}}';}})"
+        );
+        let _ = eval_active_view_script(hwnd, &script, "{}");
+    }
 
     static LAST_DEV_UI_VIEW: OnceLock<Mutex<(usize, String)>> = OnceLock::new();
     static LAST_BRIDGE_ERR: OnceLock<Mutex<Option<(String, u64, bool)>>> = OnceLock::new();
     let mut view_changed = false;
+    let mut send_game_css = false;
 
     for _pass in 0..2 {
-        let (reload_gen, applicator_script) = {
+        let (reload_gen, lua_generation, applicator_script) = {
             let guard = base_hot_reload_slot().lock();
             if let Some(watcher) = guard.as_ref() {
-                (watcher.reload_gen(), watcher.applicator_script().to_string())
+                (
+                    watcher.reload_gen(),
+                    watcher.lua_generation(),
+                    watcher.applicator_script().to_string(),
+                )
             } else {
-                (0, UI_PATCH_APPLICATOR_ES5.to_string())
+                (0, 0, String::new())
             }
         };
+        let Some(applicator) = applicator_body(&applicator_script) else {
+            set_modal_overlay_active(false);
+            let _ = eval_active_view_script(hwnd, SUSPEND_SIMODER_UI, "{}");
+            break;
+        };
         if let Some(base) = base_host_slot().lock().as_ref() {
-            sync_luau_authoring_mods(base, reload_gen);
+            sync_luau_authoring_mods(base, lua_generation);
             if let Err(err) = base.tick_ui() {
                 emit_log(
                     LogLevel::Warning,
@@ -344,15 +736,28 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
         }
         let (revision, patches) = runtime.composed_ui_snapshot();
         set_modal_overlay_active(patches.iter().any(|p| p.slot == "modal.overlay"));
-        let Ok(packet) = build_sync_packet_full(
+        let game_layouts = prepare_native_ui(&patches, &applicator_script, |r| {
+            runtime.resolve_game_layout(r)
+        });
+        let game_css_owned = if send_game_css {
+            send_game_css = false;
+            crate::app_windows::game_assets::shared_game_assets()
+                .map(|p| p.launcher_stylesheet_bundle().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let Ok(packet) = build_sync_packet_ext(
             revision,
             reload_gen,
             &patches,
             runtime.skip_intro_requested(),
+            game_css_owned.as_deref(),
+            game_layouts,
         ) else {
             return;
         };
-        match execute_eawebkit_packet(hwnd, &applicator_script, &packet) {
+        match execute_eawebkit_packet(hwnd, applicator, &packet) {
             Ok(raw_reply) => match parse_sync_reply(&raw_reply) {
                 Ok(reply) => {
                     let recovered = LAST_BRIDGE_ERR
@@ -415,7 +820,13 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                     if has_events {
                         runtime.push_ui_events(reply.events);
                     }
-                    if !has_events && !obs_changed {
+                    let needs_css_now = reply.needs_game_css
+                        && crate::app_windows::game_assets::shared_game_assets()
+                            .is_some_and(|p| !p.launcher_stylesheet_bundle().is_empty());
+                    if needs_css_now {
+                        send_game_css = true;
+                    }
+                    if !has_events && !obs_changed && !needs_css_now {
                         break;
                     }
                 }
@@ -425,9 +836,7 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                 }
             },
             Err(err) => {
-                let mut err_slot = LAST_BRIDGE_ERR
-                    .get_or_init(|| Mutex::new(None))
-                    .lock();
+                let mut err_slot = LAST_BRIDGE_ERR.get_or_init(|| Mutex::new(None)).lock();
                 match err_slot.as_mut() {
                     Some((prev_msg, _first_ms, _logged)) if *prev_msg == err => {}
                     _ => {
@@ -446,4 +855,48 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
     }
     crate::win32_dev_ui::dispatch_dev_ui_drag_move(hwnd);
     crate::win32_dev_ui::sync_dev_ui_mods_on_tick(hwnd, view_changed);
+    let app_wins = runtime.app_windows_snapshot();
+    let app_script = {
+        let guard = base_hot_reload_slot().lock();
+        if let Some(watcher) = guard.as_ref() {
+            watcher.applicator_script().to_string()
+        } else {
+            String::new()
+        }
+    };
+    crate::app_windows::sync_win32_app_windows(&app_wins, &app_script);
+}
+
+/// Immediately process pending `AppWindow` events in `Simoder-Base` and push
+/// updated window specs to WebView2 without waiting for the game thread's WndProc.
+pub(crate) fn dispatch_app_window_events_now() {
+    if LOADER_STOPPING.load(Ordering::Acquire) {
+        return;
+    }
+    let runtime = global_simoder_runtime();
+    let (reload_gen, applicator_script) = {
+        let guard = base_hot_reload_slot().lock();
+        if let Some(watcher) = guard.as_ref() {
+            (
+                watcher.lua_generation(),
+                watcher.applicator_script().to_string(),
+            )
+        } else {
+            (0, String::new())
+        }
+    };
+    if let Some(base) = base_host_slot().lock().as_ref() {
+        sync_luau_authoring_mods(base, reload_gen);
+        if let Err(err) = base.tick_ui() {
+            emit_log(
+                LogLevel::Warning,
+                LogSourceType::Mod,
+                RESERVED_BASE_MOD_ID,
+                &format!("Simoder-Base AppWindow tick error: {err}"),
+            );
+            return;
+        }
+    }
+    let app_wins = runtime.app_windows_snapshot();
+    crate::app_windows::sync_win32_app_windows(&app_wins, &applicator_script);
 }

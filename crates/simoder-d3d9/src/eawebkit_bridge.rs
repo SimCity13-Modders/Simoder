@@ -247,6 +247,29 @@ pub fn is_eawebkit_bridge_ready() -> bool {
     }
 }
 
+/// Return the Win32 thread ID that owns the resolved `EAWebKit` native thread slot, if available.
+pub fn eawebkit_owning_thread_id() -> Option<u32> {
+    #[cfg(target_pointer_width = "32")]
+    {
+        let bridge = (*RESOLVED_BRIDGE.lock())?;
+        if !is_readable(bridge.native_thread_slot, size_of::<*mut c_void>()) {
+            return None;
+        }
+        // SAFETY: `native_thread_slot` was verified readable via `VirtualQuery`.
+        let handle = unsafe { (bridge.native_thread_slot as *const *mut c_void).read_unaligned() };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` is a live Win32 thread handle stored in `native_thread_slot`.
+        let tid = unsafe { GetThreadId(handle) };
+        (tid != 0).then_some(tid)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        None
+    }
+}
+
 /// Execute `script_source` (pure ES5 JS function `(packetText) -> string`) with `packet_json`
 /// inside the highest-ranked active `EAWebKit` view context on the verified owning UI thread.
 ///
@@ -336,13 +359,13 @@ fn vtable_method(obj: *mut c_void, offset: usize, expected_va: usize) -> Result<
         return Err("Native UI object unreadable".into());
     }
     // SAFETY: Verified readable object pointer.
-    let vtable = unsafe { *(obj_addr as *const usize) };
+    let vtable = unsafe { (obj_addr as *const usize).read_unaligned() };
     let slot = vtable.saturating_add(offset);
     if !is_readable(slot, size_of::<usize>()) {
         return Err("Native UI vtable unreadable".into());
     }
     // SAFETY: Verified readable vtable entry.
-    let target = unsafe { *(slot as *const usize) };
+    let target = unsafe { (slot as *const usize).read_unaligned() };
     if expected_va != 0 && target != expected_va {
         return Err(format!("Native vtable mismatch at offset 0x{offset:X}"));
     }
@@ -418,9 +441,15 @@ fn copy_value_utf8(value: *mut c_void) -> Result<String, String> {
     if len > 1_048_576 || !is_readable(ptr as usize, (len as usize) * 2) {
         return Err("Native UI JSON result empty or exceeds 1 MiB bound".into());
     }
-    // SAFETY: Verified readable UTF-16 slice within bounds.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    String::from_utf16(slice).map_err(|_| "Invalid UTF-16 returned by EAWebKit UI script".into())
+    // SAFETY: Verified readable UTF-16 byte slice within bounds; decode via unaligned LE pairs.
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), (len as usize) * 2) };
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units).map_err(|_| "Invalid UTF-16 returned by EAWebKit UI script".into())
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -444,9 +473,13 @@ fn execute_packet_x86(
     // SAFETY: Verify owning thread affinity against resolved `native_thread_slot` and `hwnd_val`.
     let (current_tid, native_tid, window_tid) = unsafe {
         let cur = GetCurrentThreadId();
-        let thread_slot = bridge.native_thread_slot as *const *mut c_void;
-        let nat = if is_readable(thread_slot as usize, 4) && !(*thread_slot).is_null() {
-            GetThreadId(*thread_slot)
+        let nat = if is_readable(bridge.native_thread_slot, size_of::<*mut c_void>()) {
+            let nat_handle = (bridge.native_thread_slot as *const *mut c_void).read_unaligned();
+            if !nat_handle.is_null() {
+                GetThreadId(nat_handle)
+            } else {
+                0
+            }
         } else {
             0
         };
@@ -464,7 +497,7 @@ fn execute_packet_x86(
         return Err("UI root slot unreadable".into());
     }
     // SAFETY: Verified readable pointer slot.
-    let root = unsafe { *(root_slot as *const *mut c_void) };
+    let root = unsafe { (root_slot as *const *mut c_void).read_unaligned() };
     if root.is_null() {
         return Err("Native UI root not ready".into());
     }
@@ -502,10 +535,14 @@ fn execute_packet_x86(
         }
         // SAFETY: Reads active frame flag at `frames[idx] + 8` matching verified C++ bridge.
         let skip = unsafe {
-            let frames = *(frames_slot as *const *const *const u8);
-            !is_readable((frames as usize) + (idx as usize) * 4, 4)
-                || !is_readable((*frames.add(idx as usize) as usize) + 8, 1)
-                || *(*frames.add(idx as usize)).add(8) != 0
+            let frames = (frames_slot as *const *const *const u8).read_unaligned();
+            let frame_entry_addr = (frames as usize).saturating_add((idx as usize) * size_of::<usize>());
+            if !is_readable(frame_entry_addr, size_of::<usize>()) {
+                true
+            } else {
+                let frame = (frame_entry_addr as *const *const u8).read_unaligned();
+                !is_readable((frame as usize).saturating_add(8), 1) || *frame.add(8) != 0
+            }
         };
         if skip {
             continue;

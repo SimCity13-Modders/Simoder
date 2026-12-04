@@ -59,6 +59,17 @@ unsafe extern "system" {
 static PROXY_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM_D3D9_INIT: OnceLock<()> = OnceLock::new();
 static BOOTSTRAP_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Return whether the game runtime bootstrap was started in this process.
+pub(crate) fn bootstrap_started() -> bool {
+    BOOTSTRAP_STARTED.load(Ordering::Acquire)
+}
+
+/// Resolve the exact loaded proxy DLL for its isolated compiler worker.
+pub(crate) fn proxy_module_path() -> Option<PathBuf> {
+    let handle = PROXY_HMODULE.load(Ordering::Acquire) as HModule;
+    if handle.is_null() { None } else { query_module_filename(handle) }
+}
 pub(crate) static LOADER_STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// Record our own proxy `HMODULE` and disable per-thread `DLL_THREAD_ATTACH` notifications.
@@ -161,6 +172,7 @@ pub fn shutdown_loaded_native_modules() {
         std::thread::sleep(Duration::from_millis(5));
     }
     shutdown_base_ui_host();
+    crate::app_windows::shutdown_app_windows();
     shutdown_in_memory_raw_resources();
     crate::win32_dev_ui::shutdown_dev_ui_mods();
     shutdown_admitted_native_owners();
@@ -277,12 +289,16 @@ fn run_bootstrap_worker() {
                 crate::win32_dev_ui::init_dev_ui_mods(
                     &paths.data_root,
                     &mods_root,
-                    config.dev_mode || config.developer_console.enabled,
+                    config.hot_reload_enabled() && (config.dev_mode || config.developer_console.enabled),
                 );
             }
 
             if config.enabled && global_simoder_runtime().is_base_ready() {
-                start_base_ui_host(&mods_root);
+                crate::app_windows::configure_app_window_paths(
+                    &paths.game_root.join("SimCityData"),
+                    &paths.data_root,
+                );
+                start_base_ui_host(&mods_root, &config);
 
                 if let Err(err) = initialize_resource_bridge(build_verified) {
                     emit_log(

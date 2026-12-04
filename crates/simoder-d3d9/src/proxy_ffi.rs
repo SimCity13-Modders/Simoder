@@ -154,7 +154,7 @@ pub extern "system" fn DllMain(
     const DLL_PROCESS_DETACH: u32 = 0;
     if reason == DLL_PROCESS_ATTACH {
         crate::win32_loader::on_process_attach(instance);
-    } else if reason == DLL_PROCESS_DETACH && lpv_reserved.is_null() {
+    } else if reason == DLL_PROCESS_DETACH && lpv_reserved.is_null() && crate::win32_loader::bootstrap_started() {
         crate::win32_loader::shutdown_loaded_native_modules();
     }
     1

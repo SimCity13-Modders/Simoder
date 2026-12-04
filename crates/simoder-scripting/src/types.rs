@@ -378,9 +378,20 @@ pub struct PropertyAlias {
     pub source: String,
 }
 
+/// Validated package resources captured for the lifetime of one script generation.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptAssets {
+    /// Mod-relative image names and their self-contained PNG data URLs.
+    pub images: BTreeMap<String, String>,
+    /// Parsed TOON documents serialized as JSON for language-neutral reads.
+    pub documents: BTreeMap<String, String>,
+}
+
 /// Self-contained script generation staged into a VM runtime.
 #[derive(Debug, Clone)]
 pub struct ScriptDefinition {
+    /// Resources visible to this generation, including deferred callbacks.
+    pub assets: std::sync::Arc<ScriptAssets>,
     /// Verified mod identifier owning this script generation.
     pub mod_id: String,
     /// Script engine language (`luau` or `javascript`).
