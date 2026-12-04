@@ -38,6 +38,7 @@ pub(crate) struct HostBridgeMutableState {
 
 /// Shared host API backend backing both Luau (`mlua`) and JavaScript (`rquickjs`) mod VMs.
 pub struct HostBridge {
+    pub(crate) assets: Arc<crate::ScriptAssets>,
     pub(crate) identity: ModIdentity,
     pub(crate) language: ScriptLanguage,
     pub(crate) bootstrap_base: bool,
@@ -70,6 +71,7 @@ impl HostBridge {
             }
         }
         Ok(Arc::new(Self {
+            assets: definition.assets.clone(),
             identity,
             language: definition.language,
             bootstrap_base: definition.bootstrap_base,

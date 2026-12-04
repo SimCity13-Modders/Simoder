@@ -144,9 +144,9 @@ Readiness negotiation and graceful service shutdown remain separate acceptance w
 
 The runtime is one production DLL with statically linked dependencies, including
 Luau compilation. No executable bundle is extracted. Examples and developer
-toolchains belong to DevTools. Optional TypeScript/native-resource authoring tool
-registration is still being completed; it must not introduce required sibling
-executables into an ordinary runtime installation.
+toolchains belong to DevTools. The TypeScript script compiler is embedded in the
+runtime DLL and invoked through an isolated system worker; native-resource
+authoring tools remain separately installed.
 
 Installed current manifests use mod.toml. Retired manifest migration is offline
 DevTools work. Raw-resource integrity validation does not imply registration or

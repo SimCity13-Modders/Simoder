@@ -1,18 +1,36 @@
 #![forbid(unsafe_code)]
 
-//! Generic declarative DOM patch transport DTOs and embedded strict-ES5 applicator script
-//! executed inside verified `EAWebKit` view contexts (`SimCity.exe 10.3.6.0`).
+//! Generic declarative DOM patch transport DTOs for the Simoder-Base applicator
+//! executed inside verified `EAWebKit` and `WebView2` view contexts (`SimCity.exe 10.3.6.0`).
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use simoder_mods::{UiPatchDescriptor, UiPatchEvent, UiViewObservation};
 
-/// Generic pure-ES5 EAWebKit DOM patch reconciler source (contains zero game-screen business logic).
-pub const UI_PATCH_APPLICATOR_ES5: &str = include_str!("ui_patch_applicator.js");
+/// Read the optional legacy native control catalog header published by older Base renderers.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn native_control_catalog(script: &str) -> Option<BTreeMap<String, String>> {
+    let header = script.lines().next()?.strip_prefix("/* simoder-ui-v1 ")?;
+    serde_json::from_str(header.strip_suffix(" */")?).ok()
+}
+
+/// Return the renderer IIFE expression, accepting both headerless and legacy `simoder-ui-v1` scripts.
+pub(crate) fn applicator_body(script: &str) -> Option<&str> {
+    let trimmed = script.trim();
+    if trimmed.starts_with("(function") {
+        return Some(trimmed);
+    }
+    let (_, body) = script.split_once('\n')?;
+    let body = body.trim();
+    body.starts_with("(function").then_some(body)
+}
 
 /// Read-only view probe packet sent to identify an active ready EAWebKit view without mutating DOM.
 pub const UI_OBSERVE_PACKET_JSON: &str = r#"{"op":"observe"}"#;
 
-/// Declarative synchronization payload dispatched from Rust to [`UI_PATCH_APPLICATOR_ES5`].
+/// Declarative synchronization payload dispatched to the Base renderer.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSyncRequest<'a> {
@@ -27,6 +45,12 @@ pub struct UiSyncRequest<'a> {
     /// Whether any active sandboxed Luau mod requested skipping the startup intro movie.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_intro: bool,
+    /// Optional compact SimCity stylesheet fallback injected when Launcher lacks native CSS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_css: Option<&'a str>,
+    /// Declarative `.layout` JSON trees referenced by active patches.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub game_layouts: BTreeMap<String, Value>,
 }
 
 /// One bounded console or `window.Client` bridge log entry captured inside `EAWebKit`.
@@ -41,7 +65,7 @@ pub struct UiConsoleLogEntry {
     pub message: String,
 }
 
-/// Reply returned by [`UI_PATCH_APPLICATOR_ES5`] containing current view observation and user events.
+/// Reply returned by the Base renderer containing current view observation and user events.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiSyncReply {
@@ -62,6 +86,9 @@ pub struct UiSyncReply {
     /// Optional JS-side failure message when `ok == false`.
     #[serde(default)]
     pub error: Option<String>,
+    /// True when the active DOM view (e.g. Launcher) lacks native SimCity CSS stylesheets.
+    #[serde(default)]
+    pub needs_game_css: bool,
 }
 
 /// Serialize a bounded [`UiSyncRequest`] packet for EAWebKit dispatch (`reload_gen = 0`).
@@ -78,6 +105,125 @@ pub fn build_sync_packet_with_reload(
     build_sync_packet_full(revision, reload_gen, patches, false)
 }
 
+/// Collect all declarative `.layout` trees referenced by `source`, `layoutRefs`,
+/// `game_layout` `value` fields, and nested `itemLayoutPath` / `panelLayoutPath` sub-layouts.
+pub fn collect_referenced_game_layouts(
+    patches: &[UiPatchDescriptor],
+    resolver: impl Fn(&str) -> Option<Value>,
+) -> BTreeMap<String, Value> {
+    fn collect_nested_layout_paths(
+        json_node: &Value,
+        resolver: &dyn Fn(&str) -> Option<Value>,
+        out: &mut BTreeMap<String, Value>,
+    ) {
+        let Some(obj) = json_node.as_object() else {
+            return;
+        };
+        for key in ["itemLayoutPath", "panelLayoutPath"] {
+            if let Some(sub_ref) = obj.get(key).and_then(Value::as_str) {
+                insert_resolved(sub_ref, resolver, out);
+            }
+        }
+        if let Some(children) = obj.get("children").and_then(Value::as_array) {
+            for ch in children {
+                collect_nested_layout_paths(ch, resolver, out);
+            }
+        }
+    }
+
+    fn insert_resolved(
+        reference: &str,
+        resolver: &dyn Fn(&str) -> Option<Value>,
+        out: &mut BTreeMap<String, Value>,
+    ) {
+        let trimmed = reference.trim();
+        if trimmed.is_empty() || out.contains_key(trimmed) {
+            return;
+        }
+        if let Some(val) = resolver(trimmed) {
+            out.insert(trimmed.to_string(), val.clone());
+            collect_nested_layout_paths(&val, resolver, out);
+        }
+    }
+
+    fn walk_map(
+        obj: &serde_json::Map<String, Value>,
+        resolver: &dyn Fn(&str) -> Option<Value>,
+        out: &mut BTreeMap<String, Value>,
+    ) {
+        if let Some(src) = obj.get("source").and_then(Value::as_str) {
+            insert_resolved(src, resolver, out);
+        }
+        if obj.get("kind").and_then(Value::as_str) == Some("game_layout")
+            && let Some(v) = obj.get("value").and_then(Value::as_str)
+        {
+            insert_resolved(v, resolver, out);
+        }
+        if let Some(refs) = obj.get("layoutRefs").and_then(Value::as_array) {
+            for item in refs {
+                if let Some(r) = item.as_str() {
+                    insert_resolved(r, resolver, out);
+                }
+            }
+        }
+        for child in obj.values() {
+            walk_value(child, resolver, out);
+        }
+    }
+
+    fn walk_value(
+        val: &Value,
+        resolver: &dyn Fn(&str) -> Option<Value>,
+        out: &mut BTreeMap<String, Value>,
+    ) {
+        match val {
+            Value::Object(obj) => walk_map(obj, resolver, out),
+            Value::Array(arr) => {
+                for item in arr {
+                    walk_value(item, resolver, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for patch in patches {
+        walk_map(&patch.node.0, &resolver, &mut out);
+    }
+    out
+}
+
+/// Resolve `.layout` trees referenced by composed patches without mutating or inspecting widget semantics.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn prepare_native_ui(
+    patches: &[UiPatchDescriptor],
+    script: &str,
+    resolver: impl Fn(&str) -> Option<Value>,
+) -> BTreeMap<String, Value> {
+    let catalog = native_control_catalog(script);
+    let resolve = |reference: &str| {
+        if let Some(alias) = reference.strip_prefix("simoder:") {
+            let cat = catalog.as_ref()?;
+            resolver(cat.get(alias)?)
+        } else {
+            resolver(reference)
+        }
+    };
+    let mut layouts = collect_referenced_game_layouts(patches, resolve);
+    if !patches.is_empty() && catalog.is_some() {
+        for key in ["launcher.close", "launcher.minimize", "tree.folder"] {
+            let alias = format!("simoder:{key}");
+            if !layouts.contains_key(&alias)
+                && let Some(tree) = resolve(&alias)
+            {
+                layouts.insert(alias, tree);
+            }
+        }
+    }
+    layouts
+}
+
 /// Serialize a bounded [`UiSyncRequest`] packet with hot-reload generation and game-action flags.
 pub fn build_sync_packet_full(
     revision: u64,
@@ -85,24 +231,90 @@ pub fn build_sync_packet_full(
     patches: &[UiPatchDescriptor],
     skip_intro: bool,
 ) -> Result<String, String> {
+    build_sync_packet_ext(
+        revision,
+        reload_gen,
+        patches,
+        skip_intro,
+        None,
+        BTreeMap::new(),
+    )
+}
+
+/// Serialize a bounded [`UiSyncRequest`] packet including optional Launcher CSS and `.layout` payloads.
+pub fn build_sync_packet_ext(
+    revision: u64,
+    reload_gen: u64,
+    patches: &[UiPatchDescriptor],
+    skip_intro: bool,
+    game_css: Option<&str>,
+    game_layouts: BTreeMap<String, Value>,
+) -> Result<String, String> {
     serde_json::to_string(&UiSyncRequest {
         op: "sync",
         revision,
         reload_gen,
         patches,
         skip_intro,
+        game_css,
+        game_layouts,
     })
     .map_err(|e| format!("failed serializing UI sync packet: {e}"))
 }
 
-/// Parse and validate a JSON reply emitted by [`UI_PATCH_APPLICATOR_ES5`].
+/// Parse and validate a JSON reply emitted by the Base renderer.
 pub fn parse_sync_reply(raw_json: &str) -> Result<UiSyncReply, String> {
-    let reply: UiSyncReply = serde_json::from_str(raw_json)
-        .map_err(|e| format!("invalid UI sync JSON reply: {e}"))?;
+    let reply: UiSyncReply =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid UI sync JSON reply: {e}"))?;
     if !reply.ok {
         return Err(reply
             .error
             .unwrap_or_else(|| "EAWebKit UI sync failed without diagnostic".into()));
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod layout_reference_tests {
+    use super::*;
+
+    #[test]
+    fn collects_layout_refs_without_mutating_nodes() {
+        let patch: UiPatchDescriptor = serde_json::from_value(serde_json::json!({
+            "patchId": "example.patch",
+            "ownerModId": "example",
+            "ownerGeneration": 1,
+            "view": "launcher.menu",
+            "slot": "modal.overlay",
+            "op": "append",
+            "node": {
+                "kind": "input",
+                "source": "input-ref",
+                "value": "query",
+                "layoutRefs": ["tray-ref"],
+                "children": [
+                    { "kind": "game_layout", "value": "button-ref" },
+                    { "kind": "keybind", "source": "input-ref" }
+                ]
+            }
+        }))
+        .unwrap();
+        let layouts = collect_referenced_game_layouts(&[patch], |reference| {
+            Some(serde_json::json!(reference))
+        });
+        assert_eq!(layouts.len(), 3);
+        assert!(layouts.contains_key("input-ref"));
+        assert!(layouts.contains_key("button-ref"));
+        assert!(layouts.contains_key("tray-ref"));
+        assert!(!layouts.contains_key("query"));
+    }
+
+    #[test]
+    fn accepts_both_headerless_and_legacy_applicator_bodies() {
+        assert_eq!(applicator_body("(function(){})"), Some("(function(){})"));
+        assert_eq!(
+            applicator_body("/* simoder-ui-v1 {\"select\":\"layout#4\"} */\n(function(){})"),
+            Some("(function(){})")
+        );
+    }
 }

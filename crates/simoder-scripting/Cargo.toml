@@ -12,6 +12,7 @@ relative-path.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_toon.workspace = true
 serde_with.workspace = true
 simoder-core = { path = "../simoder-core" }
 simoder-formats = { path = "../simoder-formats" }

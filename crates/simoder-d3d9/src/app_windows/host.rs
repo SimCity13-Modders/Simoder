@@ -1,0 +1,857 @@
+#![forbid(unsafe_code)]
+
+//! Win32 STA WebView2 host loop for standalone non-modal AppWindows.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+use serde::Deserialize;
+use simoder_core::{LogLevel, LogSourceType};
+use simoder_mods::{UiPatchDescriptor, UiPatchEvent, UiPatchOp};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows};
+use tao::window::{Window, WindowBuilder, WindowId};
+use wry::{WebContext, WebView, WebViewBuilder, http};
+
+use super::game_assets::{
+    GameUiAssetProvider, configure_shared_game_data_dir, set_shared_game_assets,
+    shared_game_assets,
+};
+use super::shell::render_app_window_html;
+use super::{AppWindowEvent, AppWindowSpec};
+use crate::dev_ui_mods::build_dev_ui_packet;
+use crate::proxy_ffi::global_simoder_runtime;
+use crate::ui_patch_host::{applicator_body, prepare_native_ui};
+use crate::win32_loader::emit_log;
+use crate::win32_window_dispatch::wake_ui_dispatch;
+
+#[derive(Debug)]
+enum WinCmd {
+    SyncAll,
+    DevUiCommand {
+        window_id: String,
+        mod_id: String,
+        command: String,
+    },
+    FrameReady {
+        window_id: WindowId,
+        ready: bool,
+        revision: u64,
+        renderer: u64,
+    },
+    Frame {
+        window_id: WindowId,
+        action: FrameAction,
+    },
+    Shutdown,
+}
+
+/// Operations dispatched on the window's native event loop.
+#[derive(Debug, PartialEq, Eq)]
+enum FrameAction {
+    Drag,
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl FrameAction {
+    /// Resolve an action declared by the owning mod.
+    fn from_control(frame: &super::AppWindowFrame, action: &str) -> Option<Self> {
+        if frame.close_action == action {
+            Some(Self::Close)
+        } else if frame.minimize_action.as_deref() == Some(action) {
+            Some(Self::Minimize)
+        } else if frame.maximize_action.as_deref() == Some(action) {
+            Some(Self::Maximize)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct SharedWindowState {
+    windows: BTreeMap<String, AppWindowSpec>,
+    applicator_script: String,
+    applicator_revision: u64,
+    game_data_dir: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
+}
+
+static SHARED_STATE: OnceLock<Mutex<SharedWindowState>> = OnceLock::new();
+static PROXY_SLOT: OnceLock<Mutex<Option<EventLoopProxy<WinCmd>>>> = OnceLock::new();
+static ASSET_PROVIDER: OnceLock<Mutex<Option<Arc<GameUiAssetProvider>>>> = OnceLock::new();
+static APP_WINDOWS_TID: AtomicU32 = AtomicU32::new(0);
+
+struct WorkerTidGuard;
+
+impl WorkerTidGuard {
+    fn enter() -> Self {
+        APP_WINDOWS_TID.store(crate::win32_console::current_thread_id(), Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for WorkerTidGuard {
+    fn drop(&mut self) {
+        APP_WINDOWS_TID.store(0, Ordering::Release);
+    }
+}
+
+pub(super) fn is_worker_thread(tid: u32) -> bool {
+    tid != 0 && APP_WINDOWS_TID.load(Ordering::Acquire) == tid
+}
+
+fn shared_state() -> &'static Mutex<SharedWindowState> {
+    SHARED_STATE.get_or_init(|| Mutex::new(SharedWindowState::default()))
+}
+
+fn proxy_slot() -> &'static Mutex<Option<EventLoopProxy<WinCmd>>> {
+    PROXY_SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn asset_provider() -> Arc<GameUiAssetProvider> {
+    if let Some(shared) = shared_game_assets() {
+        return shared;
+    }
+    let mut guard = ASSET_PROVIDER.get_or_init(|| Mutex::new(None)).lock();
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    let data_dir = shared_state().lock().game_data_dir.clone();
+    let created = match data_dir {
+        Some(dir) => set_shared_game_assets(&dir),
+        None => Arc::new(GameUiAssetProvider::default()),
+    };
+    *guard = Some(Arc::clone(&created));
+    created
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IpcEnvelope {
+    window_id: String,
+    #[serde(default)]
+    events: Vec<UiPatchEvent>,
+    #[serde(default)]
+    clipboard_text: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    warn: Option<String>,
+    #[serde(default)]
+    sound_id: Option<u32>,
+    #[serde(default)]
+    drag_target: Option<String>,
+    #[serde(default)]
+    toggle_maximize: bool,
+    #[serde(default)]
+    frame_ready: Option<bool>,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    renderer: u64,
+}
+
+fn build_dev_ui_bootstrap_js() -> String {
+    let bundles = crate::win32_dev_ui::active_dev_ui_bundles();
+    let mut out =
+        String::from("window.__simoderDevUiRunners = window.__simoderDevUiRunners || {};\n");
+    for (mod_id, script, keybinds) in bundles {
+        let mod_id_json =
+            serde_json::to_string(&mod_id).unwrap_or_else(|_| "\"mod\"".to_string());
+        let Ok(init_pkt) = crate::dev_ui_mods::build_dev_ui_packet(
+            "init",
+            &serde_json::json!({ "modId": mod_id, "keybinds": keybinds }),
+        ) else {
+            continue;
+        };
+        let init_json =
+            serde_json::to_string(&init_pkt).unwrap_or_else(|_| "\"{}\"".to_string());
+        let expr = script.trim().trim_end_matches(';');
+        out.push_str(&format!(
+            "try {{\n  var __fn = {expr};\n  if (typeof __fn === 'function') {{\n    window.__simoderDevUiRunners[{mod_id_json}] = __fn;\n    __fn({init_json});\n  }}\n}} catch (_e) {{}}\n"
+        ));
+    }
+    out.push_str(
+        "window.__simoderPollDevUiClipboard = function () {\n  var runners = window.__simoderDevUiRunners;\n  if (!runners) return null;\n  for (var id in runners) {\n    if (!Object.prototype.hasOwnProperty.call(runners, id)) continue;\n    try {\n      var raw = runners[id]('{\"op\":\"poll_clipboard\",\"args\":{}}');\n      var parsed = JSON.parse(raw || '{}');\n      var clip = parsed && parsed.result && parsed.result.clipboardText;\n      if (clip) return String(clip);\n    } catch (_e) {}\n  }\n  return null;\n};\n",
+    );
+    out
+}
+
+fn build_window_packet(spec: &AppWindowSpec, state: &SharedWindowState) -> String {
+    let patch = UiPatchDescriptor {
+        patch_id: format!("appwin.{}", spec.window_id),
+        owner_mod_id: spec.owner_mod_id.clone(),
+        owner_generation: spec.owner_generation.max(1),
+        view: "app.window".to_string(),
+        slot: "window.root".to_string(),
+        op: UiPatchOp::Append,
+        target: None,
+        priority: 0,
+        node: spec.node.clone(),
+    };
+    let patches = [patch];
+    let game_layouts = prepare_native_ui(&patches, &state.applicator_script, |r| {
+        global_simoder_runtime().resolve_game_layout(r)
+    });
+    serde_json::to_string(&serde_json::json!({
+        "op": "sync",
+        "revision": spec.revision,
+        "reloadGen": state.applicator_revision,
+        "skipIntro": false,
+        "patches": patches,
+        "gameLayouts": game_layouts,
+        "windowCloseAction": spec.frame.as_ref().map(|frame| &frame.close_action),
+        "windowDragTarget": spec.frame.as_ref().and_then(|frame| frame.drag_target.as_deref()),
+    }))
+    .unwrap_or_else(|_| "{}".to_string())
+}
+
+fn http_reply(status: http::StatusCode, mime: &str, body: Vec<u8>) -> http::Response<Vec<u8>> {
+    http::Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, mime)
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .unwrap_or_else(|_| http::Response::new(Vec::new()))
+}
+
+fn handle_protocol(uri_path: &str) -> http::Response<Vec<u8>> {
+    if let Some(win_id) = uri_path.strip_prefix("/window/") {
+        let decoded = url_decode_simple(win_id);
+        let (title, initial_pkt) = {
+            let st = shared_state().lock();
+            let title = st
+                .windows
+                .get(&decoded)
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| "Simoder Tool".to_string());
+            let pkt = st
+                .windows
+                .get(&decoded)
+                .map(|spec| build_window_packet(spec, &st));
+            (title, pkt)
+        };
+        let html = render_app_window_html(&decoded, &title, initial_pkt.as_deref());
+        return http_reply(
+            http::StatusCode::OK,
+            "text/html; charset=utf-8",
+            html.into_bytes(),
+        );
+    }
+    if uri_path == "/applicator.js" {
+        let raw_script = {
+            let st = shared_state().lock();
+            st.applicator_script.clone()
+        };
+        let Some(body) = applicator_body(&raw_script) else {
+            return http_reply(
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "text/plain",
+                Vec::new(),
+            );
+        };
+        let expr = body.trim_end_matches(';');
+        let wrapped = format!("window.__simoderApplyPacket = {expr};\n");
+        return http_reply(
+            http::StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            wrapped.into_bytes(),
+        );
+    }
+    if uri_path == "/dev_ui/bootstrap.js" {
+        let js = build_dev_ui_bootstrap_js();
+        return http_reply(
+            http::StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            js.into_bytes(),
+        );
+    }
+    if let Some(win_id) = uri_path.strip_prefix("/state/") {
+        let decoded = url_decode_simple(win_id);
+        let st = shared_state().lock();
+        if let Some(spec) = st.windows.get(&decoded) {
+            let pkt = build_window_packet(spec, &st);
+            return http_reply(
+                http::StatusCode::OK,
+                "application/json; charset=utf-8",
+                pkt.into_bytes(),
+            );
+        }
+        return http_reply(
+            http::StatusCode::NOT_FOUND,
+            "application/json",
+            b"{}".to_vec(),
+        );
+    }
+    if uri_path == "/game/css/bundle.css" {
+        let css = asset_provider().stylesheet_bundle().to_string();
+        return http_reply(
+            http::StatusCode::OK,
+            "text/css; charset=utf-8",
+            css.into_bytes(),
+        );
+    }
+    if uri_path == "/game/js/scrui.js" {
+        if let Some(js_bytes) = asset_provider().read_scrui_runtime_js() {
+            return http_reply(
+                http::StatusCode::OK,
+                "application/javascript; charset=utf-8",
+                js_bytes,
+            );
+        }
+        return http_reply(
+            http::StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            b"/* scrui.js unavailable */\n".to_vec(),
+        );
+    }
+    if let Some(font_file) = uri_path.strip_prefix("/game/font/") {
+        let hex_part = font_file
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches("0x")
+            .trim_start_matches("0X");
+        if let Ok(inst) = u32::from_str_radix(hex_part, 16)
+            && let Some((mime, bytes)) = asset_provider().read_font(inst)
+        {
+            return http_reply(http::StatusCode::OK, mime, bytes);
+        }
+        return http_reply(http::StatusCode::NOT_FOUND, "text/plain", Vec::new());
+    }
+    if uri_path.starts_with("/Layouts/") || uri_path.starts_with("/layouts/") {
+        let rel = uri_path.trim_start_matches('/');
+        if let Ok(json_val) = asset_provider().load_layout(rel)
+            && let Ok(bytes) = serde_json::to_vec(&json_val)
+        {
+            return http_reply(
+                http::StatusCode::OK,
+                "application/json; charset=utf-8",
+                bytes,
+            );
+        }
+        return http_reply(
+            http::StatusCode::NOT_FOUND,
+            "application/json",
+            b"{}".to_vec(),
+        );
+    }
+    if uri_path.starts_with("/Graphics/") || uri_path.starts_with("/graphics/") {
+        let rel = uri_path.trim_start_matches('/');
+        if let Some((mime, bytes)) = asset_provider().read_asset(rel) {
+            return http_reply(http::StatusCode::OK, mime, bytes);
+        }
+        return http_reply(http::StatusCode::NOT_FOUND, "text/plain", Vec::new());
+    }
+    if let Some(rel) = uri_path.strip_prefix("/game/asset/") {
+        if let Some((mime, bytes)) = asset_provider().read_asset(rel) {
+            return http_reply(http::StatusCode::OK, mime, bytes);
+        }
+        return http_reply(http::StatusCode::NOT_FOUND, "text/plain", Vec::new());
+    }
+    http_reply(http::StatusCode::NOT_FOUND, "text/plain", Vec::new())
+}
+
+fn url_decode_simple(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex_str, 16)
+        {
+            out.push(val as char);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
+    let mut slot = proxy_slot().lock();
+    if let Some(proxy) = slot.as_ref() {
+        return Some(proxy.clone());
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<EventLoopProxy<WinCmd>>(1);
+    let cache_dir = shared_state()
+        .lock()
+        .cache_dir
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("simoder-webview2"));
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    let spawn_res = std::thread::Builder::new()
+        .name("simoder-app-windows".to_string())
+        .spawn(move || {
+            let _tid_guard = WorkerTidGuard::enter();
+            let mut builder = EventLoopBuilder::<WinCmd>::with_user_event();
+            builder.with_any_thread(true);
+            builder.with_dpi_aware(false);
+            let event_loop = builder.build();
+            let proxy = event_loop.create_proxy();
+            let _ = tx.send(proxy.clone());
+
+            let mut web_ctx = WebContext::new(Some(cache_dir));
+            let mut active: HashMap<String, (Window, WebView, (u64, u64), bool)> = HashMap::new();
+            let mut loaded_applicator_revision = 0;
+            let mut id_map: HashMap<WindowId, String> = HashMap::new();
+            struct ActiveWindowDrag {
+                window_id: WindowId,
+                hwnd: usize,
+                start_cursor: (i32, i32),
+                start_win: (i32, i32),
+                last_cursor: (i32, i32),
+            }
+            let mut active_drag: Option<ActiveWindowDrag> = None;
+
+            let sync_maximized_state = |win_key: &str, win: &Window, wv: &WebView, prev_max: &mut bool| {
+                let is_max = win.is_maximized();
+                if *prev_max == is_max {
+                    return;
+                }
+                *prev_max = is_max;
+                let flag_str = if is_max { "true" } else { "false" };
+                let _ = wv.evaluate_script(&format!(
+                    "if (window.__simoderSetWindowMaximized) window.__simoderSetWindowMaximized({flag_str});"
+                ));
+                global_simoder_runtime().push_app_window_events([AppWindowEvent {
+                    owner_generation: None,
+                    window_id: win_key.to_string(),
+                    action: "window_maximized_changed".to_string(),
+                    target_id: None,
+                    value: Some(flag_str.to_string()),
+                }]);
+                crate::win32_ui_sync::dispatch_app_window_events_now();
+                wake_ui_dispatch();
+            };
+
+            event_loop.run(move |event, target, control_flow| {
+                *control_flow = ControlFlow::Wait;
+                match event {
+                    Event::WindowEvent {
+                        event: WindowEvent::CloseRequested,
+                        window_id,
+                        ..
+                    }
+                    | Event::UserEvent(WinCmd::Frame { window_id, action: FrameAction::Close }) => {
+                        if active_drag.as_ref().is_some_and(|d| d.window_id == window_id) {
+                            active_drag = None;
+                        }
+                        if let Some(win_key) = id_map.remove(&window_id) {
+                            active.remove(&win_key);
+                            global_simoder_runtime().push_app_window_events([AppWindowEvent {
+                                owner_generation: None,
+                                window_id: win_key,
+                                action: "window_closed".to_string(),
+                                target_id: None,
+                                value: None,
+                            }]);
+                            crate::win32_ui_sync::dispatch_app_window_events_now();
+                            wake_ui_dispatch();
+                        }
+                    }
+                    Event::WindowEvent {
+                        event: WindowEvent::Resized(_),
+                        window_id,
+                        ..
+                    } => {
+                        if let Some(win_key) = id_map.get(&window_id).cloned()
+                            && let Some((win, wv, _, prev_max)) = active.get_mut(&win_key)
+                        {
+                            sync_maximized_state(&win_key, win, wv, prev_max);
+                        }
+                    }
+                    Event::UserEvent(WinCmd::Frame { window_id, action }) => {
+                        if let Some(win_key) = id_map.get(&window_id).cloned()
+                            && let Some((win, wv, _, prev_max)) = active.get_mut(&win_key)
+                        {
+                            match action {
+                                FrameAction::Drag => {
+                                    if !win.is_maximized() {
+                                        let hwnd = win.hwnd() as usize;
+                                        if crate::win32_window_dispatch::is_primary_mouse_button_down()
+                                            && let (Some(cur), Some(win_pos)) = (
+                                                crate::win32_window_dispatch::query_cursor_screen_pos(),
+                                                crate::win32_window_dispatch::query_window_outer_pos(hwnd),
+                                            )
+                                        {
+                                            active_drag = Some(ActiveWindowDrag {
+                                                window_id,
+                                                hwnd,
+                                                start_cursor: cur,
+                                                start_win: win_pos,
+                                                last_cursor: cur,
+                                            });
+                                        } else {
+                                            let _ = win.drag_window();
+                                        }
+                                    }
+                                }
+                                FrameAction::Minimize => {
+                                    if active_drag.as_ref().is_some_and(|d| d.window_id == window_id) {
+                                        active_drag = None;
+                                    }
+                                    win.set_minimized(true);
+                                }
+                                FrameAction::Maximize => {
+                                    if active_drag.as_ref().is_some_and(|d| d.window_id == window_id) {
+                                        active_drag = None;
+                                    }
+                                    win.set_maximized(!win.is_maximized());
+                                    sync_maximized_state(&win_key, win, wv, prev_max);
+                                }
+                                FrameAction::Close => {}
+                            }
+                        }
+                    }
+                    Event::UserEvent(WinCmd::Shutdown) => {
+                        active_drag = None;
+                        active.clear();
+                        id_map.clear();
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    Event::UserEvent(WinCmd::DevUiCommand { window_id, mod_id, command }) => {
+                        if let Some((_, wv, _, _)) = active.get(&window_id)
+                            && crate::win32_dev_ui::dev_ui_window_command_status(&mod_id, &command) == "approved"
+                            && let Ok(packet) = build_dev_ui_packet(
+                                "window_command", &serde_json::json!({ "command": command }),
+                            )
+                            && let Ok(mod_id_js) = serde_json::to_string(&mod_id)
+                            && let Ok(packet_js) = serde_json::to_string(&packet)
+                        {
+                            let _ = wv.evaluate_script(&format!(
+                                "window.__simoderInvokeDevUi && window.__simoderInvokeDevUi({mod_id_js}, {packet_js});"
+                            ));
+                        }
+                    }
+                    Event::UserEvent(WinCmd::FrameReady { window_id, ready, revision, renderer }) => {
+                        if let Some(key) = id_map.get(&window_id)
+                            && let Some((win, _, _, _)) = active.get(key)
+                        {
+                            let state = shared_state().lock();
+                            let current = state.applicator_revision == renderer
+                                && state.windows.get(key).is_some_and(|spec| spec.revision == revision && spec.frame.is_some());
+                            if current && win.is_decorated() == ready {
+                                win.set_decorations(!ready);
+                                crate::win32_window_dispatch::set_window_sharp_corners(win.hwnd() as usize, ready);
+                            }
+                        }
+                    }
+                    Event::NewEvents(StartCause::Init) | Event::UserEvent(WinCmd::SyncAll) => {
+                        let (desired, applicator_revision) = {
+                            let state = shared_state().lock();
+                            (state.windows.clone(), state.applicator_revision)
+                        };
+                        let reload_applicator = applicator_revision != loaded_applicator_revision;
+                        loaded_applicator_revision = applicator_revision;
+                        let stale_keys: Vec<String> = active
+                            .keys()
+                            .filter(|k| !desired.contains_key(*k))
+                            .cloned()
+                            .collect();
+                        for k in stale_keys {
+                            if let Some((win, _wv, _, _)) = active.remove(&k) {
+                                id_map.remove(&win.id());
+                            }
+                        }
+
+                        for (win_key, spec) in desired {
+                            if let Some((win, wv, prev_rev, _)) = active.get_mut(&win_key) {
+                                if *prev_rev != (spec.owner_generation, spec.revision) || reload_applicator {
+                                    *prev_rev = (spec.owner_generation, spec.revision);
+                                    win.set_title(&spec.title);
+                                    if (reload_applicator || spec.frame.is_none()) && !win.is_decorated() {
+                                        win.set_decorations(true);
+                                        crate::win32_window_dispatch::set_window_sharp_corners(win.hwnd() as usize, false);
+                                    }
+                                    let script = if reload_applicator {
+                                        "if (window.__simoderReloadApplicator) window.__simoderReloadApplicator();"
+                                    } else {
+                                        "if (window.__simoderRefreshWindow) window.__simoderRefreshWindow();"
+                                    };
+                                    let _ = wv.evaluate_script(script);
+                                }
+                                continue;
+                            }
+
+                            let win_res = WindowBuilder::new()
+                                .with_title(&spec.title)
+                                .with_decorations(spec.frame.is_none())
+                                .with_inner_size(LogicalSize::new(
+                                    f64::from(spec.width.max(320)),
+                                    f64::from(spec.height.max(240)),
+                                ))
+                                .with_min_inner_size(LogicalSize::new(
+                                    f64::from(spec.min_width.max(240)),
+                                    f64::from(spec.min_height.max(180)),
+                                ))
+                                .build(target);
+                            let Ok(win) = win_res else {
+                                emit_log(
+                                    LogLevel::Warning,
+                                    LogSourceType::Loader,
+                                    "simoder.windows",
+                                    &format!("Failed creating OS window '{}'", win_key),
+                                );
+                                continue;
+                            };
+                            let url = format!(
+                                "simoder://localhost/window/{}",
+                                win_key.replace('%', "%25")
+                            );
+                            let ipc_window_id = win.id();
+                            let ipc_window_key = win_key.clone();
+                            let ipc_proxy = proxy.clone();
+                            let wv_res = WebViewBuilder::new_with_web_context(&mut web_ctx)
+                                .with_devtools(true)
+                                .with_custom_protocol("simoder".into(), |_id, req| {
+                                    let path = req.uri().path().to_string();
+                                    handle_protocol(&path).map(Into::into)
+                                })
+                                .with_ipc_handler(move |req| {
+                                    if let Ok(env) = serde_json::from_str::<IpcEnvelope>(req.body()) {
+                                        if env.window_id != ipc_window_key {
+                                            return;
+                                        }
+                                        let Some((generation, frame)) = shared_state().lock().windows.get(&ipc_window_key)
+                                            .map(|spec| (spec.owner_generation, spec.frame.clone())) else { return };
+                                        if let Some(ready) = env.frame_ready {
+                                            let _ = ipc_proxy.send_event(WinCmd::FrameReady {
+                                                window_id: ipc_window_id,
+                                                ready,
+                                                revision: env.revision,
+                                                renderer: env.renderer,
+                                            });
+                                            return;
+                                        }
+                                        if env.toggle_maximize {
+                                            if frame.as_ref().and_then(|f| f.maximize_action.as_ref()).is_some() {
+                                                let _ = ipc_proxy.send_event(WinCmd::Frame {
+                                                    window_id: ipc_window_id,
+                                                    action: FrameAction::Maximize,
+                                                });
+                                            }
+                                            return;
+                                        }
+                                        if let Some(target) = env.drag_target {
+                                            if frame.as_ref().and_then(|f| f.drag_target.as_deref()) == Some(target.as_str()) {
+                                                let _ = ipc_proxy.send_event(WinCmd::Frame {
+                                                    window_id: ipc_window_id,
+                                                    action: FrameAction::Drag,
+                                                });
+                                            }
+                                            return;
+                                        }
+                                        if let Some(err_msg) = env.error.filter(|s| !s.is_empty()) {
+                                            emit_log(
+                                                LogLevel::Error,
+                                                LogSourceType::Mod,
+                                                "simoder.windows",
+                                                &format!("AppWindow '{}' JS error: {err_msg}", env.window_id),
+                                            );
+                                        }
+                                        if let Some(warn_msg) = env.warn.filter(|s| !s.is_empty()) {
+                                            emit_log(
+                                                LogLevel::Warning,
+                                                LogSourceType::Mod,
+                                                "simoder.windows",
+                                                &format!("AppWindow '{}' JS warning: {warn_msg}", env.window_id),
+                                            );
+                                        }
+                                        if let Some(sound_id) = env.sound_id.filter(|&id| id > 0) {
+                                            crate::win32_ui_sync::enqueue_ui_sound(sound_id);
+                                            wake_ui_dispatch();
+                                        }
+                                        let mut closing = false;
+                                        let evs: Vec<AppWindowEvent> = env
+                                            .events
+                                            .into_iter()
+                                            .filter(|ev| {
+                                                if closing || ev.owner_generation != Some(generation) {
+                                                    return false;
+                                                }
+                                                if let Some(action) = frame.as_ref().and_then(|frame| FrameAction::from_control(frame, &ev.action)) {
+                                                    closing = action == FrameAction::Close;
+                                                    let _ = ipc_proxy.send_event(WinCmd::Frame { window_id: ipc_window_id, action });
+                                                    return false;
+                                                }
+                                                true
+                                            })
+                                            .map(|ev| AppWindowEvent {
+                                                owner_generation: ev.owner_generation,
+                                                window_id: env.window_id.clone(),
+                                                action: ev.action,
+                                                target_id: ev.target_id,
+                                                value: ev.value,
+                                            })
+                                            .collect();
+                                        if let Some(clip) = env.clipboard_text.filter(|s| !s.is_empty()) {
+                                            let _ = crate::win32_semantic_abi::copy_text_to_clipboard(&clip);
+                                        }
+                                        if !evs.is_empty() {
+                                            global_simoder_runtime().push_app_window_events(evs);
+                                            crate::win32_ui_sync::dispatch_app_window_events_now();
+                                            wake_ui_dispatch();
+                                        }
+                                    }
+                                })
+                                .with_url(&url)
+                                .build(&win);
+
+                            match wv_res {
+                                Ok(wv) => {
+                                    if spec.frame.is_some() {
+                                        crate::win32_window_dispatch::set_window_sharp_corners(
+                                            win.hwnd() as usize,
+                                            true,
+                                        );
+                                    }
+                                    let initial_max = win.is_maximized();
+                                    id_map.insert(win.id(), win_key.clone());
+                                    active.insert(win_key, (win, wv, (spec.owner_generation, spec.revision), initial_max));
+                                }
+                                Err(err) => {
+                                    emit_log(
+                                        LogLevel::Warning,
+                                        LogSourceType::Loader,
+                                        "simoder.windows",
+                                        &format!("Failed creating WebView2 for '{}': {err}", win_key),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if *control_flow != ControlFlow::Exit
+                    && let Some(drag) = active_drag.as_mut()
+                {
+                    if !id_map.contains_key(&drag.window_id)
+                        || !crate::win32_window_dispatch::is_primary_mouse_button_down()
+                    {
+                        active_drag = None;
+                    } else {
+                        if let Some(cur) = crate::win32_window_dispatch::query_cursor_screen_pos()
+                            && cur != drag.last_cursor
+                        {
+                            let nx = drag.start_win.0 + (cur.0 - drag.start_cursor.0);
+                            let ny = drag.start_win.1 + (cur.1 - drag.start_cursor.1);
+                            crate::win32_window_dispatch::move_window_outer_pos(drag.hwnd, nx, ny);
+                            drag.last_cursor = cur;
+                        }
+                        *control_flow = ControlFlow::WaitUntil(
+                            std::time::Instant::now() + std::time::Duration::from_millis(8),
+                        );
+                    }
+                }
+            });
+        });
+
+    if spawn_res.is_err() {
+        return None;
+    }
+    if let Ok(proxy) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        *slot = Some(proxy.clone());
+        return Some(proxy);
+    }
+    None
+}
+
+pub fn configure_paths(game_data_dir: &Path, data_root: &Path) {
+    let mut st = shared_state().lock();
+    st.game_data_dir = Some(game_data_dir.to_path_buf());
+    st.cache_dir = Some(data_root.join("cache").join("webview2"));
+    drop(st);
+    configure_shared_game_data_dir(game_data_dir);
+}
+
+pub fn sync_windows(windows: &[AppWindowSpec], applicator_script: &str) {
+    let windows = if applicator_script.is_empty() {
+        &[]
+    } else {
+        windows
+    };
+    let has_windows = !windows.is_empty();
+    let existing_proxy = proxy_slot().lock().clone();
+    {
+        let mut st = shared_state().lock();
+        let unchanged = st.applicator_script == applicator_script
+            && st.windows.len() == windows.len()
+            && windows.iter().all(|w| {
+                st.windows
+                    .get(&w.window_id)
+                    .is_some_and(|prev| prev.owner_generation == w.owner_generation && prev.revision == w.revision && prev.title == w.title)
+            });
+        if unchanged && (existing_proxy.is_some() || !has_windows) {
+            return;
+        }
+        if st.applicator_script != applicator_script {
+            st.applicator_revision = st.applicator_revision.saturating_add(1);
+            st.applicator_script = applicator_script.to_string();
+        }
+        st.windows.clear();
+        for w in windows {
+            st.windows.insert(w.window_id.clone(), w.clone());
+        }
+    }
+    if !has_windows && existing_proxy.is_none() {
+        return;
+    }
+    if let Some(proxy) = existing_proxy.or_else(ensure_worker_started) {
+        let _ = proxy.send_event(WinCmd::SyncAll);
+    }
+}
+
+/// Dispatch an approved Dev UI command to its owner's standalone window.
+pub(super) fn invoke_dev_ui(
+    owner: &str,
+    window: &str,
+    mod_id: &str,
+    command: &str,
+) -> &'static str {
+    let owned = shared_state()
+        .lock()
+        .windows
+        .get(window)
+        .is_some_and(|spec| spec.owner_mod_id == owner);
+    if !owned {
+        return "unavailable";
+    }
+    let status = crate::win32_dev_ui::dev_ui_window_command_status(mod_id, command);
+    if status != "approved" {
+        return status;
+    }
+    if let Some(proxy) = proxy_slot().lock().as_ref()
+        && proxy
+            .send_event(WinCmd::DevUiCommand {
+                window_id: window.to_string(),
+                mod_id: mod_id.to_string(),
+                command: command.to_string(),
+            })
+            .is_ok()
+    {
+        "approved"
+    } else {
+        "unavailable"
+    }
+}
+
+pub fn shutdown() {
+    if let Some(proxy) = proxy_slot().lock().take() {
+        let _ = proxy.send_event(WinCmd::Shutdown);
+    }
+}

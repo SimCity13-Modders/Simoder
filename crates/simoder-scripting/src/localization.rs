@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oxilangtag::LanguageTag;
 use serde::Deserialize;
-use simoder_formats::{LocaleItem, mod_locale_table_id, parse_locale_items, serialize_locale_items};
+use simoder_formats::{
+    LocaleItem, ToonValue, mod_locale_table_id, parse_locale_items, parse_toon,
+    serialize_locale_items,
+};
 
 use crate::config::{
     MAX_LOCALE_ENTRIES_PER_FILE, MAX_LOCALE_FALLBACK_DEPTH, MAX_LOCALE_FILES_PER_MOD,
@@ -34,14 +37,20 @@ pub struct LocaleFallbackChain {
 }
 
 impl LocaleFallbackChain {
-    /// Build a deterministic lookup chain with explicit ordered locale tags (no implicit guessing).
+    /// Build a deterministic lookup chain with explicit ordered locale tags:
+    /// `game_locale -> primary_language(game_locale) -> author_fallbacks -> mod_default`.
+    /// Never guesses unrelated regional variants (e.g. `en-US` never guesses `en-GB`).
     pub fn new(game_locale: &str, author_fallbacks: &[&str], mod_default: &str) -> Self {
         let mut fallback_order = Vec::new();
+        let primary_lang = LanguageTag::parse(game_locale)
+            .ok()
+            .map(|tag| tag.primary_language().to_ascii_lowercase());
         for tag in std::iter::once(game_locale)
+            .chain(primary_lang.as_deref())
             .chain(author_fallbacks.iter().copied())
             .chain(std::iter::once(mod_default))
         {
-            if !tag.is_empty() && !fallback_order.iter().any(|seen| seen == tag) {
+            if !tag.is_empty() && !fallback_order.iter().any(|seen: &String| seen.eq_ignore_ascii_case(tag)) {
                 fallback_order.push(tag.to_string());
             }
         }
@@ -53,13 +62,14 @@ impl LocaleFallbackChain {
 
     /// Insert a bounded key-value translation dictionary for one exact `locale` tag.
     pub fn insert_dictionary(&mut self, locale: impl Into<String>, entries: HashMap<String, String>) {
-        self.dictionaries.insert(locale.into(), entries);
+        self.dictionaries.insert(locale.into().to_ascii_lowercase(), entries);
     }
 
-    /// Resolve one translation `key` without implicit language guessing (Beta rule H-009).
+    /// Resolve one translation `key` without implicit cross-region guessing (Beta rule H-009).
     pub fn resolve(&self, key: &str) -> ResolvedText<'_> {
         for locale in &self.fallback_order {
-            if let Some(text) = self.dictionaries.get(locale).and_then(|map| map.get(key)) {
+            let lower = locale.to_ascii_lowercase();
+            if let Some(text) = self.dictionaries.get(&lower).and_then(|map| map.get(key)) {
                 return ResolvedText::Found {
                     locale: locale.as_str(),
                     text: text.as_str(),
@@ -68,6 +78,50 @@ impl LocaleFallbackChain {
         }
         ResolvedText::MissingDiagnostic(key.to_string())
     }
+}
+
+/// Single-pass safe parameter interpolation for `{param}` placeholders (`{{` / `}}` escape braces).
+pub fn interpolate_template(template: &str, params: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '{' {
+            if let Some(&(_, '{')) = chars.peek() {
+                chars.next();
+                out.push('{');
+                continue;
+            }
+            let start = idx + 1;
+            let mut end = None;
+            for (j, c2) in chars.by_ref() {
+                if c2 == '}' {
+                    end = Some(j);
+                    break;
+                }
+            }
+            if let Some(close_idx) = end {
+                let name = &template[start..close_idx];
+                if let Some(val) = params.get(name) {
+                    out.push_str(val);
+                } else {
+                    out.push('{');
+                    out.push_str(name);
+                    out.push('}');
+                }
+            } else {
+                out.push_str(&template[idx..]);
+                break;
+            }
+        } else if ch == '}' {
+            if let Some(&(_, '}')) = chars.peek() {
+                chars.next();
+            }
+            out.push('}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -80,11 +134,91 @@ pub fn is_valid_locale_tag(tag: &str) -> bool {
     (2..=35).contains(&tag.len()) && LanguageTag::parse(tag).is_ok()
 }
 
-/// Validate a normalized POSIX translation file path under `"locales/"`.
+/// Validate a normalized POSIX translation file path under `"locales/"` or `"locs/"`.
 pub fn validate_locale_file_path(relative: &str) -> Result<(), ScriptError> {
-    normalize_contained_posix_path("", relative, "locales/")
-        .map(|_| ())
-        .map_err(|msg| ScriptError::LocalizationError(format!("invalid locale path: {msg}")))
+    if normalize_contained_posix_path("", relative, "locs/").is_ok()
+        || normalize_contained_posix_path("", relative, "locales/").is_ok()
+    {
+        return Ok(());
+    }
+    Err(ScriptError::LocalizationError(format!(
+        "invalid locale path '{relative}'; expected under 'locs/' or 'locales/'"
+    )))
+}
+
+/// Decode a bounded `.toon` translation dictionary, flattening nested objects with `.` separators.
+pub fn parse_bounded_locale_toon(raw: &[u8]) -> Result<BTreeMap<String, String>, ScriptError> {
+    if raw.len() > MAX_LOCALE_FILE_BYTES {
+        return Err(ScriptError::LocalizationError(format!(
+            "locale dictionary size {} bytes exceeds max {} bytes",
+            raw.len(),
+            MAX_LOCALE_FILE_BYTES
+        )));
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|err| ScriptError::LocalizationError(format!("locale file is not valid UTF-8: {err}")))?;
+    let val = parse_toon(text)
+        .map_err(|err| ScriptError::LocalizationError(format!("invalid TOON translation dictionary: {err}")))?;
+    let ToonValue::Object(root) = val else {
+        return Err(ScriptError::LocalizationError(
+            "TOON translation dictionary root must be an object".into(),
+        ));
+    };
+    let mut entries = BTreeMap::new();
+    flatten_toon_locale_object("", &root, &mut entries)?;
+    Ok(entries)
+}
+
+fn flatten_toon_locale_object(
+    prefix: &str,
+    obj: &serde_toon::map::ToonMap,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), ScriptError> {
+    for (k, v) in obj.iter() {
+        if k.is_empty() {
+            return Err(ScriptError::LocalizationError(
+                "locale key must not be empty".into(),
+            ));
+        }
+        let full_key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            ToonValue::Object(nested) => flatten_toon_locale_object(&full_key, nested, out)?,
+            ToonValue::String(s) => insert_bounded_locale_entry(out, full_key, s.clone())?,
+            ToonValue::Bool(b) => insert_bounded_locale_entry(out, full_key, b.to_string())?,
+            ToonValue::Number(n) => insert_bounded_locale_entry(out, full_key, n.to_string())?,
+            ToonValue::Null => insert_bounded_locale_entry(out, full_key, String::new())?,
+            ToonValue::Date(d) => insert_bounded_locale_entry(out, full_key, d.to_string())?,
+            ToonValue::BigInt(bi) => insert_bounded_locale_entry(out, full_key, bi.to_string())?,
+            ToonValue::Array(_) | ToonValue::Table { .. } => {
+                return Err(ScriptError::LocalizationError(format!(
+                    "locale key '{full_key}' cannot be an array or table"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_bounded_locale_entry(
+    out: &mut BTreeMap<String, String>,
+    key: String,
+    value: String,
+) -> Result<(), ScriptError> {
+    if out.len() >= MAX_LOCALE_ENTRIES_PER_FILE {
+        return Err(ScriptError::LocalizationError(format!(
+            "locale entry count exceeds max {MAX_LOCALE_ENTRIES_PER_FILE}"
+        )));
+    }
+    if out.insert(key.clone(), value).is_some() {
+        return Err(ScriptError::LocalizationError(format!(
+            "duplicate locale key '{key}'"
+        )));
+    }
+    Ok(())
 }
 
 /// Validate and decode a bounded JSON translation object rejecting duplicate keys and empty keys.
@@ -220,7 +354,11 @@ impl ModLocalizationCatalog {
                     file.locale
                 )));
             }
-            let parsed = parse_bounded_locale_json(file.bytes)?;
+            let parsed = if file.relative_path.ends_with(".toon") {
+                parse_bounded_locale_toon(file.bytes)?
+            } else {
+                parse_bounded_locale_json(file.bytes)?
+            };
             let hash_entries: HashMap<String, String> = parsed.into_iter().collect();
             chain.insert_dictionary(file.locale.to_string(), hash_entries);
         }

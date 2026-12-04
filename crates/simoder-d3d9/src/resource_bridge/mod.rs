@@ -58,6 +58,61 @@ pub fn build_in_memory_dbpf_bytes(resources: &[ActiveRawResource]) -> Result<Vec
     build_resource_overlay(&entries).map_err(|e| format!("DBPF v3 overlay build failed: {e}"))
 }
 
+#[cfg(any(test, all(windows, target_pointer_width = "32")))]
+enum MountedDbState {
+    Active { db_ptr: usize, fingerprint: [u8; 32] },
+    Uncertain { db_ptr: usize },
+}
+
+/// Retire a mount once; preserve its ownership when removal is ambiguous.
+#[cfg(any(test, all(windows, target_pointer_width = "32")))]
+fn retire_mount(
+    state: &mut Option<MountedDbState>,
+    unregister: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<(), String> {
+    match state.take() {
+        None | Some(MountedDbState::Active { db_ptr: 0, .. }) => Ok(()),
+        Some(MountedDbState::Uncertain { db_ptr }) => {
+            *state = Some(MountedDbState::Uncertain { db_ptr });
+            Err("Previous resource database removal is indeterminate; restart required".into())
+        }
+        Some(MountedDbState::Active { db_ptr, .. }) => match unregister(db_ptr) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                *state = Some(MountedDbState::Uncertain { db_ptr });
+                Err(format!("Resource database removal is indeterminate; restart required: {err}"))
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod mount_state_tests {
+    use super::{MountedDbState, retire_mount};
+
+    /// Failure keeps ownership and blocks subsequent attempts, including cleanup.
+    #[test]
+    fn indeterminate_retirement_keeps_owned_database_and_never_retries() {
+        let mut state = Some(MountedDbState::Active { db_ptr: 123, fingerprint: [1; 32] });
+        assert!(matches!(state.as_ref(), Some(MountedDbState::Active { fingerprint, .. }) if *fingerprint == [1; 32]));
+        assert!(retire_mount(&mut state, |_| Err("unregister returned zero".into())).is_err());
+        assert!(matches!(state, Some(MountedDbState::Uncertain { db_ptr: 123 })));
+        assert!(retire_mount(&mut state, |_| panic!("must not retry an indeterminate removal")).is_err());
+        assert!(matches!(state, Some(MountedDbState::Uncertain { db_ptr: 123 })));
+    }
+
+    /// Successful retirement clears the old mount and empty states need no native call.
+    #[test]
+    fn retirement_clears_only_confirmed_or_empty_mounts() {
+        let mut state = Some(MountedDbState::Active { db_ptr: 123, fingerprint: [1; 32] });
+        assert!(retire_mount(&mut state, |ptr| { assert_eq!(ptr, 123); Ok(()) }).is_ok());
+        assert!(state.is_none());
+        state = Some(MountedDbState::Active { db_ptr: 0, fingerprint: [0; 32] });
+        assert!(retire_mount(&mut state, |_| panic!("empty mount has no database")).is_ok());
+        assert!(state.is_none());
+    }
+}
+
 #[cfg(all(windows, target_pointer_width = "32", not(test)))]
 mod istream;
 
@@ -71,7 +126,7 @@ mod native {
     use simoder_core::{Digest, ResolutionStrategy, Sha256, resolve_symbol};
     use simoder_mods::ActiveRawResource;
 
-    use super::build_in_memory_dbpf_bytes;
+    use super::{MountedDbState, build_in_memory_dbpf_bytes, retire_mount};
     use super::istream::{InMemoryIStream, istream_release};
     use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
 
@@ -95,11 +150,6 @@ mod native {
 
     static RESOLVED_BRIDGE: Mutex<Option<ResolvedResourceBridge>> = Mutex::new(None);
     static MOUNTED_STATE: Mutex<Option<MountedDbState>> = Mutex::new(None);
-
-    struct MountedDbState {
-        db_ptr: usize,
-        fingerprint: [u8; 32],
-    }
 
     #[repr(C)]
     struct MemoryBasicInformation {
@@ -309,13 +359,16 @@ mod native {
         Ok(p_rm)
     }
 
+    /// Preserve the owned database reference if native removal is not confirmed.
+    ///
+    /// SAFETY: `p_rm` is the verified live manager and `db_ptr` is an owned active mount.
     unsafe fn unregister_and_release_db(
         bridge: &ResolvedResourceBridge,
         p_rm: *mut c_void,
         db_ptr: usize,
-    ) {
+    ) -> Result<(), String> {
         if db_ptr == 0 || !is_readable(db_ptr, 8) {
-            return;
+            return Err("Resource database pointer unreadable".into());
         }
         type FnRegisterDatabase = unsafe extern "thiscall" fn(*mut c_void, u8, *mut c_void, i32) -> u8;
         type FnDbClose = unsafe extern "thiscall" fn(*mut c_void);
@@ -324,7 +377,11 @@ mod native {
         // SAFETY: Verified `register_database` signature and vtable slots of `DatabasePackedFile`.
         unsafe {
             let reg_db: FnRegisterDatabase = transmute(bridge.register_database);
-            let _ = reg_db(p_rm, 0, db_ptr as *mut c_void, 0);
+            // A zero result is ambiguous: the game may have removed the entry
+            // before the database callback returned failure. Retain our reference in that case.
+            if reg_db(p_rm, 0, db_ptr as *mut c_void, 0) == 0 {
+                return Err("RegisterDatabase(false) returned zero".into());
+            }
 
             let vtbl = *(db_ptr as *const usize);
             let close_ptr = *(vtbl.wrapping_add(0x1C) as *const usize);
@@ -341,6 +398,7 @@ mod native {
                 let _ = release_fn(obj_ptr);
             }
         }
+        Ok(())
     }
 
     /// Synchronize active Schema 3 `simoder.raw-resources` into `IResourceManager` purely in RAM.
@@ -354,31 +412,37 @@ mod native {
         };
         let fp = compute_resources_fingerprint(resources);
         let mut guard = MOUNTED_STATE.lock();
-        if let Some(existing) = guard.as_ref()
-            && existing.fingerprint == fp
-        {
-            return Ok(None);
+        match guard.as_ref() {
+            Some(MountedDbState::Uncertain { .. }) => {
+                return Err("Previous resource database removal is indeterminate; restart required".into());
+            }
+            Some(MountedDbState::Active { fingerprint, .. }) if *fingerprint == fp => return Ok(None),
+            _ => {}
         }
+
+        // Validate and build the replacement before disturbing the mounted database.
+        let dbpf_bytes = if resources.is_empty() {
+            None
+        } else {
+            Some(build_in_memory_dbpf_bytes(resources)?)
+        };
 
         // SAFETY: Validated `IResourceManager` global pointer and `RegisterDatabase` vtable slot.
         let p_rm = unsafe { read_resource_manager(&bridge)? };
 
-        if let Some(prev) = guard.take() {
-            // SAFETY: Unregisters, closes, and releases the previous Simoder `DatabasePackedFile`.
-            unsafe {
-                unregister_and_release_db(&bridge, p_rm, prev.db_ptr);
-            }
-        }
+        retire_mount(&mut guard, |db_ptr| {
+            // SAFETY: The database pointer belongs to the current mount and the manager was verified.
+            unsafe { unregister_and_release_db(&bridge, p_rm, db_ptr) }
+        })?;
 
-        if resources.is_empty() {
-            *guard = Some(MountedDbState {
+        let Some(dbpf_bytes) = dbpf_bytes else {
+            *guard = Some(MountedDbState::Active {
                 db_ptr: 0,
                 fingerprint: fp,
             });
             return Ok(Some(0));
-        }
+        };
 
-        let dbpf_bytes = build_in_memory_dbpf_bytes(resources)?;
         let stream_ptr = InMemoryIStream::new_raw(dbpf_bytes);
 
         type FnGameAlloc = unsafe extern "cdecl" fn(u32, u32, u32, u32, u32, u32) -> *mut c_void;
@@ -444,7 +508,7 @@ mod native {
             let _ = istream_release(stream_ptr);
 
             let resource_count = resources.len();
-            *guard = Some(MountedDbState {
+            *guard = Some(MountedDbState::Active {
                 db_ptr: db_addr,
                 fingerprint: fp,
             });
@@ -457,17 +521,13 @@ mod native {
         let Some(bridge) = *RESOLVED_BRIDGE.lock() else {
             return;
         };
-        let prev = MOUNTED_STATE.lock().take();
-        if let Some(state) = prev
-            && state.db_ptr != 0
-            // SAFETY: Unregisters only if `IResourceManager` is still readable during shutdown.
-            && let Ok(p_rm) = unsafe { read_resource_manager(&bridge) }
-        {
-            // SAFETY: Clean teardown of Simoder-owned `DatabasePackedFile`.
-            unsafe {
-                unregister_and_release_db(&bridge, p_rm, state.db_ptr);
-            }
-        }
+        // SAFETY: The pointer is used only after the manager's current vtable has been checked.
+        let Ok(p_rm) = (unsafe { read_resource_manager(&bridge) }) else { return; };
+        let mut state = MOUNTED_STATE.lock();
+        let _ = retire_mount(&mut state, |db_ptr| {
+            // SAFETY: Only the tracked active mount is passed to the verified manager.
+            unsafe { unregister_and_release_db(&bridge, p_rm, db_ptr) }
+        });
     }
 }
 

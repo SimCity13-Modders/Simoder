@@ -8,7 +8,8 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -28,8 +29,19 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_APP_SIMODER_SYNC: u32 = 0x8313;
 const HTCLIENT: isize = 1;
 const HTCAPTION: isize = 2;
+const VK_LBUTTON: i32 = 0x01;
+const VK_RBUTTON: i32 = 0x02;
+const SM_SWAPBUTTON: i32 = 23;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
 const SIMODER_UI_TIMER_ID: usize = 0x534D_0001;
 const UI_SYNC_INTERVAL_MS: u32 = 250;
+/// `DWMWINDOWATTRIBUTE::DWMWA_WINDOW_CORNER_PREFERENCE` from Windows 11 `dwmapi.h`.
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+/// `DWM_WINDOW_CORNER_PREFERENCE::DWMWCP_DEFAULT` (0) and `DWMWCP_DONOTROUND` (1).
+const DWMWCP_DEFAULT: u32 = 0;
+const DWMWCP_DONOTROUND: u32 = 1;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -38,6 +50,13 @@ struct Rect {
     top: i32,
     right: i32,
     bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Point {
+    x: i32,
+    y: i32,
 }
 
 type EnumWindowsProc = unsafe extern "system" fn(hwnd: Hwnd, lparam: isize) -> i32;
@@ -53,6 +72,16 @@ unsafe extern "system" {
     fn SetLastError(err: u32);
 }
 
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: Hwnd,
+        dw_attribute: u32,
+        pv_attribute: *const c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn EnumWindows(lp_enum_func: EnumWindowsProc, lparam: isize) -> i32;
@@ -62,6 +91,18 @@ unsafe extern "system" {
     fn IsWindowVisible(hwnd: Hwnd) -> i32;
     fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
     fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
+    fn GetCursorPos(lp_point: *mut Point) -> i32;
+    fn SetWindowPos(
+        hwnd: Hwnd,
+        hwnd_insert_after: Hwnd,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn GetSystemMetrics(n_index: i32) -> i32;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> i32;
     fn CallWindowProcW(
@@ -130,6 +171,50 @@ fn rect_contains(rect: [f32; 4], pos: [f32; 2]) -> bool {
 }
 static UI_TICK_CALLBACK: OnceLock<Mutex<Option<UiTickCallback>>> = OnceLock::new();
 static PENDING_JS_EVALS: OnceLock<Mutex<VecDeque<PendingJsEval>>> = OnceLock::new();
+static PENDING_MOD_ACTIONS: Mutex<VecDeque<PendingModAction>> = Mutex::new(VecDeque::new());
+
+struct PendingModAction {
+    id: String,
+    enabled: bool,
+    state: Arc<AtomicU8>,
+    reply: SyncSender<Result<(), String>>,
+}
+
+/// Dispatch a host mod toggle to the game thread, canceling it if it has not started on timeout.
+pub(crate) fn set_mod_enabled_on_game_thread(id: &str, enabled: bool) -> Result<(), String> {
+    if DISPATCH_CLOSED.load(Ordering::Acquire) || CURRENT_HWND.load(Ordering::Acquire) == 0 {
+        return Err("game window dispatch is not ready".into());
+    }
+    // SAFETY: `GetCurrentThreadId` has no preconditions and is safe to call from any thread.
+    if unsafe { GetCurrentThreadId() } == CURRENT_TID.load(Ordering::Acquire) {
+        return crate::win32_ui_sync::set_mod_enabled_from_host(id, enabled);
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let state = Arc::new(AtomicU8::new(0));
+    {
+        let mut queue = PENDING_MOD_ACTIONS.lock();
+        if DISPATCH_CLOSED.load(Ordering::Acquire) || queue.len() >= 32 {
+            return Err("game window dispatch is closed or busy".into());
+        }
+        queue.push_back(PendingModAction { id: id.into(), enabled, state: Arc::clone(&state), reply: tx });
+    }
+    wake_ui_dispatch();
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(result) => result,
+        Err(_) if state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() => Err("mod action timed out before execution".into()),
+        Err(_) => Err("mod action timed out after starting; outcome is unknown".into()),
+    }
+}
+
+fn drain_mod_actions() {
+    loop {
+        let Some(action) = PENDING_MOD_ACTIONS.lock().pop_front() else { break; };
+        if action.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let result = crate::win32_ui_sync::set_mod_enabled_from_host(&action.id, action.enabled);
+            let _ = action.reply.send(result);
+        }
+    }
+}
 
 struct PendingJsEval {
     script: String,
@@ -252,6 +337,7 @@ unsafe extern "system" fn router_wndproc(
         } else if msg == WM_APP_SIMODER_SYNC || (msg == WM_TIMER && wparam == SIMODER_UI_TIMER_ID) {
             LAST_TICK_MS.store(crate::win32_console::unix_time_ms(), Ordering::Release);
             drain_pending_js_evals(hwnd_val);
+            drain_mod_actions();
             if let Some(cb) = *callback_slot().lock() {
                 cb(hwnd_val);
             }
@@ -407,12 +493,45 @@ pub fn configure_ui_tick(callback: UiTickCallback) {
     *callback_slot().lock() = Some(callback);
 }
 
+/// Return `true` when `class_name` belongs to an auxiliary/console/WebView2 window
+/// rather than the primary `SimCity.exe` game window.
+pub(crate) fn is_excluded_auxiliary_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "ConsoleWindowClass"
+            | "PseudoConsoleWindow"
+            | "CASCADIA_HOSTING_WINDOW_CLASS"
+            | "Window Class"
+            | "SimoderCrashReportWindow"
+            | "Chrome_WidgetWin_0"
+            | "Chrome_WidgetWin_1"
+    ) || class_name.starts_with("tao")
+        || class_name.starts_with("Wry")
+}
+
+/// Return `true` when a window's owning Win32 thread ID (`window_tid`) may host the
+/// primary `SimCity.exe` `EAWebKit` view.
+pub(crate) fn is_candidate_game_window_thread(
+    window_tid: u32,
+    expected_eawebkit_tid: Option<u32>,
+    is_app_win_tid: bool,
+) -> bool {
+    if window_tid == 0 || is_app_win_tid {
+        return false;
+    }
+    match expected_eawebkit_tid {
+        Some(expected) => window_tid == expected,
+        None => true,
+    }
+}
+
 /// Locate the primary visible top-level window belonging to the current process,
-/// excluding any attached console window (`GetConsoleWindow` / `ConsoleWindowClass`).
+/// excluding any attached console, crash-report, or standalone `AppWindow` (`tao`/`wry`).
 pub fn find_primary_game_window() -> Option<usize> {
     struct Search {
         pid: u32,
         console_hwnd: usize,
+        expected_tid: Option<u32>,
         best_hwnd: usize,
         best_area: i64,
     }
@@ -426,7 +545,14 @@ pub fn find_primary_game_window() -> Option<usize> {
         let mut pid: u32 = 0;
         // SAFETY: Valid `HWND` from `EnumWindows`.
         let tid = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        if tid == 0 || pid != search.pid {
+        if tid == 0
+            || pid != search.pid
+            || !is_candidate_game_window_thread(
+                tid,
+                search.expected_tid,
+                crate::app_windows::is_app_window_thread(tid),
+            )
+        {
             return 1;
         }
         // SAFETY: Check visibility & area.
@@ -439,10 +565,7 @@ pub fn find_primary_game_window() -> Option<usize> {
             unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
         if class_len > 0 {
             let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-            if matches!(
-                class_name.as_str(),
-                "ConsoleWindowClass" | "PseudoConsoleWindow" | "CASCADIA_HOSTING_WINDOW_CLASS"
-            ) {
+            if is_excluded_auxiliary_window_class(&class_name) {
                 return 1;
             }
         }
@@ -466,6 +589,7 @@ pub fn find_primary_game_window() -> Option<usize> {
     let mut search = Search {
         pid,
         console_hwnd,
+        expected_tid: crate::eawebkit_bridge::eawebkit_owning_thread_id(),
         best_hwnd: 0,
         best_area: 0,
     };
@@ -529,7 +653,14 @@ pub fn bind_game_window(hwnd_val: usize) -> bool {
         }
         let mut pid: u32 = 0;
         let tid = GetWindowThreadProcessId(hwnd, &mut pid);
-        if tid == 0 || pid != GetCurrentProcessId() {
+        if tid == 0
+            || pid != GetCurrentProcessId()
+            || !is_candidate_game_window_thread(
+                tid,
+                crate::eawebkit_bridge::eawebkit_owning_thread_id(),
+                crate::app_windows::is_app_window_thread(tid),
+            )
+        {
             return false;
         }
         if SetPropW(hwnd, prop_name().as_ptr(), hwnd as Handle) == 0 {
@@ -607,6 +738,9 @@ pub fn shutdown_window_dispatch() {
     DISPATCH_CLOSED.store(true, Ordering::Release);
     MODAL_OVERLAY_ACTIVE.store(false, Ordering::Release);
     *callback_slot().lock() = None;
+    for action in PENDING_MOD_ACTIONS.lock().drain(..) {
+        let _ = action.reply.send(Err("window dispatch shutting down".into()));
+    }
     {
         let mut queue = pending_js_evals().lock();
         while let Some(req) = queue.pop_front() {
@@ -632,7 +766,114 @@ pub fn shutdown_window_dispatch() {
     }
 }
 
+/// Disable or restore Windows 11 DWM rounded corners on a live `HWND` (harmless no-op on older Windows).
+pub(crate) fn set_window_sharp_corners(hwnd: usize, sharp: bool) {
+    if hwnd == 0 {
+        return;
+    }
+    let raw = hwnd as Hwnd;
+    let pref = if sharp { DWMWCP_DONOTROUND } else { DWMWCP_DEFAULT };
+    // SAFETY: `raw` is verified to be a live window via `IsWindow` before passing a valid 4-byte `u32` attribute.
+    unsafe {
+        if IsWindow(raw) != 0 {
+            let _ = DwmSetWindowAttribute(
+                raw,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const pref).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+/// Return whether the physical primary mouse button is currently pressed.
+pub(crate) fn is_primary_mouse_button_down() -> bool {
+    // SAFETY: `GetSystemMetrics` and `GetAsyncKeyState` are pure Win32 queries with no pointer arguments.
+    unsafe {
+        let vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
+    }
+}
+
+/// Return the current cursor position in screen coordinates.
+pub(crate) fn query_cursor_screen_pos() -> Option<(i32, i32)> {
+    let mut pt = Point::default();
+    // SAFETY: `pt` is a valid stack-allocated `POINT` struct.
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
+}
+
+/// Return the outer `(left, top)` screen position of a live `HWND`.
+pub(crate) fn query_window_outer_pos(hwnd_val: usize) -> Option<(i32, i32)> {
+    if hwnd_val == 0 {
+        return None;
+    }
+    let raw = hwnd_val as Hwnd;
+    let mut rect = Rect::default();
+    // SAFETY: `raw` is verified to be a live window via `IsWindow` before querying `GetWindowRect`.
+    unsafe {
+        if IsWindow(raw) != 0 && GetWindowRect(raw, &mut rect) != 0 {
+            Some((rect.left, rect.top))
+        } else {
+            None
+        }
+    }
+}
+
+/// Relocate a live `HWND` to `(x, y)` in screen coordinates without resizing or changing Z-order.
+pub(crate) fn move_window_outer_pos(hwnd_val: usize, x: i32, y: i32) {
+    if hwnd_val == 0 {
+        return;
+    }
+    let raw = hwnd_val as Hwnd;
+    // SAFETY: `raw` is verified to be a live window via `IsWindow` before `SetWindowPos`.
+    unsafe {
+        if IsWindow(raw) != 0 {
+            let _ = SetWindowPos(
+                raw,
+                null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 /// Return true when no `router_wndproc` frame is currently executing.
 pub fn is_window_dispatch_drained() -> bool {
     ACTIVE_CALLS.load(Ordering::Acquire) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_app_window_and_wrong_thread_candidates() {
+        assert!(!is_candidate_game_window_thread(9904, Some(28760), false));
+        assert!(!is_candidate_game_window_thread(9904, None, true));
+        assert!(!is_candidate_game_window_thread(0, None, false));
+        assert!(is_candidate_game_window_thread(28760, Some(28760), false));
+        assert!(is_candidate_game_window_thread(28760, None, false));
+    }
+
+    #[test]
+    fn excludes_console_tao_and_webview_auxiliary_classes() {
+        assert!(is_excluded_auxiliary_window_class("ConsoleWindowClass"));
+        assert!(is_excluded_auxiliary_window_class("Window Class"));
+        assert!(is_excluded_auxiliary_window_class("tao-window-123"));
+        assert!(is_excluded_auxiliary_window_class("WryHost"));
+        assert!(is_excluded_auxiliary_window_class("Chrome_WidgetWin_0"));
+        assert!(!is_excluded_auxiliary_window_class("SimCityAppWindow"));
+    }
 }
