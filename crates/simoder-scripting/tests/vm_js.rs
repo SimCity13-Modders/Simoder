@@ -7,7 +7,7 @@ use simoder_scripting::{
     ScriptModuleSource, ScriptVm,
 };
 
-use common::{MockPropHost, js_def, mod_id, sample_tgi};
+use common::{MockPropHost, RecordingTickSink, js_def, mod_id, sample_tgi};
 
 #[test]
 fn js_vm_lifecycle_isolation_and_frozen_host_api() {
@@ -219,4 +219,79 @@ fn js_vm_enforces_memory_cap_stack_limit_and_interrupt_budget() {
         matches!(err, ScriptError::BudgetExceeded { budget_ms: 1, .. }),
         "expected BudgetExceeded, got {err:?}"
     );
+}
+
+#[test]
+fn js_delayed_calls_fire_cancel_and_retire_on_reload() {
+    use std::time::{Duration, Instant};
+    use simoder_scripting::{FaultPolicy, ScriptScheduler, SimulationClockSample};
+
+    let scheduler = ScriptScheduler::new(FaultPolicy::Regular);
+    let def = js_def(
+        "author.js-delayed",
+        r#"
+        module.exports = {
+            onEnable() {
+                simoder.delayedCalls.add("fire-me", 0.01, () => {
+                    simoder.log("delayed-fired");
+                });
+                simoder.delayedCalls.add("cancel-me", 0.01, () => {
+                    simoder.log("should-not-fire");
+                });
+                simoder.delayedCalls.remove("cancel-me");
+            }
+        };
+        "#,
+        vec![],
+    );
+    let gen1 = scheduler.stage_script(&def, PropHostAccess::Detached).unwrap();
+    scheduler.commit_staged(&gen1).unwrap();
+
+    let mut sink = RecordingTickSink::new();
+    let report = scheduler.tick_cycle(
+        Instant::now() + Duration::from_millis(50),
+        SimulationClockSample::NoCity,
+        &mut sink,
+    );
+    assert_eq!(report.dispatched_delayed_calls, 1);
+    assert!(report.faulted_mods.is_empty(), "unexpected faults: {:?}", report.faulted_mods);
+    assert!(
+        sink.logs.iter().any(|(_, line)| line == "delayed-fired"),
+        "expected delayed-fired log, got: {:?}",
+        sink.logs
+    );
+    assert!(
+        !sink.logs.iter().any(|(_, line)| line == "should-not-fire"),
+        "cancelled delayed call must not fire"
+    );
+
+    // Scheduling a delayed call and hot-reloading before it fires must retire the old timer.
+    let def2 = js_def(
+        "author.js-delayed",
+        r#"
+        module.exports = {
+            onEnable() {
+                simoder.delayedCalls.add("stale-timer", 0.01, () => {
+                    simoder.log("stale-fired");
+                });
+            }
+        };
+        "#,
+        vec![],
+    );
+    let gen2 = scheduler.stage_script(&def2, PropHostAccess::Detached).unwrap();
+    scheduler.commit_staged(&gen2).unwrap();
+
+    let def3 = js_def("author.js-delayed", r#"module.exports = {};"#, vec![]);
+    let gen3 = scheduler.stage_script(&def3, PropHostAccess::Detached).unwrap();
+    scheduler.commit_staged(&gen3).unwrap();
+
+    let mut sink2 = RecordingTickSink::new();
+    let report2 = scheduler.tick_cycle(
+        Instant::now() + Duration::from_millis(50),
+        SimulationClockSample::NoCity,
+        &mut sink2,
+    );
+    assert_eq!(report2.dispatched_delayed_calls, 0);
+    assert!(sink2.logs.is_empty());
 }

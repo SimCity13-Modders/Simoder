@@ -13,12 +13,14 @@ use crate::delayed_calls::{
     DelayedCallQueue, DelayedCallScheduleRequest, DueDelayedCall, SimulationClockSample,
 };
 use crate::events::{EventBus, EventEmitOutcome, EventHandler, EventKey, EventSchema, EventSubscriptionId};
-use crate::hooks::{HookPolicyRegistry, HookValue};
+use crate::hooks::{HookPolicyRegistry, HookValue, InvocationFrameStack};
+use crate::interfaces::InterfaceRegistry;
 use crate::types::{
     FaultPolicy, ModIdentity, PropHostAccess, ScriptDefinition, ScriptError, ScriptPatchCommand,
     ScriptStatusSnapshot, VmGeneration,
 };
-use crate::vm::{AggregateMemoryPool, ScriptVm};
+use crate::vm::cross_vm::ProxyArena;
+use crate::vm::{AggregateMemoryPool, DelayedCallCommand, ExternalCrossModBridge, ScriptVm};
 
 /// Host sink receiving logs, PROP mutation batches, and mature delayed callbacks from [`ScriptScheduler::tick_cycle`].
 pub trait SchedulerTickSink {
@@ -69,17 +71,22 @@ pub struct TickCycleReport {
     pub dispatched_delayed_calls: usize,
 }
 
-struct SchedulerState {
-    active_vms: BTreeMap<String, ScriptVm>,
-    staged_vms: BTreeMap<String, ScriptVm>,
-    active_generations: BTreeMap<String, VmGeneration>,
-    turn_order: VecDeque<String>,
-    delayed_calls: DelayedCallQueue,
-    events: EventBus,
-    hooks: HookPolicyRegistry,
-    fault_policy: FaultPolicy,
-    load_order: Vec<String>,
-    shutting_down: bool,
+pub(crate) struct SchedulerState {
+    pub(crate) active_vms: BTreeMap<String, ScriptVm>,
+    pub(crate) staged_vms: BTreeMap<String, ScriptVm>,
+    pub(crate) active_generations: BTreeMap<String, VmGeneration>,
+    pub(crate) staged_generations: BTreeMap<String, VmGeneration>,
+    pub(crate) turn_order: VecDeque<String>,
+    pub(crate) delayed_calls: DelayedCallQueue,
+    pub(crate) events: EventBus,
+    pub(crate) interfaces: InterfaceRegistry,
+    pub(crate) arena: ProxyArena,
+    pub(crate) frames: InvocationFrameStack,
+    pub(crate) hooks: HookPolicyRegistry,
+    pub(crate) fault_policy: FaultPolicy,
+    pub(crate) load_order: Vec<String>,
+    pub(crate) external_cross_mod: Option<Arc<dyn ExternalCrossModBridge>>,
+    pub(crate) shutting_down: bool,
 }
 
 /// Multi-runtime scheduler managing up to [`MAX_VM_SLOTS`] Luau and JavaScript mod VMs under
@@ -87,7 +94,7 @@ struct SchedulerState {
 pub struct ScriptScheduler {
     pool: Arc<AggregateMemoryPool>,
     next_generation: AtomicU64,
-    state: Mutex<SchedulerState>,
+    state: Arc<Mutex<SchedulerState>>,
 }
 
 impl ScriptScheduler {
@@ -96,19 +103,29 @@ impl ScriptScheduler {
         Self {
             pool: AggregateMemoryPool::new(),
             next_generation: AtomicU64::new(1),
-            state: Mutex::new(SchedulerState {
+            state: Arc::new(Mutex::new(SchedulerState {
                 active_vms: BTreeMap::new(),
                 staged_vms: BTreeMap::new(),
                 active_generations: BTreeMap::new(),
+                staged_generations: BTreeMap::new(),
                 turn_order: VecDeque::new(),
                 delayed_calls: DelayedCallQueue::new(),
                 events: EventBus::new(),
+                interfaces: InterfaceRegistry::new(),
+                arena: ProxyArena::default(),
+                frames: InvocationFrameStack::default(),
                 hooks: HookPolicyRegistry::default(),
                 fault_policy,
                 load_order: Vec::new(),
+                external_cross_mod: None,
                 shutting_down: false,
-            }),
+            })),
         }
+    }
+
+    /// Attach an optional external cross-mod bridge (such as `Simoder-Base` Luau host).
+    pub fn set_external_cross_mod_bridge(&self, bridge: Option<Arc<dyn ExternalCrossModBridge>>) {
+        self.state.lock().external_cross_mod = bridge;
     }
 
     fn allocate_generation(&self) -> Result<VmGeneration, ScriptError> {
@@ -164,15 +181,38 @@ impl ScriptScheduler {
         }
 
         let identity = ModIdentity::new(&definition.mod_id, self.allocate_generation()?)?;
-        let vm = ScriptVm::spawn(identity.clone(), definition, host_access, &self.pool)?;
+        self.state
+            .lock()
+            .staged_generations
+            .insert(identity.mod_id.clone(), identity.generation);
+        let cross_mod = crate::scheduler_cross_mod::new_cross_mod_host(Arc::clone(&self.state));
+        let vm = match ScriptVm::spawn_with_cross_mod(
+            identity.clone(),
+            definition,
+            host_access,
+            &self.pool,
+            Some(cross_mod),
+        ) {
+            Ok(vm) => vm,
+            Err(err) => {
+                let mut state = self.state.lock();
+                state.staged_generations.remove(&identity.mod_id);
+                retire_generation_metadata(&mut state, &identity);
+                return Err(err);
+            }
+        };
 
         let mut state = self.state.lock();
         if state.shutting_down {
+            state.staged_generations.remove(&identity.mod_id);
+            retire_generation_metadata(&mut state, &identity);
             return Err(ScriptError::RuntimeClosed("scheduler shut down while staging".into()));
         }
         if state.active_vms.len() + state.staged_vms.len() >= MAX_VM_SLOTS
             || state.staged_vms.contains_key(&definition.mod_id)
         {
+            state.staged_generations.remove(&identity.mod_id);
+            retire_generation_metadata(&mut state, &identity);
             return Err(ScriptError::SchedulerError(format!(
                 "slot conflict staging candidate for '{}'",
                 definition.mod_id
@@ -195,6 +235,8 @@ impl ScriptScheduler {
                     identity.mod_id, identity.generation
                 )));
             }
+            state.staged_generations.remove(&identity.mod_id);
+            retire_generation_metadata(&mut state, identity);
             state.staged_vms.remove(&identity.mod_id)
         };
         drop(removed);
@@ -240,14 +282,32 @@ impl ScriptScheduler {
             }
             let staged_vm = state.staged_vms.remove(&identity.mod_id)
                 .expect("staged candidate under the same lock");
+            state.staged_generations.remove(&identity.mod_id);
             let patch_commands = staged_vm.take_patch_commands();
             validate(&patch_commands)?;
             // Commit before retiring the live VM while publication remains serialized.
             staged_vm.commit()?;
             let startup_logs = staged_vm.drain_logs();
+            let startup_delayed = staged_vm.take_delayed_call_commands();
             let prior = state.active_vms.insert(identity.mod_id.clone(), staged_vm);
             if let Some(ref old) = prior {
                 retire_generation_metadata(&mut state, old.identity());
+            }
+            state
+                .active_generations
+                .insert(identity.mod_id.clone(), identity.generation);
+            if !startup_delayed.is_empty() {
+                let now_real = Instant::now();
+                if let Err(err) = apply_delayed_call_commands(
+                    &mut state.delayed_calls,
+                    identity,
+                    now_real,
+                    SimulationClockSample::NoCity,
+                    startup_delayed,
+                ) && let Some(vm) = state.active_vms.get(&identity.mod_id)
+                {
+                    vm.fail(&format!("DelayedCall failed: {err}"));
+                }
             }
             state.active_generations.insert(identity.mod_id.clone(), identity.generation);
             state.hooks.activate_generation(identity);
@@ -359,6 +419,67 @@ impl ScriptScheduler {
         for due in due_calls {
             let owner_id = due.owner.clone();
             report.dispatched_delayed_calls += 1;
+            let maybe_vm = {
+                let mut state = self.state.lock();
+                if state.shutting_down {
+                    None
+                } else {
+                    match state.active_vms.get(&owner_id.mod_id) {
+                        Some(vm) if vm.identity() == &owner_id && vm.is_running() => {
+                            state.active_vms.remove(&owner_id.mod_id)
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            if let Some(mut vm) = maybe_vm {
+                let call_res = vm.call_delayed(&due.call_id);
+                let mut delayed_err: Option<String> = call_res.err().map(|e| e.to_string());
+                if delayed_err.is_none() {
+                    let cmds = vm.take_patch_commands();
+                    if !cmds.is_empty()
+                        && let Err(err_msg) = sink.on_patch_commands(&owner_id, cmds)
+                    {
+                        let diag = format!("PROP transaction rejected: {err_msg}");
+                        vm.fail(&diag);
+                        delayed_err = Some(diag);
+                    }
+                }
+                let delayed_cmds = if delayed_err.is_none() {
+                    vm.take_delayed_call_commands()
+                } else {
+                    Vec::new()
+                };
+                for line in vm.drain_logs() {
+                    sink.on_log(&owner_id, &line);
+                }
+                {
+                    let mut state = self.state.lock();
+                    if state.shutting_down || state.active_generations.get(&owner_id.mod_id) != Some(&owner_id.generation) {
+                        drop(state);
+                        let _ = retire_active_vm(vm);
+                    } else {
+                        if !delayed_cmds.is_empty()
+                            && let Err(err) = apply_delayed_call_commands(
+                                &mut state.delayed_calls,
+                                &owner_id,
+                                now_real,
+                                sim_sample,
+                                delayed_cmds,
+                            )
+                        {
+                            let diag = format!("DelayedCall failed: {err}");
+                            vm.fail(&diag);
+                            delayed_err = Some(diag);
+                        }
+                        state.active_vms.insert(owner_id.mod_id.clone(), vm);
+                    }
+                }
+                if let Some(err) = delayed_err {
+                    report.faulted_mods.push((owner_id, err));
+                    continue;
+                }
+            }
             if let Err(msg) = sink.on_delayed_call(due) {
                 let state = self.state.lock();
                 if let Some(vm) = state.active_vms.get(&owner_id.mod_id)
@@ -390,6 +511,7 @@ impl ScriptScheduler {
 
             let Some(mut vm) = maybe_vm else { continue };
             let identity = vm.identity().clone();
+            let mut delayed_cmds = Vec::new();
             if vm.is_running() {
                 report.ticked_mods.push(identity.clone());
                 if let Err(err) = vm.tick(-1.0) {
@@ -402,6 +524,8 @@ impl ScriptScheduler {
                         let diag = format!("PROP transaction rejected: {err_msg}");
                         vm.fail(&diag);
                         report.faulted_mods.push((identity.clone(), diag));
+                    } else {
+                        delayed_cmds = vm.take_delayed_call_commands();
                     }
                 }
             }
@@ -414,6 +538,19 @@ impl ScriptScheduler {
                 drop(state);
                 let _ = retire_active_vm(vm);
             } else {
+                if !delayed_cmds.is_empty()
+                    && let Err(err) = apply_delayed_call_commands(
+                        &mut state.delayed_calls,
+                        &identity,
+                        now_real,
+                        sim_sample,
+                        delayed_cmds,
+                    )
+                {
+                    let diag = format!("DelayedCall failed: {err}");
+                    vm.fail(&diag);
+                    report.faulted_mods.push((identity.clone(), diag));
+                }
                 state.active_vms.insert(identity.mod_id.clone(), vm);
             }
         }
@@ -462,6 +599,43 @@ impl ScriptScheduler {
     }
 }
 
+fn apply_delayed_call_commands(
+    queue: &mut DelayedCallQueue,
+    owner: &ModIdentity,
+    now_real: Instant,
+    sim_sample: SimulationClockSample,
+    commands: Vec<DelayedCallCommand>,
+) -> Result<(), ScriptError> {
+    for cmd in commands {
+        match cmd {
+            DelayedCallCommand::Schedule {
+                call_id,
+                delay_seconds,
+                clock,
+                on_no_city,
+                payload,
+            } => {
+                queue.schedule(
+                    now_real,
+                    sim_sample,
+                    DelayedCallScheduleRequest {
+                        owner: owner.clone(),
+                        call_id,
+                        delay_seconds,
+                        clock,
+                        on_no_city,
+                        payload,
+                    },
+                )?;
+            }
+            DelayedCallCommand::Cancel { call_id } => {
+                queue.cancel(owner, &call_id);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ensure_active_gen(
     active: &BTreeMap<String, VmGeneration>,
     identity: &ModIdentity,
@@ -476,7 +650,7 @@ fn ensure_active_gen(
     }
 }
 
-fn retire_active_vm(mut vm: ScriptVm) -> StopOutcome {
+pub(crate) fn retire_active_vm(mut vm: ScriptVm) -> StopOutcome {
     let disable_error = vm.stop();
     let identity = vm.identity().clone();
     let final_logs = vm.drain_logs();
@@ -488,11 +662,13 @@ fn retire_active_vm(mut vm: ScriptVm) -> StopOutcome {
     }
 }
 
-fn retire_generation_metadata(state: &mut SchedulerState, identity: &ModIdentity) {
+pub(crate) fn retire_generation_metadata(state: &mut SchedulerState, identity: &ModIdentity) {
     if state.active_generations.get(&identity.mod_id) == Some(&identity.generation) {
         state.active_generations.remove(&identity.mod_id);
     }
     state.hooks.retire_generation(identity);
     state.events.retire_generation(identity);
+    state.interfaces.retire_generation(identity);
+    state.arena.retire_generation(identity);
     state.delayed_calls.retire_generation(identity);
 }

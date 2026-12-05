@@ -128,8 +128,25 @@ automatic remapping of runtime traceback lines to TypeScript is not implemented.
 
 ## Verification and remaining integration boundary
 
-Automated tests cover compilation, cache handling and script lifecycle using
-synthetic fixtures. Actual in-game loading and reload must be verified separately.
+## Cross-mod collaboration (`simoder.events`, `simoder.interfaces`, `simoder.proxy`)
+
+Mods written in Luau, JavaScript, TypeScript, TSX, and JSX can collaborate without
+importing files from another mod's directory:
+
+- `simoder.events`: `register(name, { version?, description?, expectsReturn? })`,
+  `subscribe(ownerModId, name, fn)`, `unsubscribe(token)`, and `emit(name, payload?)`.
+- `simoder.interfaces`: `register(name, version, methodsObj)`,
+  `has(ownerModId, name, minVersion?)`, and `get(ownerModId, name, minVersion?)`.
+  Calls are synchronous, share the active `InvocationFrameStack` time budget and
+  re-entry depth limit, and retire automatically when the owning mod hot-reloads or disables.
+- `simoder.proxy(obj)`: allocates a host-owned mutable proxy node in `ProxyArena`
+  that can be read and mutated across Luau and QuickJS VM boundaries while preserving
+  generation safety.
+- `simoder.delayedCalls`: `add(id, delaySeconds, fn, { clock?, onNoCity? })` and
+  `remove(id)` schedule scheduler-owned timers retired automatically on HotReload.
+
+Automated tests cover compilation, cache handling, cross-mod collaboration, and script
+lifecycle using synthetic fixtures. Actual in-game loading and reload must be verified separately.
 
 The six Project Agua resources compile into `mods/cache` and pass payload hash
 validation. This confirms source compilation and preservation of their native

@@ -464,6 +464,12 @@ impl InvocationFrameStack {
         self.frames.len()
     }
 
+    /// Return remaining milliseconds before the active chain deadline, if any.
+    pub fn remaining_ms(&self) -> Option<u64> {
+        self.chain_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_millis() as u64)
+    }
+
     /// Return the active outermost chain deadline if currently dispatching.
     pub const fn chain_deadline(&self) -> Option<Instant> {
         self.chain_deadline

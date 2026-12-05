@@ -9,6 +9,8 @@ use rquickjs::function::Constructor;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, Value};
 
 use crate::config::SCRIPT_API_VERSION;
+use crate::delayed_calls::{DelayClock, DelayedCallPolicyOnNoCity};
+use crate::hooks::HookValue;
 use crate::types::{PropCommandAction, ScriptDefinition, ScriptError};
 use crate::vm::{
     BudgetGuard, ExecutionBudgetTracker, HostBridge, PropertyKey, validate_finite_f32,
@@ -17,10 +19,11 @@ use crate::vm::{
 
 const BAG_LIFECYCLE: &str = "__simoder_lifecycle";
 const BAG_CACHE: &str = "__simoder_module_cache";
+const BAG_DELAYED_CALLS: &str = "__simoder_delayed_calls";
 
-type LastHostError = Arc<Mutex<Option<(String, ScriptError)>>>;
+pub(super) type LastHostError = Arc<Mutex<Option<(String, ScriptError)>>>;
 
-trait JsResultExt<T> {
+pub(super) trait JsResultExt<T> {
     fn map_js(self, ctx: &Ctx<'_>, host_err: &LastHostError) -> Result<T, ScriptError>;
 }
 
@@ -38,6 +41,7 @@ pub(crate) struct JsBackend {
     has_on_disable: bool,
     interrupted: Arc<AtomicBool>,
     last_host_error: LastHostError,
+    bridge: Arc<HostBridge>,
 }
 
 impl JsBackend {
@@ -69,7 +73,13 @@ impl JsBackend {
         context.with(|ctx| -> Result<(), ScriptError> {
             let bag = Object::new(ctx.clone()).map_js(&ctx, &last_host_error)?;
             let cache = Object::new_proto(ctx.clone(), None).map_js(&ctx, &last_host_error)?;
+            let delayed = Object::new_proto(ctx.clone(), None).map_js(&ctx, &last_host_error)?;
+            let events = Object::new_proto(ctx.clone(), None).map_js(&ctx, &last_host_error)?;
+            let interfaces = Object::new_proto(ctx.clone(), None).map_js(&ctx, &last_host_error)?;
             bag.set(BAG_CACHE, cache).map_js(&ctx, &last_host_error)?;
+            bag.set(BAG_DELAYED_CALLS, delayed).map_js(&ctx, &last_host_error)?;
+            bag.set(super::js_cross_mod::BAG_EVENT_HANDLERS, events).map_js(&ctx, &last_host_error)?;
+            bag.set(super::js_cross_mod::BAG_INTERFACE_HANDLERS, interfaces).map_js(&ctx, &last_host_error)?;
             ctx.store_userdata(bag)
                 .map_err(|_| ScriptError::SchedulerError("failed to bind QuickJS userdata".into()))?;
 
@@ -111,6 +121,7 @@ impl JsBackend {
             has_on_disable,
             interrupted,
             last_host_error,
+            bridge: Arc::clone(bridge),
         };
         if has_enable {
             let guard = budget.arm(definition.limits.budget_ms);
@@ -133,6 +144,118 @@ impl JsBackend {
             return Ok(());
         }
         self.call_lifecycle("onDisable", (), guard)
+    }
+
+    pub(crate) fn call_delayed(&self, call_id: &str, guard: &BudgetGuard<'_>) -> Result<bool, ScriptError> {
+        self.interrupted.store(false, Ordering::Release);
+        *self.last_host_error.lock() = None;
+        self.context.with(|ctx| {
+            let Some(bag) = ctx.userdata::<Object>() else {
+                return Err(ScriptError::RuntimeClosed("JS runtime userdata already released".into()));
+            };
+            let delayed: Object = bag.get(BAG_DELAYED_CALLS).map_js(&ctx, &self.last_host_error)?;
+            drop(bag);
+            if delayed.contains_key(call_id).map_js(&ctx, &self.last_host_error)? {
+                let val: Value = delayed.get(call_id).map_js(&ctx, &self.last_host_error)?;
+                delayed.remove(call_id).map_js(&ctx, &self.last_host_error)?;
+                if let Some(func) = val.into_function() {
+                    return match func.call::<_, Value>(()) {
+                        Ok(_) => {
+                            *self.last_host_error.lock() = None;
+                            Ok(true)
+                        }
+                        Err(err) => Err(finish_js_error(&ctx, err, guard, &self.interrupted, &self.last_host_error)),
+                    };
+                }
+            }
+            if let Some(func) = get_lifecycle_fn(&ctx, "onDelayedCall", &self.last_host_error)? {
+                return match func.call::<_, Value>((call_id,)) {
+                    Ok(_) => {
+                        *self.last_host_error.lock() = None;
+                        Ok(true)
+                    }
+                    Err(err) => Err(finish_js_error(&ctx, err, guard, &self.interrupted, &self.last_host_error)),
+                };
+            }
+            Ok(false)
+        })
+    }
+
+    pub(crate) fn call_interface_method(
+        &self,
+        interface_name: &str,
+        method: &str,
+        args: Vec<HookValue>,
+        guard: &BudgetGuard<'_>,
+    ) -> Result<HookValue, ScriptError> {
+        self.interrupted.store(false, Ordering::Release);
+        *self.last_host_error.lock() = None;
+        self.context.with(|ctx| {
+            let Some(bag) = ctx.userdata::<Object>() else {
+                return Err(ScriptError::RuntimeClosed("JS runtime userdata already released".into()));
+            };
+            let ifaces: Object = bag.get(super::js_cross_mod::BAG_INTERFACE_HANDLERS).map_js(&ctx, &self.last_host_error)?;
+            drop(bag);
+            let iface: Object = ifaces.get(interface_name).map_js(&ctx, &self.last_host_error)?;
+            let func_val: Value = iface.get(method).map_js(&ctx, &self.last_host_error)?;
+            let func = func_val.into_function().ok_or_else(|| {
+                ScriptError::InvocationFailed(format!("interface '{interface_name}.{method}' is not a function"))
+            })?;
+            let mut js_args = Vec::with_capacity(args.len());
+            for arg in args {
+                js_args.push(super::js_cross_mod::hook_to_js_value(&ctx, arg, &self.bridge, &self.last_host_error)
+                    .map_js(&ctx, &self.last_host_error)?);
+            }
+            let mut call_args = rquickjs::function::Args::new(ctx.clone(), js_args.len());
+            call_args.push_args(js_args).map_js(&ctx, &self.last_host_error)?;
+            match func.call_arg::<Value>(call_args) {
+                Ok(ret) => {
+                    *self.last_host_error.lock() = None;
+                    super::js_cross_mod::js_to_hook_value(&ctx, ret, &self.last_host_error)
+                        .map_js(&ctx, &self.last_host_error)
+                }
+                Err(err) => Err(finish_js_error(&ctx, err, guard, &self.interrupted, &self.last_host_error)),
+            }
+        })
+    }
+
+    pub(crate) fn call_event_handler(
+        &self,
+        callback_id: &str,
+        payload: HookValue,
+        guard: &BudgetGuard<'_>,
+    ) -> Result<Option<HookValue>, ScriptError> {
+        self.interrupted.store(false, Ordering::Release);
+        *self.last_host_error.lock() = None;
+        self.context.with(|ctx| {
+            let Some(bag) = ctx.userdata::<Object>() else {
+                return Err(ScriptError::RuntimeClosed("JS runtime userdata already released".into()));
+            };
+            let handlers: Object = bag.get(super::js_cross_mod::BAG_EVENT_HANDLERS).map_js(&ctx, &self.last_host_error)?;
+            drop(bag);
+            if !handlers.contains_key(callback_id).map_js(&ctx, &self.last_host_error)? {
+                return Ok(None);
+            }
+            let func_val: Value = handlers.get(callback_id).map_js(&ctx, &self.last_host_error)?;
+            let Some(func) = func_val.into_function() else {
+                return Ok(None);
+            };
+            let js_payload = super::js_cross_mod::hook_to_js_value(&ctx, payload, &self.bridge, &self.last_host_error)
+                .map_js(&ctx, &self.last_host_error)?;
+            match func.call::<_, Value>((js_payload,)) {
+                Ok(ret) => {
+                    *self.last_host_error.lock() = None;
+                    if ret.is_undefined() || ret.is_null() {
+                        Ok(None)
+                    } else {
+                        super::js_cross_mod::js_to_hook_value(&ctx, ret, &self.last_host_error)
+                            .map(Some)
+                            .map_js(&ctx, &self.last_host_error)
+                    }
+                }
+                Err(err) => Err(finish_js_error(&ctx, err, guard, &self.interrupted, &self.last_host_error)),
+            }
+        })
     }
 
     fn call_lifecycle<'js, A>(&self, name: &str, args: A, guard: &BudgetGuard<'_>) -> Result<(), ScriptError>
@@ -222,6 +345,13 @@ fn install_environment<'js>(
         )
         .map_js(ctx, last_err)?;
 
+    let delayed_calls = Object::new(ctx.clone()).map_js(ctx, last_err)?;
+    install_delayed_calls(ctx, &delayed_calls, bridge, last_err)?;
+    freeze_js_object(ctx, &delayed_calls, last_err)?;
+    simoder.prop("delayedCalls", delayed_calls).map_js(ctx, last_err)?;
+
+    super::js_cross_mod::install_cross_mod_apis(ctx, &simoder, bridge, last_err)?;
+
     if !bridge.bootstrap_base {
         let props = Object::new(ctx.clone()).map_js(ctx, last_err)?;
         install_props(ctx, &props, bridge, last_err)?;
@@ -231,6 +361,98 @@ fn install_environment<'js>(
 
     freeze_js_object(ctx, &simoder, last_err)?;
     globals.prop("simoder", simoder).map_js(ctx, last_err)
+}
+
+fn install_delayed_calls<'js>(
+    ctx: &Ctx<'js>,
+    delayed_calls: &Object<'js>,
+    bridge: &Arc<HostBridge>,
+    last_err: &LastHostError,
+) -> Result<(), ScriptError> {
+    let add_b = Arc::clone(bridge);
+    let add_e = Arc::clone(last_err);
+    delayed_calls
+        .prop(
+            "add",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      id: String,
+                      delay_seconds: f64,
+                      callback: Value<'js>,
+                      options: rquickjs::function::Opt<Object<'js>>|
+                      -> rquickjs::Result<()> {
+                    if !callback.is_function() {
+                        return Err(throw_host_error(
+                            &ctx,
+                            ScriptError::DelayedCallError("delayedCalls.add callback must be a function".into()),
+                            &add_e,
+                        ));
+                    }
+                    let mut clock = DelayClock::Real;
+                    let mut on_no_city = DelayedCallPolicyOnNoCity::Pause;
+                    if let Some(opts) = options.0 {
+                        if let Ok(raw_clock) = opts.get::<_, Option<String>>("clock")
+                            && let Some(raw) = raw_clock
+                        {
+                            clock = raw.parse::<DelayClock>().map_err(|_| {
+                                throw_host_error(
+                                    &ctx,
+                                    ScriptError::DelayedCallError(format!("unknown delayed call clock '{raw}'")),
+                                    &add_e,
+                                )
+                            })?;
+                        }
+                        if let Ok(raw_policy) = opts.get::<_, Option<String>>("onNoCity")
+                            && let Some(raw) = raw_policy
+                        {
+                            on_no_city = raw.parse::<DelayedCallPolicyOnNoCity>().map_err(|_| {
+                                throw_host_error(
+                                    &ctx,
+                                    ScriptError::DelayedCallError(format!("unknown onNoCity policy '{raw}'")),
+                                    &add_e,
+                                )
+                            })?;
+                        }
+                    }
+                    add_b
+                        .queue_delayed_call(id.clone(), delay_seconds, clock, on_no_city, HookValue::nil())
+                        .map_err(|e| throw_host_error(&ctx, e, &add_e))?;
+                    let Some(bag) = ctx.userdata::<Object>() else {
+                        return Err(throw_host_error(
+                            &ctx,
+                            ScriptError::RuntimeClosed("JS runtime userdata already released".into()),
+                            &add_e,
+                        ));
+                    };
+                    let map: Object = bag.get(BAG_DELAYED_CALLS)?;
+                    map.set(id, callback)?;
+                    Ok(())
+                },
+            )
+            .map_js(ctx, last_err)?,
+        )
+        .map_js(ctx, last_err)?;
+
+    let rem_b = Arc::clone(bridge);
+    let rem_e = Arc::clone(last_err);
+    delayed_calls
+        .prop(
+            "remove",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: String| -> rquickjs::Result<()> {
+                rem_b
+                    .queue_cancel_delayed_call(id.clone())
+                    .map_err(|e| throw_host_error(&ctx, e, &rem_e))?;
+                if let Some(bag) = ctx.userdata::<Object>()
+                    && let Ok(map) = bag.get::<_, Object>(BAG_DELAYED_CALLS)
+                {
+                    let _ = map.remove(id);
+                }
+                Ok(())
+            })
+            .map_js(ctx, last_err)?,
+        )
+        .map_js(ctx, last_err)
 }
 
 fn install_props<'js>(
@@ -388,7 +610,7 @@ fn get_lifecycle_fn<'js>(
         .ok_or_else(|| ScriptError::InvocationFailed(format!("JS export '{name}' is not a function")))
 }
 
-fn freeze_js_object<'js>(
+pub(super) fn freeze_js_object<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
     last_err: &LastHostError,
@@ -419,7 +641,7 @@ fn parse_prop_key<'js>(
     ))
 }
 
-fn throw_host_error<'js>(
+pub(super) fn throw_host_error<'js>(
     ctx: &Ctx<'js>,
     err: ScriptError,
     last_err: &LastHostError,

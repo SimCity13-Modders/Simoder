@@ -812,6 +812,105 @@ impl BaseRuntimeHost {
             let _ = on_disable.call::<()>(());
         }
     }
+
+    /// Resolve a `Simoder-Base` Luau `api.interfaces` entry for external JS/TS callers.
+    pub fn resolve_luau_interface(
+        &self,
+        target_mod_id: &str,
+        name: &str,
+        min_version: Option<u32>,
+    ) -> Option<simoder_scripting::InterfaceDescriptor> {
+        let lua = self.lua.lock();
+        let exports = lua.globals().get::<Table>("__simoder_base_exports").ok()?;
+        let services = exports.get::<Table>("services").ok()?;
+        let svc = services.get::<Table>("mod-interfaces").ok()?;
+        let get_fn = svc.get::<Function>("get").ok()?;
+        let iface: Option<Table> = get_fn
+            .call((target_mod_id, name, min_version))
+            .ok()?;
+        let iface = iface?;
+        let mut methods = std::collections::BTreeSet::new();
+        for pair in iface.pairs::<String, Value>().flatten() {
+            if matches!(pair.1, Value::Function(_)) {
+                methods.insert(pair.0);
+            }
+        }
+        if methods.is_empty() {
+            return None;
+        }
+        let gen_id = simoder_scripting::VmGeneration::new(1).ok()?;
+        let owner = simoder_scripting::ModIdentity::new(target_mod_id, gen_id).ok()?;
+        Some(simoder_scripting::InterfaceDescriptor {
+            owner,
+            name: name.to_owned(),
+            version: min_version.unwrap_or(1),
+            methods,
+        })
+    }
+
+    /// Synchronously invoke a `Simoder-Base` Luau `api.interfaces` method from JS/TS.
+    pub fn call_luau_interface(
+        &self,
+        target_mod_id: &str,
+        name: &str,
+        method: &str,
+        args: Vec<simoder_scripting::HookValue>,
+    ) -> Result<simoder_scripting::HookValue, simoder_scripting::ScriptError> {
+        use mlua::LuaSerdeExt as _;
+        let lua = self.lua.lock();
+        let exports = lua
+            .globals()
+            .get::<Table>("__simoder_base_exports")
+            .map_err(|e| simoder_scripting::ScriptError::InvocationFailed(e.to_string()))?;
+        let services = exports
+            .get::<Table>("services")
+            .map_err(|e| simoder_scripting::ScriptError::InvocationFailed(e.to_string()))?;
+        let svc = services
+            .get::<Table>("mod-interfaces")
+            .map_err(|e| simoder_scripting::ScriptError::InvocationFailed(e.to_string()))?;
+        let get_fn = svc
+            .get::<Function>("get")
+            .map_err(|e| simoder_scripting::ScriptError::InvocationFailed(e.to_string()))?;
+        let iface: Option<Table> = get_fn
+            .call((target_mod_id, name))
+            .map_err(|e| simoder_scripting::ScriptError::InvocationFailed(e.to_string()))?;
+        let iface = iface.ok_or_else(|| {
+            simoder_scripting::ScriptError::StaleHandle(format!(
+                "Luau interface '{target_mod_id}:{name}' is not registered"
+            ))
+        })?;
+        let func: Function = iface.get(method).map_err(|e| {
+            simoder_scripting::ScriptError::InvocationFailed(format!(
+                "Luau interface '{target_mod_id}:{name}.{method}' not found: {e}"
+            ))
+        })?;
+        let mut mv = mlua::MultiValue::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                simoder_scripting::HookValue::Data(json) => {
+                    let val = lua
+                        .to_value(&json)
+                        .map_err(|e| simoder_scripting::ScriptError::UnsupportedValue(e.to_string()))?;
+                    mv.push_back(val);
+                }
+                simoder_scripting::HookValue::Proxy(_) => {
+                    return Err(simoder_scripting::ScriptError::UnsupportedValue(
+                        "mutable proxies into Simoder-Base Luau interfaces are not supported yet".into(),
+                    ));
+                }
+            }
+        }
+        let ret: Value = func
+            .call(mv)
+            .map_err(|e| simoder_scripting::ScriptError::InvocationFailed(e.to_string()))?;
+        if matches!(ret, Value::Nil) {
+            return Ok(simoder_scripting::HookValue::nil());
+        }
+        let json: serde_json::Value = lua
+            .from_value(ret)
+            .map_err(|e| simoder_scripting::ScriptError::UnsupportedValue(e.to_string()))?;
+        Ok(simoder_scripting::HookValue::Data(json))
+    }
 }
 
 impl Drop for BaseRuntimeHost {

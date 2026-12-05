@@ -86,11 +86,16 @@ impl EventKey {
     }
 }
 
+enum EventSubscriberTarget {
+    Closure(EventHandler),
+    VmCallback(String),
+}
+
 struct EventSubscriber {
     event_key: EventKey,
     seq: u64,
     subscriber: ModIdentity,
-    handler: EventHandler,
+    target: EventSubscriberTarget,
 }
 
 struct RegisteredEvent {
@@ -159,6 +164,25 @@ impl EventBus {
         key: &EventKey,
         handler: EventHandler,
     ) -> Result<EventSubscriptionId, ScriptError> {
+        self.subscribe_target(subscriber, key, EventSubscriberTarget::Closure(handler))
+    }
+
+    /// Subscribe `subscriber` using a VM-local callback identifier.
+    pub fn subscribe_vm_callback(
+        &mut self,
+        subscriber: ModIdentity,
+        key: &EventKey,
+        callback_id: String,
+    ) -> Result<EventSubscriptionId, ScriptError> {
+        self.subscribe_target(subscriber, key, EventSubscriberTarget::VmCallback(callback_id))
+    }
+
+    fn subscribe_target(
+        &mut self,
+        subscriber: ModIdentity,
+        key: &EventKey,
+        target: EventSubscriberTarget,
+    ) -> Result<EventSubscriptionId, ScriptError> {
         if !self.events.contains_key(key) {
             return Err(ScriptError::EventError(format!(
                 "unknown event '{}'",
@@ -182,8 +206,59 @@ impl EventBus {
             event_key: key.clone(),
             seq: self.next_seq,
             subscriber,
-            handler,
+            target,
         }))
+    }
+
+    /// Validate emitter ownership + payload size and return `(expects_return, ordered_vm_subscribers)`.
+    pub fn prepare_vm_emit(
+        &self,
+        emitter: &ModIdentity,
+        key: &EventKey,
+        payload: &HookValue,
+        load_order: &[String],
+    ) -> Result<(bool, Vec<(ModIdentity, String)>), ScriptError> {
+        let entry = self.events.get(key).ok_or_else(|| {
+            ScriptError::EventError(format!("unknown event '{}'", key.canonical_name()))
+        })?;
+        if &entry.owner != emitter {
+            return Err(ScriptError::PermissionDenied(format!(
+                "mod '{}' (gen {}) cannot impersonate event emitter '{}' (gen {}) for '{}'",
+                emitter.mod_id,
+                emitter.generation,
+                entry.owner.mod_id,
+                entry.owner.generation,
+                key.canonical_name()
+            )));
+        }
+        let payload_bytes = payload.estimated_bytes()?;
+        if payload_bytes > MAX_EVENT_PAYLOAD_BYTES {
+            return Err(ScriptError::EventError(format!(
+                "event '{}' payload {} bytes exceeds max {} bytes",
+                key.canonical_name(),
+                payload_bytes,
+                MAX_EVENT_PAYLOAD_BYTES
+            )));
+        }
+        let mut ordered: Vec<&EventSubscriber> = self
+            .subscribers
+            .values()
+            .filter(|sub| &sub.event_key == key)
+            .collect();
+        ordered.sort_by(|a, b| {
+            rank_in_load_order(load_order, &a.subscriber.mod_id)
+                .cmp(&rank_in_load_order(load_order, &b.subscriber.mod_id))
+                .then_with(|| a.subscriber.mod_id.cmp(&b.subscriber.mod_id))
+                .then_with(|| a.seq.cmp(&b.seq))
+        });
+        let targets = ordered
+            .into_iter()
+            .filter_map(|sub| match &sub.target {
+                EventSubscriberTarget::VmCallback(id) => Some((sub.subscriber.clone(), id.clone())),
+                EventSubscriberTarget::Closure(_) => None,
+            })
+            .collect();
+        Ok((entry.schema.expects_return, targets))
     }
 
     /// Unsubscribe `subscription_id` only when requested by the owning `subscriber`.
@@ -253,8 +328,11 @@ impl EventBus {
 
         let mut outcome = EventEmitOutcome::default();
         for sub in ordered {
+            let EventSubscriberTarget::Closure(handler) = &sub.target else {
+                continue;
+            };
             outcome.delivered += 1;
-            let delivery = match (sub.handler)(payload) {
+            let delivery = match handler(payload) {
                 Ok(Some(_)) if !entry.schema.expects_return => Err(ScriptError::EventError(format!(
                     "subscriber '{}' returned a value for void event '{}'",
                     sub.subscriber.mod_id,

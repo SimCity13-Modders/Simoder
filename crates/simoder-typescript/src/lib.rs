@@ -23,7 +23,22 @@ const MAX_FILES: usize = 256;
 const MAX_TREE_ENTRIES: usize = 2048;
 /// Identifies the compiler and output contract for cache invalidation.
 pub const CACHE_VERSION: &str = "oxc-0.158.0-simoder-5";
+/// File extensions accepted by the `oxc` compiler pipeline (TypeScript, TSX, JSX, and JS modules).
+pub const COMPILER_SCRIPT_EXTENSIONS: &[&str] = &["ts", "tsx", "jsx", "js", "mjs", "cjs"];
+/// File extensions accepted when compiling a `language = "js"` package with JSX via `oxc`.
+pub const JS_COMPILER_EXTENSIONS: &[&str] = &["jsx", "js", "mjs", "cjs"];
 static CACHE_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
+
+/// Check whether `path` has one of `extensions` (case-insensitively) and is not a `.d.ts` declaration file.
+pub fn has_script_extension(path: &str, extensions: &[&str]) -> bool {
+    if path.to_ascii_lowercase().ends_with(".d.ts") {
+        return false;
+    }
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| extensions.iter().any(|allowed| ext.eq_ignore_ascii_case(allowed)))
+}
 
 /// Compiled JavaScript and its V3 source map.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -296,7 +311,7 @@ fn compile_module(cwd: &Path, path: &str, code: &str) -> anyhow::Result<Compiled
         bail!("invalid TypeScript syntax in {path}: {:?}", parsed.diagnostics);
     }
     let mut program = parsed.program;
-    if path.ends_with(".ts") || path.ends_with(".tsx") {
+    if path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".jsx") {
         let mut validator = ImportValidator::default();
         validator.visit_program(&program);
         if validator.unsupported {
@@ -362,10 +377,10 @@ impl Snapshot {
     fn read(root: &Path, entry: &str) -> anyhow::Result<Self> {
         let entry = entry.strip_prefix("scripts/").context("entry must be under scripts/")?;
         let entry = module_key(entry);
-        if !matches!(Path::new(&entry).extension().and_then(|v| v.to_str()), Some("ts" | "tsx"))
+        if !has_script_extension(&entry, COMPILER_SCRIPT_EXTENSIONS)
             || Path::new(&entry).components().any(|c| !matches!(c, Component::Normal(_)))
         {
-            bail!("entry must be a relative .ts or .tsx script");
+            bail!("entry must be a relative .ts, .tsx, .jsx, or .js script");
         }
         let scripts = root.join("scripts");
         let meta = std::fs::symlink_metadata(&scripts)?;
@@ -382,7 +397,7 @@ impl Snapshot {
             if is_link(&metadata) { bail!("links are not allowed in scripts/"); }
             if !metadata.is_file() { continue; }
             let relative = module_key(&item.path().strip_prefix(&scripts)?.to_str().context("non-UTF-8 script path")?.replace('\\', "/"));
-            if !(relative.ends_with(".ts") || relative.ends_with(".tsx")) || relative.ends_with(".d.ts") { continue; }
+            if !has_script_extension(&relative, COMPILER_SCRIPT_EXTENSIONS) { continue; }
             let bytes = read_bounded(item.path(), MAX_SOURCE_BYTES - total)?;
             total = total.checked_add(bytes.len()).context("source size overflow")?;
             if total > MAX_SOURCE_BYTES || files.len() >= MAX_FILES { bail!("TypeScript source limits exceeded"); }
@@ -430,7 +445,17 @@ impl Snapshot {
         }
         let base = module_key(&parts.join("/"));
         let stem = base.strip_suffix(".js").unwrap_or(&base);
-        let candidates = [base.clone(), format!("{stem}.ts"), format!("{stem}.tsx"), format!("{base}/index.ts"), format!("{base}/index.tsx")];
+        let candidates = [
+            base.clone(),
+            format!("{stem}.ts"),
+            format!("{stem}.tsx"),
+            format!("{stem}.jsx"),
+            format!("{stem}.js"),
+            format!("{base}/index.ts"),
+            format!("{base}/index.tsx"),
+            format!("{base}/index.jsx"),
+            format!("{base}/index.js"),
+        ];
         candidates.into_iter().find(|candidate| self.files.contains_key(candidate))
             .with_context(|| format!("TypeScript import not found: {specifier}"))
     }
@@ -492,6 +517,75 @@ impl<'a> Visit<'a> for ImportValidator {
     }
 }
 
+/// Remap `compiled_path:line[:col]` references in a runtime error/traceback using a V3 source map.
+///
+/// `wrapper_lines` is the number of 1-based lines prepended before line 1 of the compiled bundle
+/// (for example by `new Function(...)` + `'use strict';`).
+pub fn remap_stack_trace(
+    message: &str,
+    compiled_path: &str,
+    source_map_json: &str,
+    wrapper_lines: u32,
+) -> String {
+    let Ok(map) = oxc_sourcemap::SourceMap::from_json_string(source_map_json) else {
+        return message.to_owned();
+    };
+    let lookup_table = map.generate_lookup_table();
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(idx) = rest.find(compiled_path) {
+        out.push_str(&rest[..idx]);
+        let after_path = &rest[idx + compiled_path.len()..];
+        if let Some(after_colon) = after_path.strip_prefix(':')
+            && let Some((line, after_line)) = parse_u32_prefix(after_colon)
+        {
+            let (col, remainder) = if let Some(after_col_colon) = after_line.strip_prefix(':')
+                && let Some((c, rem)) = parse_u32_prefix(after_col_colon)
+            {
+                (Some(c), rem)
+            } else {
+                (None, after_line)
+            };
+            let gen_line = line.saturating_sub(1 + wrapper_lines);
+            let gen_col = col.unwrap_or(1).saturating_sub(1);
+            let token = map
+                .lookup_source_view_token(&lookup_table, gen_line, gen_col)
+                .or_else(|| {
+                    lookup_table
+                        .get(gen_line as usize)
+                        .and_then(|row| row.first().copied())
+                        .map(|tok| oxc_sourcemap::SourceViewToken::new(tok, &map))
+                });
+            if let Some(token) = token
+                && let Some(src) = token.get_source()
+            {
+                let orig_line = token.get_src_line() + 1;
+                if col.is_some() {
+                    let orig_col = token.get_src_col() + 1;
+                    out.push_str(&format!("{src}:{orig_line}:{orig_col}"));
+                } else {
+                    out.push_str(&format!("{src}:{orig_line}"));
+                }
+                rest = remainder;
+                continue;
+            }
+        }
+        out.push_str(compiled_path);
+        rest = after_path;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_u32_prefix(input: &str) -> Option<(u32, &str)> {
+    let digits = input.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let num = input[..digits].parse::<u32>().ok()?;
+    Some((num, &input[digits..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +633,34 @@ mod tests {
         std::fs::write(scripts.join("main.tsx"), "export function onEnable() { const node = <panel title='Hello'/>; simoder.log(node.props.title); }").unwrap();
         let result = compile(&package, "scripts/main.tsx").unwrap();
         assert!(result.javascript.contains("Hello"));
+
+        std::fs::write(scripts.join("helper.js"), "export const subtitle = 'JSX-OK';").unwrap();
+        std::fs::write(scripts.join("main.jsx"), "import { subtitle } from './helper'; export function onEnable() { const node = <panel title={subtitle}/>; simoder.log(node.props.title); }").unwrap();
+        let jsx_result = compile(&package, "scripts/main.jsx").unwrap();
+        assert!(jsx_result.javascript.contains("JSX-OK"));
+    }
+
+    /// Remap compiled bundle traceback locations back to original TypeScript source files.
+    #[test]
+    fn remaps_compiled_traceback_locations_via_source_map() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("mods").join("example");
+        let scripts = package.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            scripts.join("main.ts"),
+            "export function onEnable(): void {\n  const x = 1;\n  throw new Error('boom');\n}\n",
+        ).unwrap();
+        let compiled = compile(&package, "scripts/main.ts").unwrap();
+        let throw_line_1based = compiled
+            .javascript
+            .lines()
+            .position(|line| line.contains("boom"))
+            .expect("compiled bundle must contain throw line") as u32
+            + 1;
+        let err_msg = format!("Error: boom\n    at onEnable (scripts/__compiled.js:{}:1)", throw_line_1based + 3);
+        let remapped = remap_stack_trace(&err_msg, "scripts/__compiled.js", &compiled.source_map, 3);
+        assert!(remapped.contains("main.ts:3:"), "expected remapped line 3 in: {remapped}");
     }
 
     /// Resolve TypeScript paths using Windows case-insensitive filesystem rules.

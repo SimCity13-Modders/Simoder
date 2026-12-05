@@ -417,8 +417,8 @@ pub fn scan_script_mod_fingerprint(mod_dir: &Path) -> Result<ScriptFingerprint, 
 pub(crate) fn is_typescript_runtime_input(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == "mod.toml"
-        || (name.starts_with("scripts/") && !name.ends_with(".d.ts")
-            && (name.ends_with(".ts") || name.ends_with(".tsx")))
+        || (name.starts_with("scripts/")
+            && simoder_typescript::has_script_extension(&name, simoder_typescript::COMPILER_SCRIPT_EXTENSIONS))
         || (name.starts_with("ui/images/") && name.ends_with(".png"))
         || ((name.starts_with("data/") || name.starts_with("locs/")) && name.ends_with(".toon"))
 }

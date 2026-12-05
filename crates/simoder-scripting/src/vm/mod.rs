@@ -1,24 +1,29 @@
 //! Unified isolated script VM abstraction (`ScriptVm`), workspace 128 MiB memory pool,
 //! shared host API backend (`HostBridge`), and lock-free callback timeout tracking.
 
+pub mod cross_mod;
 pub mod cross_vm;
 pub mod host_bridge;
 pub mod js;
+mod js_cross_mod;
 pub mod luau;
+mod luau_cross_mod;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::config::MAX_AGGREGATE_SCRIPT_MEMORY_BYTES;
+use crate::hooks::HookValue;
 use crate::types::{
     ModIdentity, PropHostAccess, ScriptDefinition, ScriptError, ScriptLanguage,
     ScriptPatchCommand, ScriptStatusSnapshot,
 };
 
+pub use cross_mod::{CrossModHost, ExternalCrossModBridge};
 pub use host_bridge::{
-    CallbackCommandGuard, HostBridge, ModuleLoadGuard, PropertyKey, parse_script_tgi,
-    resolve_relative_module_path, truncate_diagnostic,
+    CallbackCommandGuard, DelayedCallCommand, HostBridge, ModuleLoadGuard, PropertyKey,
+    parse_script_tgi, resolve_relative_module_path, truncate_diagnostic,
 };
 pub(crate) use host_bridge::{validate_finite_f32, validate_u32_number};
 
@@ -261,16 +266,33 @@ impl ScriptVm {
         host_access: PropHostAccess,
         pool: &Arc<AggregateMemoryPool>,
     ) -> Result<Self, ScriptError> {
+        Self::spawn_with_cross_mod(identity, definition, host_access, pool, None)
+    }
+
+    /// Allocate, sandbox, and stage an isolated [`ScriptVm`] with an optional [`CrossModHost`].
+    pub fn spawn_with_cross_mod(
+        identity: ModIdentity,
+        definition: &ScriptDefinition,
+        host_access: PropHostAccess,
+        pool: &Arc<AggregateMemoryPool>,
+        cross_mod: Option<Arc<dyn CrossModHost>>,
+    ) -> Result<Self, ScriptError> {
         let reservation = pool.reserve(definition.limits.memory_bytes)?;
         let budget = ExecutionBudgetTracker::new();
         let (bridge, backend) = match definition.language {
             ScriptLanguage::Luau => {
                 let bridge = HostBridge::new(identity, definition, host_access, crate::config::LUAU_DEFAULT_SOURCE_ORIGIN)?;
+                if let Some(host) = cross_mod {
+                    bridge.set_cross_mod_host(host);
+                }
                 let b = luau::LuauBackend::spawn(&bridge, definition, &budget)?;
                 (bridge, EngineBackend::Luau(b))
             }
             ScriptLanguage::JavaScript => {
                 let bridge = HostBridge::new(identity, definition, host_access, crate::config::JS_DEFAULT_SOURCE_ORIGIN)?;
+                if let Some(host) = cross_mod {
+                    bridge.set_cross_mod_host(host);
+                }
                 let b = js::JsBackend::spawn(&bridge, definition, &budget)?;
                 (bridge, EngineBackend::JavaScript(b))
             }
@@ -288,6 +310,11 @@ impl ScriptVm {
     /// Borrow owning mod identity and generation.
     pub fn identity(&self) -> &ModIdentity {
         &self.bridge.identity
+    }
+
+    /// Bind the scheduler-owned [`CrossModHost`] coordinator to this VM.
+    pub fn set_cross_mod_host(&self, host: Arc<dyn CrossModHost>) {
+        self.bridge.set_cross_mod_host(host);
     }
 
     /// Return the underlying script runtime language.
@@ -373,6 +400,93 @@ impl ScriptVm {
     /// Take pending PROP mutation commands emitted by successful callbacks.
     pub fn take_patch_commands(&self) -> Vec<ScriptPatchCommand> {
         self.bridge.take_patch_commands()
+    }
+
+    /// Take pending delayed-call commands emitted by successful callbacks.
+    pub fn take_delayed_call_commands(&self) -> Vec<DelayedCallCommand> {
+        self.bridge.take_delayed_call_commands()
+    }
+
+    /// Invoke a matured delayed-call handler in this VM if registered (`Ok(false)` when unhandled).
+    pub fn call_delayed(&mut self, call_id: &str) -> Result<bool, ScriptError> {
+        if !self.is_running() {
+            return Ok(false);
+        }
+        let guard = self.budget.arm(self.budget_ms);
+        let cmd_guard = self.bridge.begin_callback();
+        let res = match &mut self.backend {
+            EngineBackend::Luau(_) => Ok(false),
+            EngineBackend::JavaScript(b) => b.call_delayed(call_id, &guard),
+        };
+        match res {
+            Ok(handled) => {
+                cmd_guard.keep();
+                Ok(handled)
+            }
+            Err(err) => {
+                self.bridge.mark_faulted(&err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Synchronously invoke a registered cross-mod interface method on this VM.
+    pub fn call_interface_method(
+        &mut self,
+        interface_name: &str,
+        method: &str,
+        args: Vec<HookValue>,
+        budget_override_ms: Option<u32>,
+    ) -> Result<HookValue, ScriptError> {
+        if !self.is_running() {
+            return Err(ScriptError::StaleHandle(format!(
+                "mod '{}' is not running",
+                self.bridge.identity.mod_id
+            )));
+        }
+        let budget_ms = budget_override_ms.unwrap_or(self.budget_ms).max(1);
+        let guard = self.budget.arm(budget_ms);
+        let cmd_guard = self.bridge.begin_callback();
+        let res = match &mut self.backend {
+            EngineBackend::Luau(b) => b.call_interface_method(interface_name, method, args, &guard),
+            EngineBackend::JavaScript(b) => b.call_interface_method(interface_name, method, args, &guard),
+        };
+        match res {
+            Ok(val) => {
+                cmd_guard.keep();
+                Ok(val)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Synchronously invoke a registered cross-mod event subscriber callback on this VM.
+    pub fn call_event_handler(
+        &mut self,
+        callback_id: &str,
+        payload: HookValue,
+        budget_override_ms: Option<u32>,
+    ) -> Result<Option<HookValue>, ScriptError> {
+        if !self.is_running() {
+            return Err(ScriptError::StaleHandle(format!(
+                "mod '{}' is not running",
+                self.bridge.identity.mod_id
+            )));
+        }
+        let budget_ms = budget_override_ms.unwrap_or(self.budget_ms).max(1);
+        let guard = self.budget.arm(budget_ms);
+        let cmd_guard = self.bridge.begin_callback();
+        let res = match &mut self.backend {
+            EngineBackend::Luau(b) => b.call_event_handler(callback_id, payload, &guard),
+            EngineBackend::JavaScript(b) => b.call_event_handler(callback_id, payload, &guard),
+        };
+        match res {
+            Ok(val) => {
+                cmd_guard.keep();
+                Ok(val)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Report current live heap consumption reported by the engine in bytes.

@@ -3,16 +3,17 @@
 
 use std::sync::Arc;
 
-use mlua::{Function, Lua, RegistryKey, Table, Value, VmState};
+use mlua::{Function, Lua, MultiValue, RegistryKey, Table, Value, VmState};
 
 use crate::config::SCRIPT_API_VERSION;
+use crate::hooks::HookValue;
 use crate::types::{PropCommandAction, ScriptDefinition, ScriptError};
 use crate::vm::{
     BudgetGuard, ExecutionBudgetTracker, HostBridge, PropertyKey, validate_finite_f32,
     validate_u32_number,
 };
 
-pub(crate) trait LuauResultExt<T> {
+pub(super) trait LuauResultExt<T> {
     fn map_luau(self, timeout: Option<ScriptError>) -> Result<T, ScriptError>;
 }
 
@@ -24,6 +25,7 @@ impl<T> LuauResultExt<T> for Result<T, mlua::Error> {
 
 pub(crate) struct LuauBackend {
     lua: Lua,
+    bridge: Arc<HostBridge>,
     on_tick: Option<RegistryKey>,
     on_disable: Option<RegistryKey>,
 }
@@ -68,6 +70,7 @@ impl LuauBackend {
 
         Ok(Self {
             lua,
+            bridge: Arc::clone(bridge),
             on_tick,
             on_disable,
         })
@@ -92,6 +95,55 @@ impl LuauBackend {
             .map_luau(guard.into_timeout_error());
         let _ = self.lua.remove_registry_value(key);
         res
+    }
+
+    pub(crate) fn call_interface_method(
+        &self,
+        interface_name: &str,
+        method: &str,
+        args: Vec<HookValue>,
+        guard: &BudgetGuard<'_>,
+    ) -> Result<HookValue, ScriptError> {
+        let reg: Table = self
+            .lua
+            .named_registry_value(super::luau_cross_mod::REG_INTERFACE_HANDLERS)
+            .map_luau(None)?;
+        let iface: Table = reg.get(interface_name).map_luau(None)?;
+        let func: Function = iface.get(method).map_luau(None)?;
+        let mut mv = MultiValue::with_capacity(args.len());
+        for arg in args {
+            mv.push_back(
+                super::luau_cross_mod::hook_to_lua_value(&self.lua, arg, &self.bridge).map_luau(None)?,
+            );
+        }
+        let ret: Value = func.call(mv).map_luau(guard.into_timeout_error())?;
+        super::luau_cross_mod::lua_to_hook_value(&self.lua, ret).map_luau(None)
+    }
+
+    pub(crate) fn call_event_handler(
+        &self,
+        callback_id: &str,
+        payload: HookValue,
+        guard: &BudgetGuard<'_>,
+    ) -> Result<Option<HookValue>, ScriptError> {
+        let reg: Table = self
+            .lua
+            .named_registry_value(super::luau_cross_mod::REG_EVENT_HANDLERS)
+            .map_luau(None)?;
+        let func: Option<Function> = reg.get(callback_id).map_luau(None)?;
+        let Some(func) = func else {
+            return Ok(None);
+        };
+        let lua_payload =
+            super::luau_cross_mod::hook_to_lua_value(&self.lua, payload, &self.bridge).map_luau(None)?;
+        let ret: Value = func.call(lua_payload).map_luau(guard.into_timeout_error())?;
+        if matches!(ret, Value::Nil) {
+            Ok(None)
+        } else {
+            super::luau_cross_mod::lua_to_hook_value(&self.lua, ret)
+                .map(Some)
+                .map_luau(None)
+        }
     }
 
     pub(crate) fn release_keys(&mut self) {
@@ -161,6 +213,8 @@ fn install_environment(
         .create_function(move |_, name: mlua::LuaString| Ok(cap_bridge.has_capability(&name.to_str()?)))
         .map_luau(None)?;
     simoder.set("hasCapability", cap_fn).map_luau(None)?;
+
+    super::luau_cross_mod::install_cross_mod_apis(lua, &simoder, bridge)?;
 
     if !bridge.bootstrap_base {
         let props = lua.create_table().map_luau(None)?;

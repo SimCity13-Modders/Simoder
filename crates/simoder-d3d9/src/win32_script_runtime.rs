@@ -1,18 +1,42 @@
 //! Run ordinary JavaScript mods in the shared scheduler on the game thread.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use simoder_core::{LogLevel, LogSourceType};
 use simoder_mods::{ModFingerprint, ScriptModConfig, load_stable_candidate};
 use simoder_scripting::{
-    DueDelayedCall, ModIdentity, PropHostAccess, SchedulerTickSink, ScriptError,
-    ScriptDefinition, ScriptPatchCommand, SimulationClockSample,
+    DueDelayedCall, HookValue, InterfaceDescriptor, ModIdentity, PropHostAccess,
+    SchedulerTickSink, ScriptError, ScriptDefinition, ScriptPatchCommand, SimulationClockSample,
 };
+use simoder_scripting::vm::ExternalCrossModBridge;
 
 use crate::base_hot_reload::{ScriptFingerprint, is_typescript_runtime_input, read_javascript_definition, scan_script_mod_fingerprint, scan_typescript_runtime_inputs};
 use crate::proxy_ffi::global_simoder_runtime;
 use crate::win32_loader::emit_log;
+
+const COMPILED_JS_ENTRY: &str = "scripts/__compiled.js";
+const QUICKJS_WRAPPER_LINES: u32 = 3;
+
+static SCRIPT_SOURCE_MAPS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+
+fn source_maps() -> &'static Mutex<BTreeMap<String, String>> {
+    SCRIPT_SOURCE_MAPS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn remap_mod_error(mod_id: &str, source_map: Option<&str>, error: String) -> String {
+    if let Some(map) = source_map {
+        return simoder_typescript::remap_stack_trace(&error, COMPILED_JS_ENTRY, map, QUICKJS_WRAPPER_LINES);
+    }
+    let guard = source_maps().lock();
+    if let Some(map) = guard.get(mod_id) {
+        return simoder_typescript::remap_stack_trace(&error, COMPILED_JS_ENTRY, map, QUICKJS_WRAPPER_LINES);
+    }
+    error
+}
 
 /// Publish code only when the package and active declarative definition still match.
 pub(crate) fn replace_javascript(
@@ -26,24 +50,25 @@ pub(crate) fn replace_javascript(
     publish_javascript(root, revision, fingerprint, &definition, None)
 }
 
-/// Commit a scheduler candidate from direct JS or a completed TypeScript build.
+/// Commit a scheduler candidate from direct JS or a completed TypeScript/JSX build.
 pub(crate) fn publish_javascript(
     root: &Path,
     revision: ModFingerprint,
     fingerprint: &ScriptFingerprint,
     definition: &ScriptDefinition,
-    typescript: Option<(&str, &str)>,
+    typescript: Option<(&str, &str, &str)>,
 ) -> Result<u64, String> {
     let mut definition = definition.clone();
     definition.assets = crate::script_assets::load(root)?;
     let id = &definition.mod_id;
+    let source_map = typescript.map(|(_, _, map)| map);
     let runtime = global_simoder_runtime();
     let region = runtime.active_region();
     let outcome = runtime.with_script_scheduler_mut(|scheduler| {
         let candidate = scheduler.stage_script(&definition, PropHostAccess::Detached)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| remap_mod_error(id, source_map, error.to_string()))?;
         let result = (|| {
-            if let Some((entry, expected)) = typescript {
+            if let Some((entry, expected, _)) = typescript {
                 let current = simoder_typescript::source_fingerprint(root, entry)
                     .map_err(|error| error.to_string())?;
                 if current != expected { return Err("TypeScript inputs changed during initialization".into()); }
@@ -55,7 +80,7 @@ pub(crate) fn publish_javascript(
                     } else {
                         Err(ScriptError::PermissionDenied("JavaScript PROP host is unavailable".into()))
                     }
-                }).map_err(|error| error.to_string())
+                }).map_err(|error| remap_mod_error(id, source_map, error.to_string()))
             })
         })();
         if result.is_err() {
@@ -63,6 +88,14 @@ pub(crate) fn publish_javascript(
         }
         result
     })?;
+    {
+        let mut maps = source_maps().lock();
+        if let Some(map) = source_map {
+            maps.insert(id.clone(), map.to_owned());
+        } else {
+            maps.remove(id);
+        }
+    }
     for line in outcome.startup_logs {
         emit_log(LogLevel::Info, LogSourceType::Mod, id, &line);
     }
@@ -114,6 +147,7 @@ pub(crate) fn publish_if_current<T>(
 
 /// Revoke the active JavaScript generation on effective disable.
 pub(crate) fn remove_javascript(id: &str) {
+    source_maps().lock().remove(id);
     let outcome = global_simoder_runtime().with_script_scheduler_mut(|scheduler| scheduler.remove_mod(id));
     if let Some(outcome) = outcome {
         for line in outcome.final_logs {
@@ -137,7 +171,56 @@ impl SchedulerTickSink for LiveScriptSink {
     }
 
     fn on_delayed_call(&mut self, _: DueDelayedCall) -> Result<(), String> {
-        Err("JavaScript delayed call host is unavailable".into())
+        Ok(())
+    }
+}
+
+/// Register the `Simoder-Base` Luau bridge on the shared `ScriptScheduler` for cross-mod calls.
+pub(crate) fn init_cross_mod_bridge() {
+    global_simoder_runtime().with_script_scheduler_mut(|scheduler| {
+        scheduler.set_external_cross_mod_bridge(Some(Arc::new(BaseCrossModBridge)));
+    });
+}
+
+struct BaseCrossModBridge;
+
+impl ExternalCrossModBridge for BaseCrossModBridge {
+    fn resolve_interface(
+        &self,
+        target_mod_id: &str,
+        name: &str,
+        min_version: Option<u32>,
+    ) -> Option<InterfaceDescriptor> {
+        let guard = crate::win32_ui_sync::base_host_slot().try_lock()?;
+        guard
+            .as_ref()?
+            .resolve_luau_interface(target_mod_id, name, min_version)
+    }
+
+    fn call_interface(
+        &self,
+        _caller: &ModIdentity,
+        target_mod_id: &str,
+        name: &str,
+        method: &str,
+        args: Vec<HookValue>,
+    ) -> Result<HookValue, ScriptError> {
+        let guard = crate::win32_ui_sync::base_host_slot().try_lock().ok_or_else(|| {
+            ScriptError::SchedulerError("Simoder-Base Luau host is busy".into())
+        })?;
+        let host = guard.as_ref().ok_or_else(|| {
+            ScriptError::StaleHandle("Simoder-Base Luau host is not active".into())
+        })?;
+        host.call_luau_interface(target_mod_id, name, method, args)
+    }
+
+    fn deliver_event(
+        &self,
+        _subscriber: &ModIdentity,
+        _callback_id: &str,
+        _payload: &HookValue,
+    ) -> Result<Option<HookValue>, ScriptError> {
+        Ok(None)
     }
 }
 
@@ -147,6 +230,7 @@ pub(crate) fn tick_javascript() {
         scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut LiveScriptSink)
     });
     for (identity, error) in report.faulted_mods {
-        emit_log(LogLevel::Warning, LogSourceType::Mod, &identity.mod_id, &error);
+        let remapped = remap_mod_error(&identity.mod_id, None, error);
+        emit_log(LogLevel::Warning, LogSourceType::Mod, &identity.mod_id, &remapped);
     }
 }

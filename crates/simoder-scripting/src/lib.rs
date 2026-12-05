@@ -9,15 +9,17 @@ pub mod config;
 pub mod delayed_calls;
 pub mod events;
 pub mod hooks;
+pub mod interfaces;
 pub mod localization;
 pub mod patch_reducer;
 pub mod scheduler;
+mod scheduler_cross_mod;
 pub mod types;
 pub mod vm;
 
 pub use {
-    bridge::*, delayed_calls::*, events::*, hooks::*, localization::*, patch_reducer::*,
-    scheduler::*, types::*,
+    bridge::*, delayed_calls::*, events::*, hooks::*, interfaces::*, localization::*,
+    patch_reducer::*, scheduler::*, types::*,
 };
 pub use vm::cross_vm::{CrossVmCallArg, CrossVmHookHub, json_to_lua_value};
 pub use vm::{AggregateMemoryPool, ExecutionBudgetTracker, HostBridge, MemoryReservation, ScriptVm};

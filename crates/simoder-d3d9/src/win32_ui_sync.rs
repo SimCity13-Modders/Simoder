@@ -32,7 +32,9 @@ use crate::ui_patch_host::{applicator_body, build_sync_packet_ext, parse_sync_re
 use crate::win32_console::unix_time_ms;
 use crate::win32_loader::{LOADER_STOPPING, emit_log, try_attach_eawebkit_debuglog_hook};
 use crate::win32_native::{approve_and_load_native_mod, deny_native_mod, revoke_native_mod};
-use crate::win32_script_runtime::{publish_javascript, remove_javascript, replace_javascript, tick_javascript};
+use crate::win32_script_runtime::{
+    init_cross_mod_bridge, publish_javascript, remove_javascript, replace_javascript, tick_javascript,
+};
 use crate::typescript_build::TypeScriptBuild;
 use crate::win32_window_dispatch::set_modal_overlay_active;
 
@@ -100,7 +102,7 @@ pub(crate) fn script_reload_statuses() -> Vec<serde_json::Value> {
     }).collect()).unwrap_or_default()
 }
 
-fn base_host_slot() -> &'static Mutex<Option<BaseRuntimeHost>> {
+pub(crate) fn base_host_slot() -> &'static Mutex<Option<BaseRuntimeHost>> {
     BASE_HOST_SLOT.get_or_init(|| Mutex::new(None))
 }
 
@@ -208,6 +210,7 @@ pub(crate) fn start_base_ui_host(mods_root: &Path, config: &simoder_formats::con
             });
             poll_script_mod_changes(&base_dir, &host);
             *base_host_slot().lock() = Some(host);
+            init_cross_mod_bridge();
             match BaseUiQuickJsHost::start_from_base_dir(
                 &base_dir,
                 Arc::new(global_simoder_runtime()),
@@ -330,7 +333,7 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
                         let definition = javascript_definition(
                             &id, "scripts/__compiled.js".into(), bundle.javascript, Vec::new(), limits,
                         );
-                        publish_javascript(&root, revision, &fingerprint, &definition, Some((&script.entry, &bundle.fingerprint)))
+                        publish_javascript(&root, revision, &fingerprint, &definition, Some((&script.entry, &bundle.fingerprint, &bundle.source_map)))
                     });
                     if result.is_ok() {
                         status.changes.accept(fingerprint);
@@ -377,9 +380,12 @@ fn poll_script_mod_changes(base_dir: &Path, host: &BaseRuntimeHost) {
             Ok(fingerprint) => {
                 status.initial_scan = false;
                 let edits = status.changes.observe(fingerprint.clone());
-                if is_ts {
+                let uses_compiler = is_ts
+                    || script.entry.to_ascii_lowercase().ends_with(".jsx")
+                    || fingerprint.keys().any(|path| path.starts_with("scripts/") && path.to_ascii_lowercase().ends_with(".jsx"));
+                if uses_compiler {
                     if first || status.retry_typescript || edits.as_deref().is_some_and(|paths| paths.iter().all(|path|
-                        is_script_asset(path) || is_typescript_code_edit(std::slice::from_ref(path)))) {
+                        is_script_asset(path) || is_compilable_code_edit(path, is_ts))) {
                         match start_typescript_build(&root, &script.entry, revision) {
                             Ok(build) => { status.build = Some((build, fingerprint)); status.retry_typescript = false; },
                             Err(error) => {
@@ -463,11 +469,15 @@ fn is_script_asset(path: &str) -> bool {
         || ((path.starts_with("locs/") || path.starts_with("data/")) && path.ends_with(".toon"))
 }
 
-/// Recognize TypeScript sources handled by the external compiler.
-fn is_typescript_code_edit(paths: &[String]) -> bool {
-    !paths.is_empty() && paths.iter().all(|path| {
-        path.starts_with("scripts/") && (path.ends_with(".ts") || path.ends_with(".tsx"))
-    })
+/// Recognize TypeScript or JSX/JS sources handled by the `oxc` compiler.
+fn is_compilable_code_edit(path: &str, is_ts: bool) -> bool {
+    let extensions = if is_ts {
+        simoder_typescript::COMPILER_SCRIPT_EXTENSIONS
+    } else {
+        simoder_typescript::JS_COMPILER_EXTENSIONS
+    };
+    path.to_ascii_lowercase().starts_with("scripts/")
+        && simoder_typescript::has_script_extension(path, extensions)
 }
 
 /// Build only the source entry belonging to the currently admitted package revision.

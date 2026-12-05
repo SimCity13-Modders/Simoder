@@ -8,15 +8,42 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use simoder_core::{Tgi, parse_tgi};
 
+use crate::vm::cross_mod::CrossModHost;
+
 use crate::config::{
-    MAX_BUFFERED_LOGS, MAX_DIAGNOSTIC_BYTES, MAX_LOG_MESSAGE_BYTES, MAX_PROP_COMMANDS_PER_CALLBACK,
-    MAX_PROP_REF_BYTES, PROP_RESOURCE_TYPE_ID,
+    MAX_BUFFERED_LOGS, MAX_DELAYED_CALLS_PER_OWNER, MAX_DIAGNOSTIC_BYTES, MAX_LOG_MESSAGE_BYTES,
+    MAX_PROP_COMMANDS_PER_CALLBACK, MAX_PROP_REF_BYTES, PROP_RESOURCE_TYPE_ID,
 };
+use crate::delayed_calls::{DelayClock, DelayedCallPolicyOnNoCity};
+use crate::hooks::HookValue;
 use crate::types::{
     FloatObservation, ModIdentity, PropCommandAction, PropHostAccess, PropertyAlias,
     ScriptCapability, ScriptDefinition, ScriptError, ScriptLanguage, ScriptPatchCommand,
     ScriptRuntimeState, normalize_contained_posix_path,
 };
+
+/// Buffered delayed-call mutation emitted by a script callback for scheduler application.
+#[derive(Debug, Clone)]
+pub enum DelayedCallCommand {
+    /// Schedule or replace a delayed call owned by the active mod generation.
+    Schedule {
+        /// Caller-chosen timer identifier scoped to the owning mod.
+        call_id: String,
+        /// Non-negative finite delay in seconds.
+        delay_seconds: f64,
+        /// Real or simulation clock domain.
+        clock: DelayClock,
+        /// Behavior when no city is loaded.
+        on_no_city: DelayedCallPolicyOnNoCity,
+        /// Structured payload copied into scheduler storage.
+        payload: HookValue,
+    },
+    /// Cancel a pending delayed call by identifier.
+    Cancel {
+        /// Caller-chosen timer identifier scoped to the owning mod.
+        call_id: String,
+    },
+}
 
 /// Typed property argument accepted by `simoder.props` (`numeric u32`, hex string, or catalog alias).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +59,7 @@ pub(crate) struct HostBridgeMutableState {
     pub(crate) logs: Vec<String>,
     pub(crate) dropped_logs: u64,
     pub(crate) commands: Vec<ScriptPatchCommand>,
+    pub(crate) delayed_calls: Vec<DelayedCallCommand>,
     pub(crate) loading_modules: BTreeSet<String>,
     pub(crate) in_disable: bool,
 }
@@ -49,6 +77,7 @@ pub struct HostBridge {
     pub(crate) resource_aliases: BTreeMap<String, Tgi>,
     pub(crate) property_aliases: BTreeMap<String, PropertyAlias>,
     started_at: Instant,
+    cross_mod: Mutex<Option<Arc<dyn CrossModHost>>>,
     pub(crate) mutable: Mutex<HostBridgeMutableState>,
 }
 
@@ -82,11 +111,13 @@ impl HostBridge {
             resource_aliases: definition.resource_aliases.clone(),
             property_aliases: definition.property_aliases.clone(),
             started_at: Instant::now(),
+            cross_mod: Mutex::new(None),
             mutable: Mutex::new(HostBridgeMutableState {
                 runtime_state: ScriptRuntimeState::Staged,
                 logs: Vec::new(),
                 dropped_logs: 0,
                 commands: Vec::new(),
+                delayed_calls: Vec::new(),
                 loading_modules: BTreeSet::new(),
                 in_disable: false,
             }),
@@ -96,6 +127,18 @@ impl HostBridge {
     /// Elapsed monotonic wall seconds since VM creation (`simoder.time()`).
     pub fn elapsed_seconds(&self) -> f64 {
         self.started_at.elapsed().as_secs_f64()
+    }
+
+    /// Bind the scheduler-owned [`CrossModHost`] coordinator to this bridge.
+    pub fn set_cross_mod_host(&self, host: Arc<dyn CrossModHost>) {
+        *self.cross_mod.lock() = Some(host);
+    }
+
+    /// Borrow the bound [`CrossModHost`] or return an explicit unavailability error.
+    pub fn cross_mod_host(&self) -> Result<Arc<dyn CrossModHost>, ScriptError> {
+        self.cross_mod.lock().clone().ok_or_else(|| {
+            ScriptError::EventError("cross-mod host is unavailable in this VM".into())
+        })
     }
 
     /// Record a bounded `simoder.log(message)` entry (`<= 2048 B`, buffering up to `128`).
@@ -211,6 +254,69 @@ impl HostBridge {
         Ok(())
     }
 
+    /// Buffer a delayed-call schedule/replace request for the scheduler to apply after the callback.
+    pub fn queue_delayed_call(
+        &self,
+        call_id: String,
+        delay_seconds: f64,
+        clock: DelayClock,
+        on_no_city: DelayedCallPolicyOnNoCity,
+        payload: HookValue,
+    ) -> Result<(), ScriptError> {
+        if call_id.trim().is_empty() {
+            return Err(ScriptError::DelayedCallError("delayed call ID must not be empty".into()));
+        }
+        if !delay_seconds.is_finite() || delay_seconds < 0.0 {
+            return Err(ScriptError::DelayedCallError(format!(
+                "invalid delayed call delay_seconds {delay_seconds}; expected finite >= 0.0"
+            )));
+        }
+        let mut state = self.mutable.lock();
+        if state.in_disable
+            || matches!(
+                state.runtime_state,
+                ScriptRuntimeState::Faulted(_) | ScriptRuntimeState::Stopped { .. }
+            )
+        {
+            return Err(ScriptError::DelayedCallError(
+                "delayed calls are forbidden during onDisable or after retirement".into(),
+            ));
+        }
+        if state.delayed_calls.len() >= MAX_DELAYED_CALLS_PER_OWNER {
+            return Err(ScriptError::DelayedCallError(format!(
+                "at most {MAX_DELAYED_CALLS_PER_OWNER} delayed call commands per callback"
+            )));
+        }
+        state.delayed_calls.push(DelayedCallCommand::Schedule {
+            call_id,
+            delay_seconds,
+            clock,
+            on_no_city,
+            payload,
+        });
+        Ok(())
+    }
+
+    /// Buffer a delayed-call cancellation for the scheduler to apply after the callback.
+    pub fn queue_cancel_delayed_call(&self, call_id: String) -> Result<(), ScriptError> {
+        if call_id.trim().is_empty() {
+            return Err(ScriptError::DelayedCallError("delayed call ID must not be empty".into()));
+        }
+        let mut state = self.mutable.lock();
+        if state.in_disable
+            || matches!(
+                state.runtime_state,
+                ScriptRuntimeState::Faulted(_) | ScriptRuntimeState::Stopped { .. }
+            )
+        {
+            return Err(ScriptError::DelayedCallError(
+                "delayed calls are forbidden during onDisable or after retirement".into(),
+            ));
+        }
+        state.delayed_calls.push(DelayedCallCommand::Cancel { call_id });
+        Ok(())
+    }
+
     fn resolve_prop_target(
         &self,
         resource: &str,
@@ -279,11 +385,13 @@ impl HostBridge {
         })
     }
 
-    /// Checkpoint queued PROP commands before running a callback; rolls back automatically on error.
+    /// Checkpoint queued PROP and delayed-call commands before running a callback; rolls back automatically on error.
     pub fn begin_callback(&self) -> CallbackCommandGuard<'_> {
+        let state = self.mutable.lock();
         CallbackCommandGuard {
             bridge: self,
-            checkpoint: self.mutable.lock().commands.len(),
+            checkpoint: state.commands.len(),
+            delayed_checkpoint: state.delayed_calls.len(),
             committed: false,
         }
     }
@@ -305,6 +413,7 @@ impl HostBridge {
     pub fn mark_faulted(&self, diagnostic: &str) {
         let mut state = self.mutable.lock();
         state.commands.clear();
+        state.delayed_calls.clear();
         state.runtime_state = ScriptRuntimeState::Faulted(truncate_diagnostic(diagnostic));
     }
 
@@ -319,6 +428,7 @@ impl HostBridge {
         );
         state.in_disable = true;
         state.commands.clear();
+        state.delayed_calls.clear();
         was_committed
     }
 
@@ -326,6 +436,7 @@ impl HostBridge {
         let mut state = self.mutable.lock();
         state.in_disable = false;
         state.commands.clear();
+        state.delayed_calls.clear();
         let diagnostic = error.map(|msg| truncate_diagnostic(&msg)).or_else(|| {
             match &state.runtime_state {
                 ScriptRuntimeState::Faulted(existing) => Some(existing.clone()),
@@ -352,6 +463,15 @@ impl HostBridge {
         }
         std::mem::take(&mut state.commands)
     }
+
+    /// Take pending delayed-call commands emitted by completed callbacks.
+    pub fn take_delayed_call_commands(&self) -> Vec<DelayedCallCommand> {
+        let mut state = self.mutable.lock();
+        if matches!(state.runtime_state, ScriptRuntimeState::Staged) {
+            return Vec::new();
+        }
+        std::mem::take(&mut state.delayed_calls)
+    }
 }
 
 /// RAII guard cleaning up an active module load path even when evaluation errors.
@@ -366,10 +486,11 @@ impl Drop for ModuleLoadGuard<'_> {
     }
 }
 
-/// RAII checkpoint guard truncating un-committed PROP commands back to entry length on error.
+/// RAII checkpoint guard truncating un-committed PROP and delayed-call commands back to entry length on error.
 pub struct CallbackCommandGuard<'a> {
     bridge: &'a HostBridge,
     checkpoint: usize,
+    delayed_checkpoint: usize,
     committed: bool,
 }
 
@@ -383,7 +504,9 @@ impl CallbackCommandGuard<'_> {
 impl Drop for CallbackCommandGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            self.bridge.mutable.lock().commands.truncate(self.checkpoint);
+            let mut state = self.bridge.mutable.lock();
+            state.commands.truncate(self.checkpoint);
+            state.delayed_calls.truncate(self.delayed_checkpoint);
         }
     }
 }
