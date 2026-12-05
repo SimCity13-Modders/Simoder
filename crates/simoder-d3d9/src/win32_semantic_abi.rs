@@ -143,6 +143,7 @@ pub(crate) struct SdSemanticHostApiV2Raw {
     ) -> u32,
     pub(crate) set_mod_enabled: extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32,
     pub(crate) runtime_snapshot: extern "C" fn(*mut u8, usize, *mut usize) -> u32,
+    pub(crate) install_debug_tool_overlay: extern "C" fn(u32, u32, *mut u8, usize, *mut usize) -> u32,
 }
 
 fn write_bytes_to_out_buf(
@@ -419,13 +420,29 @@ extern "C" fn host_runtime_snapshot(out: *mut u8, cap: usize, len: *mut usize) -
     }
 }
 
+/// Install the retail debug-tool overlay on the game thread and return a bounded JSON result.
+extern "C" fn host_install_debug_tool_overlay(category: u32, ui_category: u32, out: *mut u8, cap: usize, len: *mut usize) -> u32 {
+    if out.is_null() || len.is_null() || cap < 4096 {
+        return SdResult::Invalid as u32;
+    }
+    match crate::win32_window_dispatch::install_debug_tool_overlay_on_game_thread(category, ui_category) {
+        Ok(payload) => write_bytes_to_out_buf(payload.as_bytes(), out, cap, len),
+        Err(error) => {
+            let bytes = error.as_bytes();
+            let _ = write_bytes_to_out_buf(&bytes[..bytes.len().min(cap)], out, cap, len);
+            SdResult::OperationFailed as u32
+        }
+    }
+}
+
 pub(crate) static SEMANTIC_HOST_API_V2: SdSemanticHostApiV2Raw = SdSemanticHostApiV2Raw {
     size: size_of::<SdSemanticHostApiV2Raw>() as u32,
-    version: 4,
+    version: 5,
     eval_ui_js: host_eval_ui_js,
     log_message: host_log_message,
     list_mod_tools: host_list_mod_tools,
     invoke_mod_tool: host_invoke_mod_tool,
     set_mod_enabled: host_set_mod_enabled,
     runtime_snapshot: host_runtime_snapshot,
+    install_debug_tool_overlay: host_install_debug_tool_overlay,
 };

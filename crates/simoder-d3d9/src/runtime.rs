@@ -107,6 +107,8 @@ pub struct IntegratedSimoderRuntime {
     app_windows: Mutex<BTreeMap<String, AppWindowSpec>>,
     pending_app_window_events: Mutex<VecDeque<AppWindowEvent>>,
     game_layout_overrides: Mutex<BTreeMap<String, serde_json::Value>>,
+    game_root: Mutex<Option<PathBuf>>,
+    debug_tool_overlay: Mutex<Vec<simoder_mods::ActiveRawResource>>,
 }
 
 impl Default for IntegratedSimoderRuntime {
@@ -146,6 +148,8 @@ impl IntegratedSimoderRuntime {
             app_windows: Mutex::new(BTreeMap::new()),
             pending_app_window_events: Mutex::new(VecDeque::new()),
             game_layout_overrides: Mutex::new(BTreeMap::new()),
+            game_root: Mutex::new(None),
+            debug_tool_overlay: Mutex::new(Vec::new()),
         }
     }
 
@@ -651,10 +655,33 @@ impl IntegratedSimoderRuntime {
         let overrides = region_id
             .map(|reg| self.get_region_mods(reg))
             .unwrap_or_default();
-        self.mod_manager
+        let mut resources = self
+            .mod_manager
             .lock()
             .as_ref()
-            .map_or_else(Vec::new, |mgr| mgr.effective_raw_resources(&overrides))
+            .map_or_else(Vec::new, |mgr| mgr.effective_raw_resources(&overrides));
+        resources.extend(self.debug_tool_overlay.lock().iter().cloned());
+        resources
+    }
+
+    /// Record the validated game installation root during one-shot bootstrap.
+    pub fn set_game_root(&self, root: Option<PathBuf>) {
+        *self.game_root.lock() = root;
+    }
+
+    /// Return the validated game installation root recorded at bootstrap.
+    pub fn game_root(&self) -> Option<PathBuf> {
+        self.game_root.lock().clone()
+    }
+
+    /// Replace the session-scoped retail debug-tool overlay resources (`simoder.devtools.debug_tools`).
+    pub fn set_debug_tool_overlay(&self, resources: Vec<simoder_mods::ActiveRawResource>) {
+        *self.debug_tool_overlay.lock() = resources;
+    }
+
+    /// Return the current session-scoped debug-tool overlay resources.
+    pub fn debug_tool_overlay(&self) -> Vec<simoder_mods::ActiveRawResource> {
+        self.debug_tool_overlay.lock().clone()
     }
 
     /// Record or clear whether `mod_id` requests skipping the startup intro movie.
@@ -786,6 +813,7 @@ impl IntegratedSimoderRuntime {
             ));
 
             let mods_root = paths.game_root.join(&config.mods_dir);
+            self.set_game_root(Some(paths.game_root.clone()));
             let state_path = paths.data_root.join("state.toon");
             let region_mods_path = paths.data_root.join("region_mods.toon");
             if let Ok(raw) = fs::read_to_string(&region_mods_path) {

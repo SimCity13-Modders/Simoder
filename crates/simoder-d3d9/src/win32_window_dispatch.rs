@@ -171,49 +171,87 @@ fn rect_contains(rect: [f32; 4], pos: [f32; 2]) -> bool {
 }
 static UI_TICK_CALLBACK: OnceLock<Mutex<Option<UiTickCallback>>> = OnceLock::new();
 static PENDING_JS_EVALS: OnceLock<Mutex<VecDeque<PendingJsEval>>> = OnceLock::new();
-static PENDING_MOD_ACTIONS: Mutex<VecDeque<PendingModAction>> = Mutex::new(VecDeque::new());
+static PENDING_MOD_ACTIONS: Mutex<VecDeque<PendingGameThreadCall<()>>> = Mutex::new(VecDeque::new());
+static PENDING_DEBUG_TOOL_OVERLAYS: Mutex<VecDeque<PendingGameThreadCall<String>>> = Mutex::new(VecDeque::new());
 
-struct PendingModAction {
-    id: String,
-    enabled: bool,
+/// A closure queued to run on the owning game thread with a bounded, cancellable reply.
+struct PendingGameThreadCall<R> {
+    run: Box<dyn FnOnce() -> Result<R, String> + Send>,
     state: Arc<AtomicU8>,
-    reply: SyncSender<Result<(), String>>,
+    reply: SyncSender<Result<R, String>>,
 }
 
-/// Dispatch a host mod toggle to the game thread, canceling it if it has not started on timeout.
-pub(crate) fn set_mod_enabled_on_game_thread(id: &str, enabled: bool) -> Result<(), String> {
+/// Dispatch `run` to the owning game thread, or run it inline when already on that thread.
+fn dispatch_to_game_thread<R: Send + 'static>(
+    queue: &Mutex<VecDeque<PendingGameThreadCall<R>>>,
+    limit: usize,
+    op_name: &str,
+    run: impl FnOnce() -> Result<R, String> + Send + 'static,
+) -> Result<R, String> {
     if DISPATCH_CLOSED.load(Ordering::Acquire) || CURRENT_HWND.load(Ordering::Acquire) == 0 {
         return Err("game window dispatch is not ready".into());
     }
     // SAFETY: `GetCurrentThreadId` has no preconditions and is safe to call from any thread.
     if unsafe { GetCurrentThreadId() } == CURRENT_TID.load(Ordering::Acquire) {
-        return crate::win32_ui_sync::set_mod_enabled_from_host(id, enabled);
+        return run();
     }
     let (tx, rx) = mpsc::sync_channel(1);
     let state = Arc::new(AtomicU8::new(0));
     {
-        let mut queue = PENDING_MOD_ACTIONS.lock();
-        if DISPATCH_CLOSED.load(Ordering::Acquire) || queue.len() >= 32 {
+        let mut queue = queue.lock();
+        if DISPATCH_CLOSED.load(Ordering::Acquire) || queue.len() >= limit {
             return Err("game window dispatch is closed or busy".into());
         }
-        queue.push_back(PendingModAction { id: id.into(), enabled, state: Arc::clone(&state), reply: tx });
+        queue.push_back(PendingGameThreadCall {
+            run: Box::new(run),
+            state: Arc::clone(&state),
+            reply: tx,
+        });
     }
     wake_ui_dispatch();
     match rx.recv_timeout(Duration::from_secs(15)) {
         Ok(result) => result,
-        Err(_) if state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() => Err("mod action timed out before execution".into()),
-        Err(_) => Err("mod action timed out after starting; outcome is unknown".into()),
+        Err(_) if state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
+            Err(format!("{op_name} timed out before execution"))
+        }
+        Err(_) => Err(format!("{op_name} timed out after starting; outcome is unknown")),
     }
 }
 
-fn drain_mod_actions() {
+/// Run every queued [`PendingGameThreadCall`] on the owning game thread.
+fn drain_game_thread_calls<R: Send + 'static>(queue: &Mutex<VecDeque<PendingGameThreadCall<R>>>) {
     loop {
-        let Some(action) = PENDING_MOD_ACTIONS.lock().pop_front() else { break; };
-        if action.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            let result = crate::win32_ui_sync::set_mod_enabled_from_host(&action.id, action.enabled);
-            let _ = action.reply.send(result);
+        let Some(call) = queue.lock().pop_front() else { break; };
+        if call.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let result = (call.run)();
+            let _ = call.reply.send(result);
         }
     }
+}
+
+/// Reject every queued call on shutdown without running it.
+fn reject_game_thread_calls<R: Send>(queue: &Mutex<VecDeque<PendingGameThreadCall<R>>>) {
+    for call in queue.lock().drain(..) {
+        let _ = call.reply.send(Err("window dispatch shutting down".into()));
+    }
+}
+
+/// Dispatch a host mod toggle to the game thread, canceling it if it has not started on timeout.
+pub(crate) fn set_mod_enabled_on_game_thread(id: &str, enabled: bool) -> Result<(), String> {
+    let id = id.to_string();
+    dispatch_to_game_thread(&PENDING_MOD_ACTIONS, 32, "mod action", move || {
+        crate::win32_ui_sync::set_mod_enabled_from_host(&id, enabled)
+    })
+}
+
+/// Dispatch a host debug-tool overlay install to the game thread, canceling it if not started on timeout.
+pub(crate) fn install_debug_tool_overlay_on_game_thread(
+    category: u32,
+    ui_category: u32,
+) -> Result<String, String> {
+    dispatch_to_game_thread(&PENDING_DEBUG_TOOL_OVERLAYS, 8, "debug-tool overlay install", move || {
+        crate::win32_ui_sync::install_debug_tool_overlay(category, ui_category)
+    })
 }
 
 struct PendingJsEval {
@@ -337,7 +375,8 @@ unsafe extern "system" fn router_wndproc(
         } else if msg == WM_APP_SIMODER_SYNC || (msg == WM_TIMER && wparam == SIMODER_UI_TIMER_ID) {
             LAST_TICK_MS.store(crate::win32_console::unix_time_ms(), Ordering::Release);
             drain_pending_js_evals(hwnd_val);
-            drain_mod_actions();
+            drain_game_thread_calls(&PENDING_MOD_ACTIONS);
+            drain_game_thread_calls(&PENDING_DEBUG_TOOL_OVERLAYS);
             if let Some(cb) = *callback_slot().lock() {
                 cb(hwnd_val);
             }
@@ -738,9 +777,8 @@ pub fn shutdown_window_dispatch() {
     DISPATCH_CLOSED.store(true, Ordering::Release);
     MODAL_OVERLAY_ACTIVE.store(false, Ordering::Release);
     *callback_slot().lock() = None;
-    for action in PENDING_MOD_ACTIONS.lock().drain(..) {
-        let _ = action.reply.send(Err("window dispatch shutting down".into()));
-    }
+    reject_game_thread_calls(&PENDING_MOD_ACTIONS);
+    reject_game_thread_calls(&PENDING_DEBUG_TOOL_OVERLAYS);
     {
         let mut queue = pending_js_evals().lock();
         while let Some(req) = queue.pop_front() {

@@ -499,9 +499,10 @@ mod native {
 
             let reg_db: FnRegisterDatabase = transmute(bridge.register_database);
             if reg_db(p_rm, 1, p_db, SIMODER_DATABASE_PRIORITY) == 0 {
+                /* @summary Retain the database when failed registration leaves its ownership uncertain. */
                 let _ = istream_release(stream_ptr);
-                let _ = release(obj_ptr);
-                return Err("IResourceManager::RegisterDatabase returned false".into());
+                *guard = Some(MountedDbState::Uncertain { db_ptr: db_addr });
+                return Err("IResourceManager::RegisterDatabase returned false; resource state is indeterminate and requires restart".into());
             }
 
             // `DatabasePackedFile` owns its own ref to `stream_ptr` via `SetStream`; drop ours.

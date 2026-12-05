@@ -13,6 +13,7 @@ use simoder_mods::{
     NativeModuleScopeState, SD_CONTRACT_SHA256_HEX, SD_READY_MENU, SD_READY_RUNTIME,
     SdHandle, SdLifecycleState, SdModuleDescriptorV2, SdResult,
     build_retail_debug_tools_overlay_package,
+    build_retail_debug_tool_resources,
 };
 
 struct MockNativeMcpModule {
@@ -221,4 +222,62 @@ fn openscp_debug_tools_overlay_builder_rejects_empty_packages_deterministically(
     )
     .expect_err("Missing debug tool definitions must fail deterministically");
     assert!(err.to_string().contains(&format!("0x{:08X}", DEBUG_TOOLS[0])));
+}
+
+/// @summary Prepare all three debug-tool replacements without publishing partial resources.
+#[test]
+fn debug_tool_resources_are_owner_scoped_validated_and_hashed() {
+    use simoder_core::{Digest, Sha256, Tgi, hex};
+    use simoder_formats::{Key, Kind, PropType, Property, PropertyFile, Value, build_resource_overlay};
+    use simoder_formats::sc_properties::PropertyEncoding;
+    use simoder_mods::{HASH_PARENT, HASH_TOOL_CATEGORY, HASH_UI_TOOL_CATEGORY, LIVE_TOOL_PARENT, PROP_TYPE_ID, RawResourceOperation, TOOL_GROUP};
+
+    let make_key = |hash, instance| Property {
+        hash,
+        prop_type: PropType::Key,
+        kind: Kind::Scalar(Value::Key(Key { type_id: PROP_TYPE_ID, group: TOOL_GROUP, instance })),
+        encoding: PropertyEncoding::default(),
+    };
+    let payload = PropertyFile {
+        values: vec![
+            make_key(HASH_TOOL_CATEGORY, 0x11111111),
+            make_key(HASH_UI_TOOL_CATEGORY, 0x22222222),
+            make_key(HASH_PARENT, 0x33333333),
+        ],
+        claimed_count: 3,
+    }.encode_canonical().unwrap();
+    let entries: Vec<_> = DEBUG_TOOLS.iter().map(|instance| (
+        Tgi { type_id: PROP_TYPE_ID, group: TOOL_GROUP, instance: *instance }, payload.clone()
+    )).collect();
+    let temp = tempfile::tempdir().unwrap();
+    let package = temp.path().join("game.package");
+    std::fs::write(&package, build_resource_overlay(&entries).unwrap()).unwrap();
+    let (resources, patches) = build_retail_debug_tool_resources(&package, "simoder.devtools", None, None).unwrap();
+    assert_eq!(resources.len(), 3);
+    assert_eq!(patches.len(), 3);
+    for (resource, expected_instance) in resources.iter().zip(DEBUG_TOOLS) {
+        assert_eq!(resource.owner, "simoder.devtools");
+        assert_eq!(resource.operation, RawResourceOperation::Replace);
+        assert_eq!(resource.id, format!("{PROP_TYPE_ID:08X}:{TOOL_GROUP:08X}:{expected_instance:016X}"));
+        assert_eq!(resource.sha256, hex::encode(Sha256::digest(&resource.bytes)));
+        let decoded = PropertyFile::parse(&resource.bytes).unwrap();
+        for (hash, expected) in [(HASH_TOOL_CATEGORY, DEFAULT_CATEGORY), (HASH_UI_TOOL_CATEGORY, DEFAULT_UI_CATEGORY), (HASH_PARENT, LIVE_TOOL_PARENT)] {
+            assert!(matches!(decoded.get(hash).map(|p| &p.kind), Some(Kind::Scalar(Value::Key(key))) if key.instance == expected));
+        }
+    }
+    assert!(build_retail_debug_tool_resources(&package, "../bad", None, None).is_err());
+    std::fs::write(&package, build_resource_overlay(&entries[..2]).unwrap()).unwrap();
+    assert!(build_retail_debug_tool_resources(&package, "simoder.devtools", None, None).is_err());
+}
+
+/// @summary Qualify debug-tool preparation against an explicitly supplied local retail package.
+#[test]
+#[ignore = "requires SIMODER_RETAIL_PACKAGE pointing to an installed retail package"]
+fn debug_tool_resources_prepare_from_local_retail_package() {
+    let path = std::env::var_os("SIMODER_RETAIL_PACKAGE").expect("SIMODER_RETAIL_PACKAGE must be set");
+    let (resources, patches) = build_retail_debug_tool_resources(
+        std::path::Path::new(&path), "simoder.devtools", None, None,
+    ).expect("retail package must contain valid debug-tool definitions");
+    assert_eq!(resources.len(), 3);
+    assert_eq!(patches.len(), 3);
 }

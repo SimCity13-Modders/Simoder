@@ -12,10 +12,15 @@ pub use sc_properties::debug_tools::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use simoder_formats::{Package, write_uncompressed_overlay};
+use simoder_core::{Digest, Sha256, hex};
+use simoder_formats::{OverlayEntry, Package, write_uncompressed_overlay};
 
 use super::SdResult;
-use crate::types::{ModError, is_valid_mod_id};
+use crate::manager::ActiveRawResource;
+use crate::types::{ModError, RawResourceOperation, is_valid_mod_id};
+
+/// @summary Owner of the session-scoped diagnostic tool resource overlay.
+pub const DEBUG_TOOL_RESOURCE_OWNER: &str = "simoder.devtools.debug_tools";
 
 /// MCP tool annotations attached to a mod-registered or built-in tool descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,14 +226,51 @@ pub fn build_retail_debug_tools_overlay_package(
     category: Option<u32>,
     ui_category: Option<u32>,
 ) -> Result<(Vec<u8>, Vec<DebugToolPatch>), ModError> {
-    let package = Package::open(base_package_path).map_err(|e| ModError::Format(e.into()))?;
-    let (entries, patches) = build_debug_tools_overlay(
-        &package,
-        category.unwrap_or(DEFAULT_CATEGORY),
-        ui_category.unwrap_or(DEFAULT_UI_CATEGORY),
-    )
-    .map_err(ModError::PackageValidation)?;
+    let (entries, patches) = prepare_debug_tool_entries(base_package_path, category, ui_category)?;
     let dbpf_bytes =
         write_uncompressed_overlay(&entries).map_err(|e| ModError::Format(e.into()))?;
     Ok((dbpf_bytes, patches))
+}
+
+/// @summary Build owner-scoped in-memory replacements for the retail debug-tool definitions.
+/// @param base_package_path Path to the game-owned package containing all three definitions.
+/// @param owner Stable owner identifier used when publishing the prepared resources.
+/// @param category Optional replacement menu category.
+/// @param ui_category Optional replacement UI category.
+/// @return Three validated replacement payloads and their patch descriptions.
+pub fn build_retail_debug_tool_resources(
+    base_package_path: &Path,
+    owner: &str,
+    category: Option<u32>,
+    ui_category: Option<u32>,
+) -> Result<(Vec<ActiveRawResource>, Vec<DebugToolPatch>), ModError> {
+    if !is_valid_mod_id(owner) {
+        return Err(ModError::ManifestValidation("invalid debug-tool resource owner".into()));
+    }
+    let (entries, patches) = prepare_debug_tool_entries(base_package_path, category, ui_category)?;
+    let resources = entries.into_iter().map(|entry| {
+        let sha256 = hex::encode(Sha256::digest(&entry.data));
+        ActiveRawResource {
+            owner: owner.to_string(),
+            id: format!("{:08X}:{:08X}:{:016X}", entry.id.type_id, entry.id.group, entry.id.instance),
+            operation: RawResourceOperation::Replace,
+            sha256,
+            bytes: entry.data,
+        }
+    }).collect();
+    Ok((resources, patches))
+}
+
+/// @summary Parse and prepare all three definitions before any resource is published.
+fn prepare_debug_tool_entries(
+    base_package_path: &Path,
+    category: Option<u32>,
+    ui_category: Option<u32>,
+) -> Result<(Vec<OverlayEntry>, Vec<DebugToolPatch>), ModError> {
+    let package = Package::open(base_package_path).map_err(|e| ModError::Format(e.into()))?;
+    build_debug_tools_overlay(
+        &package,
+        category.unwrap_or(DEFAULT_CATEGORY),
+        ui_category.unwrap_or(DEFAULT_UI_CATEGORY),
+    ).map_err(ModError::PackageValidation)
 }

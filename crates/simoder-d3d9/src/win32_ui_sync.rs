@@ -12,7 +12,10 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use simoder_core::{LogLevel, LogSourceType};
-use simoder_mods::{KeybindDescriptor, KeybindSnapshotEntry, RESERVED_BASE_MOD_ID};
+use simoder_mods::{
+    DEBUG_TOOLS, DEBUG_TOOL_RESOURCE_OWNER, KeybindDescriptor, KeybindSnapshotEntry, PROP_TYPE_ID,
+    RESERVED_BASE_MOD_ID, TOOL_GROUP, build_retail_debug_tool_resources,
+};
 
 use crate::base_bridge::{BaseRuntimeHost, ModsActionBackend, UiStateHost};
 use crate::base_hot_reload::{
@@ -642,6 +645,74 @@ fn sync_raw_resources_on_game_thread() {
             &format!("In-memory raw-resources sync deferred/failed: {err}"),
         ),
     }
+}
+
+/// Install the retail debug-tool overlay (`simoder.devtools.debug_tools`) by locating the base
+/// retail package, building the three owner-scoped replacements, and re-synchronizing in-memory
+/// raw resources on the owning game thread. Returns the patch summary and an honest
+/// `selectableVerified` flag (`false` until in-game qualification proves the tools execute).
+pub(crate) fn install_debug_tool_overlay(category: u32, ui_category: u32) -> Result<String, String> {
+    let runtime = global_simoder_runtime();
+    let game_root = runtime
+        .game_root()
+        .ok_or_else(|| "game root is not available yet".to_string())?;
+    let base_package = locate_debug_tool_base_package(&game_root.join("SimCityData"))
+        .ok_or_else(|| {
+            "no SimCityData package contains the three retail debug-tool definitions".to_string()
+        })?;
+    let category = (category != 0).then_some(category);
+    let ui_category = (ui_category != 0).then_some(ui_category);
+    let (resources, patches) = build_retail_debug_tool_resources(
+        &base_package,
+        DEBUG_TOOL_RESOURCE_OWNER,
+        category,
+        ui_category,
+    )
+    .map_err(|error| format!("debug-tool overlay build failed: {error}"))?;
+    runtime.set_debug_tool_overlay(resources);
+    let bridge_ready = is_resource_bridge_ready();
+    sync_raw_resources_on_game_thread();
+    let payload = serde_json::json!({
+        "provider": "sc-properties::debug_tools::build_debug_tools_overlay",
+        "patches": patches,
+        "resourceBridgeReady": bridge_ready,
+        "selectableVerified": false,
+        "note": if bridge_ready {
+            "Overlay synchronized with IResourceManager; menu visibility and executable tool implementations require in-game qualification."
+        } else {
+            "Overlay staged for the next resource-bridge sync; the resource bridge is not ready yet."
+        }
+    });
+    serde_json::to_string(&payload).map_err(|error| error.to_string())
+}
+
+/// Locate the [`Path`] to the `SimCityData` package containing all three retail debug-tool
+/// property definitions (`0x00B1B104:0x09878A01:{0x53B77423,0xA2AA4268,0xB65E1F2E}`).
+fn locate_debug_tool_base_package(simcity_data: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(simcity_data).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("package"))
+        {
+            continue;
+        }
+        let Ok(package) = simoder_formats::Package::open(&path) else {
+            continue;
+        };
+        let has_all = DEBUG_TOOLS.iter().all(|instance| {
+            package.entries().iter().any(|entry| {
+                entry.id.type_id == PROP_TYPE_ID
+                    && entry.id.group == TOOL_GROUP
+                    && entry.id.instance == *instance
+            })
+        });
+        if has_all {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Unmount Simoder-owned UI when there is no valid Base renderer.
