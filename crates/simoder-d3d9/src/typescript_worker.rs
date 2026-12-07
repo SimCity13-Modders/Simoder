@@ -31,6 +31,11 @@ const MAX_REQUEST: u64 = 64 * 1024;
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 const WORKER_MEMORY_LIMIT: usize = 768 * 1024 * 1024;
 
+type CompileResult = Result<simoder_typescript::CompiledTypeScript, String>;
+type CompileReceiver = Receiver<CompileResult>;
+type WorkerStart = Result<(CompileReceiver, Option<OwnedHandle>), String>;
+type WorkerStartWithJob = Result<(CompileReceiver, OwnedHandle), String>;
+
 #[derive(Serialize, Deserialize)]
 struct Request { root: PathBuf, entry: String, cache_key: [u8; 32] }
 
@@ -46,7 +51,7 @@ static CACHE_KEY: OnceLock<Result<[u8; 32], String>> = OnceLock::new();
 pub extern "system" fn SimoderTypeScriptCompilerW(
     _window: isize, _instance: isize, _command: *const u16, _show: i32,
 ) {
-    let response = std::panic::catch_unwind(|| -> Result<simoder_typescript::CompiledTypeScript, String> {
+    let response = std::panic::catch_unwind(|| -> CompileResult {
         let mut bytes = Vec::new();
         std::io::stdin().take(MAX_REQUEST + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_REQUEST { return Err("compiler request exceeds limit".into()); }
@@ -64,7 +69,7 @@ pub extern "system" fn SimoderTypeScriptCompilerW(
 
 /// Return a cached bundle directly or spawn the exact loaded DLL in an isolated, memory-limited worker.
 #[cfg(not(test))]
-pub(crate) fn start(root: &Path, entry: &str) -> Result<(Receiver<Result<simoder_typescript::CompiledTypeScript, String>>, Option<OwnedHandle>), String> {
+pub(crate) fn start(root: &Path, entry: &str) -> WorkerStart {
     let dll = crate::win32_loader::proxy_module_path().ok_or("cannot locate the loaded proxy DLL")?;
     let cache_key = CACHE_KEY.get_or_init(|| load_cache_key(&dll))
         .as_ref().map_err(|error| format!("cannot initialize TypeScript cache: {error}"))?;
@@ -76,7 +81,7 @@ fn start_cached_or_with_dll(
     entry: &str,
     dll: &Path,
     cache_key: &[u8; 32],
-) -> Result<(Receiver<Result<simoder_typescript::CompiledTypeScript, String>>, Option<OwnedHandle>), String> {
+) -> WorkerStart {
     if let Some(cached) = simoder_typescript::read_cached_with_key(root, entry, cache_key)
         .map_err(|error| format!("TypeScript compilation failed: {error:#}"))?
     {
@@ -88,7 +93,7 @@ fn start_cached_or_with_dll(
     Ok((receiver, Some(job)))
 }
 
-fn start_with_dll(root: &Path, entry: &str, dll: &Path, cache_key: &[u8; 32]) -> Result<(Receiver<Result<simoder_typescript::CompiledTypeScript, String>>, OwnedHandle), String> {
+fn start_with_dll(root: &Path, entry: &str, dll: &Path, cache_key: &[u8; 32]) -> WorkerStartWithJob {
     let request = serde_json::to_vec(&Request { root: root.to_path_buf(), entry: entry.to_owned(), cache_key: *cache_key }).map_err(|e| e.to_string())?;
     if request.len() as u64 > MAX_REQUEST { return Err("TypeScript compiler request exceeds limit".into()); }
     let system = system_directory()?;
@@ -185,7 +190,7 @@ fn load_cache_key(dll: &Path) -> Result<[u8; 32], String> {
     }
 }
 
-fn exchange(input: OwnedHandle, output: OwnedHandle, process: OwnedHandle, request: &[u8]) -> Result<simoder_typescript::CompiledTypeScript, String> {
+fn exchange(input: OwnedHandle, output: OwnedHandle, process: OwnedHandle, request: &[u8]) -> CompileResult {
     let mut input = std::fs::File::from(input);
     input.write_all(request).map_err(|e| e.to_string())?;
     drop(input);
@@ -199,7 +204,7 @@ fn exchange(input: OwnedHandle, output: OwnedHandle, process: OwnedHandle, reque
     if unsafe { GetExitCodeProcess(process.as_raw_handle() as HANDLE, &mut exit_code) } == 0 || exit_code != 0 {
         return Err(format!("TypeScript worker exited with code {exit_code}"));
     }
-    let response: Result<simoder_typescript::CompiledTypeScript, String> = serde_json::from_slice(&bytes)
+    let response: CompileResult = serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid TypeScript worker response: {e}"))?;
     response.map_err(|error| format!("TypeScript compilation failed: {error}"))
 }

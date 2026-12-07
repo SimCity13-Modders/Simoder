@@ -66,6 +66,8 @@ struct NativeDto {
     entry: String,
     #[serde(alias = "contractVersion", default = "default_native_abi")]
     abi: u32,
+    #[serde(alias = "abiMinor", alias = "contractMinor", default)]
+    abi_minor: Option<u32>,
     sha256: Option<String>,
 }
 
@@ -278,11 +280,19 @@ fn resolve_native(directory: &Path, dto: NativeDto) -> Result<NativeModConfig, M
             dto.entry
         )));
     }
-    if dto.abi != crate::native_host::SD_U2A_HOST_VERSION {
+    if dto.abi != crate::native_host::SD_ABI_MAJOR {
         return Err(ModError::ManifestValidation(format!(
-            "unsupported native host ABI version {}; expected {}",
+            "unsupported native host ABI major {}; expected {}",
             dto.abi,
-            crate::native_host::SD_U2A_HOST_VERSION
+            crate::native_host::SD_ABI_MAJOR
+        )));
+    }
+    let abi_minor = dto.abi_minor.unwrap_or(0);
+    if abi_minor > crate::native_host::SD_ABI_MINOR {
+        return Err(ModError::ManifestValidation(format!(
+            "unsupported native host ABI minor {}; host supports up to {}",
+            abi_minor,
+            crate::native_host::SD_ABI_MINOR
         )));
     }
     let resolved_path = assets::resolve_safe_relative_path(directory, &dto.entry, None)?;
@@ -306,6 +316,7 @@ fn resolve_native(directory: &Path, dto: NativeDto) -> Result<NativeModConfig, M
     Ok(NativeModConfig {
         entry: dto.entry,
         abi: dto.abi,
+        abi_minor,
         expected_sha256,
         resolved_path,
     })

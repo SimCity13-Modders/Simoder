@@ -10,10 +10,9 @@ use serde_json::json;
 use simoder_mods::{
     DEBUG_TOOLS, DEFAULT_CATEGORY, DEFAULT_UI_CATEGORY, HostToolRegistry, ModToolAnnotations,
     ModToolDescriptor, NativeModuleCallbacks, NativeModuleHost, NativeModuleRegistration,
-    NativeModuleScopeState, SD_CONTRACT_SHA256_HEX, SD_READY_MENU, SD_READY_RUNTIME,
-    SdHandle, SdLifecycleState, SdModuleDescriptorV2, SdResult,
-    build_retail_debug_tools_overlay_package,
-    build_retail_debug_tool_resources,
+    NativeModuleScopeState, SD_CONTRACT_SHA256_HEX, SD_READY_MENU, SD_READY_RUNTIME, SdHandle,
+    SdLifecycleState, SdModuleDescriptorV2, SdModuleDescriptorV2Ex, SdResult,
+    build_retail_debug_tools_overlay_package, build_retail_debug_tool_resources,
 };
 
 struct MockNativeMcpModule {
@@ -280,4 +279,174 @@ fn debug_tool_resources_prepare_from_local_retail_package() {
     ).expect("retail package must contain valid debug-tool definitions");
     assert_eq!(resources.len(), 3);
     assert_eq!(patches.len(), 3);
+}
+
+struct CompatCallbacks {
+    contract_sha256: [u8; 32],
+    ex: Option<SdModuleDescriptorV2Ex>,
+    ex_result: SdResult,
+}
+
+impl CompatCallbacks {
+    fn new(contract_sha256: [u8; 32]) -> Self {
+        Self {
+            contract_sha256,
+            ex: None,
+            ex_result: SdResult::Ok,
+        }
+    }
+
+    fn with_ex(mut self, ex: SdModuleDescriptorV2Ex) -> Self {
+        self.ex = Some(ex);
+        self
+    }
+
+    fn with_ex_result(mut self, result: SdResult) -> Self {
+        self.ex_result = result;
+        self
+    }
+}
+
+impl NativeModuleCallbacks for CompatCallbacks {
+    fn query_v2(&self, host_version: u32, descriptor: &mut SdModuleDescriptorV2) -> SdResult {
+        if host_version != 2 {
+            return SdResult::Version;
+        }
+        let result = descriptor.fill_canonical();
+        descriptor.contract_sha256 = self.contract_sha256;
+        result
+    }
+
+    fn query_v2_ex(
+        &self,
+        host_version: u32,
+        descriptor: &mut SdModuleDescriptorV2Ex,
+    ) -> Option<SdResult> {
+        if host_version != 2 {
+            return Some(SdResult::Version);
+        }
+        let ex = self.ex?;
+        *descriptor = ex;
+        descriptor.contract_sha256 = self.contract_sha256;
+        Some(self.ex_result)
+    }
+
+    fn prepare_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+
+    fn admit_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+
+    fn quiesce_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+
+    fn drain_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+}
+
+fn compat_registration(module_id: &str) -> NativeModuleRegistration {
+    let sha = "b".repeat(64);
+    NativeModuleRegistration {
+        module_id: module_id.into(),
+        expected_sha256: sha.clone(),
+        observed_sha256: sha,
+        source_size_bytes: 4096,
+        mapped_image_bytes: 8192,
+        native_trust_approved: true,
+    }
+}
+
+fn ex_descriptor() -> SdModuleDescriptorV2Ex {
+    let mut descriptor = SdModuleDescriptorV2Ex::new_for_query();
+    descriptor.header.size = 56;
+    descriptor.header.version = 1;
+    descriptor.abi_major = 2;
+    descriptor.abi_minor = 1;
+    descriptor.min_host_minor = 0;
+    descriptor.feature_bits = 0;
+    descriptor
+}
+
+#[test]
+fn native_host_accepts_old_v2_contract_digest_for_compatible_layout() {
+    let mut host = NativeModuleHost::with_limits(2, 4);
+    let callbacks = Arc::new(CompatCallbacks::new([0xAA; 32]));
+    let owner = host
+        .prepare_module(
+            &compat_registration("author.old-v2"),
+            callbacks as Arc<dyn NativeModuleCallbacks>,
+        )
+        .expect("compatible v2 layout must be accepted even with an older digest");
+    assert_eq!(
+        host.generation_state(owner),
+        Some(NativeModuleScopeState::Prepared)
+    );
+}
+
+#[test]
+fn native_host_accepts_abi_2_1_query_ex() {
+    let mut host = NativeModuleHost::with_limits(2, 4);
+    let callbacks = Arc::new(
+        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES)
+            .with_ex(ex_descriptor()),
+    );
+    let owner = host
+        .prepare_module(
+            &compat_registration("author.v21"),
+            callbacks as Arc<dyn NativeModuleCallbacks>,
+        )
+        .expect("ABI 2.1 QueryV2Ex must be accepted");
+    assert_eq!(
+        host.generation_state(owner),
+        Some(NativeModuleScopeState::Prepared)
+    );
+}
+
+#[test]
+fn native_host_rejects_incompatible_abi_2_1_descriptors() {
+    let mut host = NativeModuleHost::with_limits(8, 16);
+
+    let mut future_minor = ex_descriptor();
+    future_minor.abi_minor = 2;
+    let callbacks = Arc::new(
+        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES)
+            .with_ex(future_minor),
+    );
+    assert_eq!(
+        host.prepare_module(
+            &compat_registration("author.future-minor"),
+            callbacks as Arc<dyn NativeModuleCallbacks>,
+        ),
+        Err(SdResult::Version)
+    );
+
+    let mut feature = ex_descriptor();
+    feature.feature_bits = 1;
+    let callbacks = Arc::new(
+        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES).with_ex(feature),
+    );
+    assert_eq!(
+        host.prepare_module(
+            &compat_registration("author.unknown-feature"),
+            callbacks as Arc<dyn NativeModuleCallbacks>,
+        ),
+        Err(SdResult::Version)
+    );
+
+    let callbacks = Arc::new(
+        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES)
+            .with_ex(ex_descriptor())
+            .with_ex_result(SdResult::Version),
+    );
+    assert_eq!(
+        host.prepare_module(
+            &compat_registration("author.ex-version"),
+            callbacks as Arc<dyn NativeModuleCallbacks>,
+        ),
+        Err(SdResult::Version)
+    );
 }

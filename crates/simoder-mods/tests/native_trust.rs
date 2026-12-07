@@ -33,6 +33,44 @@ fn native_and_script_manifests_validate_paths_extensions_and_aliases() {
     assert_eq!(native.abi, 2);
     assert_eq!(native.expected_sha256.as_deref(), Some(sha.as_str()));
 
+    // 1b. Additive ABI minor is accepted; a future minor is rejected.
+    fs::write(
+        addon_dir.join("mod.toml"),
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+             [native]\nentry = \"custom_addon.dll\"\nabi = 2\nabiMinor = 1\nsha256 = \"{sha}\"\n"
+        ),
+    )
+    .unwrap();
+    let minor_def = load_mod_definition(&addon_dir).unwrap();
+    assert_eq!(minor_def.native().unwrap().abi_minor, 1);
+
+    fs::write(
+        addon_dir.join("mod.toml"),
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+             [native]\nentry = \"custom_addon.dll\"\nabi = 2\nabiMinor = 2\nsha256 = \"{sha}\"\n"
+        ),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_mod_definition(&addon_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+
+    // Restore the baseline manifest for the remaining cases.
+    fs::write(
+        addon_dir.join("mod.toml"),
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+             [native]\nentry = \"custom_addon.dll\"\nabi = 2\nsha256 = \"{sha}\"\n"
+        ),
+    )
+    .unwrap();
+
     // 2. Also accept `format = "simoder.native-devtool"` + `[native] module = ...`, `contractVersion = 2`
     fs::write(
         addon_dir.join("mod.toml"),

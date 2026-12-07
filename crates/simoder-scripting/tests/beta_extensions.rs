@@ -119,7 +119,7 @@ fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() 
     let scheduler = ScriptScheduler::new(FaultPolicy::Regular);
     let host = MockPropHost::new();
 
-    let luau_ok = luau_def(
+    let mut luau_ok = luau_def(
         "author.mixed-luau",
         r#"
             return {
@@ -136,7 +136,7 @@ fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() 
         "#,
         vec![],
     );
-    let js_bad = js_def(
+    let mut js_bad = js_def(
         "author.mixed-js",
         r#"
             let count = 0;
@@ -150,6 +150,11 @@ fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() 
         "#,
         vec![],
     );
+    // Cold VM/compiler setup can exceed the production 2 ms budget under a
+    // loaded parallel test run; this test exercises scheduler mixing, not the
+    // per-callback deadline.
+    luau_ok.limits.budget_ms = 10;
+    js_bad.limits.budget_ms = 10;
 
     let luau_id = scheduler
         .stage_script(&luau_ok, PropHostAccess::Attached(host.clone()))

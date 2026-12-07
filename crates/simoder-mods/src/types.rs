@@ -546,8 +546,10 @@ pub struct ScriptModConfig {
 pub struct NativeModConfig {
     /// Normalized relative POSIX path to the `.dll` module inside the mod directory.
     pub entry: String,
-    /// Declared host ABI contract version (must match ABI `2`).
+    /// Declared host ABI major contract version (must match ABI `2`).
     pub abi: u32,
+    /// Declared additive host ABI minor (defaults to `0` when omitted).
+    pub abi_minor: u32,
     /// Optional lowercase 64-character SHA-256 hex digest pinned in the manifest.
     pub expected_sha256: Option<String>,
     /// Verified safe non-symlink absolute path to `entry`.

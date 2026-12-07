@@ -247,11 +247,11 @@ impl CrossModHost for SchedulerCrossModHost {
                     Some(Instant::now() + Duration::from_millis(CROSS_MOD_CHAIN_BUDGET_MS)),
                 )?;
                 let remaining_ms = state.frames.remaining_ms().map(|ms| ms.max(1) as u32);
-                let vm = state.active_vms.remove(target_mod_id).ok_or_else(|| {
+                let vm = state.active_vms.remove(target_mod_id).ok_or(
                     ScriptError::ReentryLimitExceeded {
                         max_depth: crate::config::MAX_CROSS_VM_REENTRY_DEPTH,
-                    }
-                })?;
+                    },
+                )?;
                 (Some((vm, desc.owner)), None, remaining_ms)
             } else if let Some(ext) = state.external_cross_mod.clone() {
                 let target = HookTargetId {
@@ -320,7 +320,7 @@ impl CrossModHost for SchedulerCrossModHost {
         let node = state.arena.get(handle.object_key).ok_or_else(|| {
             ScriptError::StaleHandle("proxy object was retired or freed".into())
         })?;
-        if &node.owner != &handle.owner {
+        if node.owner != handle.owner {
             return Err(ScriptError::StaleHandle("proxy owner mismatch".into()));
         }
         Ok(node.fields.get(field).cloned().unwrap_or_else(HookValue::nil))
@@ -337,7 +337,7 @@ impl CrossModHost for SchedulerCrossModHost {
         let node = state.arena.get_mut(handle.object_key).ok_or_else(|| {
             ScriptError::StaleHandle("proxy object was retired or freed".into())
         })?;
-        if &node.owner != &handle.owner {
+        if node.owner != handle.owner {
             return Err(ScriptError::StaleHandle("proxy owner mismatch".into()));
         }
         if node.frozen {
@@ -382,7 +382,7 @@ impl CrossModHost for SchedulerCrossModHost {
     fn retire_proxy(&self, handle: &ProxyHandle) {
         let mut state = self.state.lock();
         if let Some(node) = state.arena.get(handle.object_key)
-            && &node.owner == &handle.owner
+            && node.owner == handle.owner
         {
             let fid = node.dispatch_frame_id;
             if fid != 0 {

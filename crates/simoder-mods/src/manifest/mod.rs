@@ -301,6 +301,7 @@ fn fingerprint_with_manifest_bytes(
         hasher.update(b"native\0");
         hasher.update(native.entry.as_bytes());
         hasher.update(native.abi.to_le_bytes());
+        hasher.update(native.abi_minor.to_le_bytes());
         if let Some(sha) = &native.expected_sha256 {
             hasher.update(sha.as_bytes());
         }

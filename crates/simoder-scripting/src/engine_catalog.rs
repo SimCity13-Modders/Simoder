@@ -204,7 +204,7 @@ impl EngineEventCatalog {
             .profiles
             .iter()
             .find(|p| p.event == event)
-            .ok_or_else(|| CatalogLookupError::UnsupportedEvent {
+            .ok_or(CatalogLookupError::UnsupportedEvent {
                 event,
                 reason: match event {
                     // The cGameUI loading-screen lifecycle addresses from the local OpenSC5 map

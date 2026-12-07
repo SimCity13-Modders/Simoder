@@ -116,7 +116,8 @@ end }}
 
 fn simoder_gallery_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("SIMODER_GALLERY_DIR") {
-        return PathBuf::from(dir);
+        let path = PathBuf::from(dir);
+        return std::fs::canonicalize(&path).unwrap_or(path);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for rel in [
@@ -127,7 +128,9 @@ fn simoder_gallery_dir() -> PathBuf {
     ] {
         let candidate = root.join(rel);
         if candidate.join("mod.toml").is_file() {
-            return candidate;
+            // The checkout may expose the gallery through a junction; the
+            // sandboxed loader rejects links, so resolve the real directory.
+            return std::fs::canonicalize(&candidate).unwrap_or(candidate);
         }
     }
     root.join("Simoder-DevTools/mods/simoder.ui_gallery")

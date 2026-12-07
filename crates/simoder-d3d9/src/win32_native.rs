@@ -8,6 +8,7 @@ use std::fs;
 use std::mem::transmute;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -16,8 +17,9 @@ use simoder_formats::LoaderConfig;
 use simoder_mods::{
     MAX_NATIVE_SOURCE_DLL_BYTES, ModDefinition, NATIVE_TRUST_FILE_NAME, NativeModConfig,
     NativeModStatus, NativeModUiRecord, NativeModuleCallbacks, NativeModuleRegistration,
-    NativeTrustDecision, NativeTrustStore, RESERVED_BASE_MOD_ID, SD_U2A_HOST_VERSION, SdHandle,
-    SdModuleDescriptorV2, SdResult, load_base_mod_definition, load_mod_definition,
+    NativeTrustDecision, NativeTrustStore, RESERVED_BASE_MOD_ID, SD_ABI_MAJOR, SD_ABI_MINOR,
+    SD_CONTRACT_SHA256_BYTES, SD_U2A_HOST_VERSION, SdHandle, SdModuleDescriptorV2,
+    SdModuleDescriptorV2Ex, SdResult, load_base_mod_definition, load_mod_definition,
     reject_reparse_or_symlink,
 };
 
@@ -108,18 +110,52 @@ struct SdModuleDescriptorV2Raw {
     contract_sha256: [u8; 32],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SdModuleDescriptorV2ExRaw {
+    header: SdHeaderRaw,
+    abi_major: u32,
+    abi_minor: u32,
+    min_host_minor: u32,
+    feature_bits: u32,
+    contract_sha256: [u8; 32],
+}
+
 type FnQueryV2 = extern "C" fn(u32, *mut SdModuleDescriptorV2Raw) -> u32;
+type FnQueryV2Ex = extern "C" fn(u32, *mut SdModuleDescriptorV2ExRaw) -> u32;
 type FnPrepareV2 = extern "C" fn(*const SdHostApiV2Raw) -> u32;
 type FnAdmitV2 = extern "C" fn(SdHandleRaw) -> u32;
 type FnQuiesceV2 = extern "C" fn(SdHandleRaw) -> u32;
 type FnDrainV2 = extern "C" fn(SdHandleRaw) -> u32;
 
 struct Win32NativeCallbacks {
+    module_id: String,
     query_fn: FnQueryV2,
+    query_v2_ex_fn: Option<FnQueryV2Ex>,
     prepare_fn: FnPrepareV2,
     admit_fn: FnAdmitV2,
     quiesce_fn: FnQuiesceV2,
     drain_fn: FnDrainV2,
+    warned_contract: AtomicBool,
+}
+
+impl Win32NativeCallbacks {
+    fn warn_if_unknown_contract(&self, digest: &[u8; 32]) {
+        if digest != &SD_CONTRACT_SHA256_BYTES
+            && !self.warned_contract.swap(true, Ordering::Relaxed)
+        {
+            emit_log(
+                LogLevel::Warning,
+                LogSourceType::Loader,
+                &self.module_id,
+                &format!(
+                    "Native module advertises compatible contract digest {} (baseline {}); accepting by ABI major/minor",
+                    hex::encode(digest),
+                    hex::encode(SD_CONTRACT_SHA256_BYTES)
+                ),
+            );
+        }
+    }
 }
 
 impl NativeModuleCallbacks for Win32NativeCallbacks {
@@ -143,7 +179,43 @@ impl NativeModuleCallbacks for Win32NativeCallbacks {
         descriptor.reserved0 = raw.reserved0;
         descriptor.reserved1 = raw.reserved1;
         descriptor.contract_sha256 = raw.contract_sha256;
-        SdResult::from_repr(code).unwrap_or(SdResult::Invalid)
+        let result = SdResult::from_repr(code).unwrap_or(SdResult::Invalid);
+        if result == SdResult::Ok {
+            self.warn_if_unknown_contract(&raw.contract_sha256);
+        }
+        result
+    }
+
+    fn query_v2_ex(
+        &self,
+        host_version: u32,
+        descriptor: &mut SdModuleDescriptorV2Ex,
+    ) -> Option<SdResult> {
+        let query = self.query_v2_ex_fn?;
+        let mut raw = SdModuleDescriptorV2ExRaw {
+            header: SdHeaderRaw {
+                size: descriptor.header.size,
+                version: descriptor.header.version,
+            },
+            abi_major: descriptor.abi_major,
+            abi_minor: descriptor.abi_minor,
+            min_host_minor: descriptor.min_host_minor,
+            feature_bits: descriptor.feature_bits,
+            contract_sha256: descriptor.contract_sha256,
+        };
+        let code = query(host_version, &mut raw);
+        descriptor.header.size = raw.header.size;
+        descriptor.header.version = raw.header.version;
+        descriptor.abi_major = raw.abi_major;
+        descriptor.abi_minor = raw.abi_minor;
+        descriptor.min_host_minor = raw.min_host_minor;
+        descriptor.feature_bits = raw.feature_bits;
+        descriptor.contract_sha256 = raw.contract_sha256;
+        let result = SdResult::from_repr(code).unwrap_or(SdResult::Invalid);
+        if result == SdResult::Ok {
+            self.warn_if_unknown_contract(&raw.contract_sha256);
+        }
+        Some(result)
     }
 
     fn prepare_v2(&self, owner: SdHandle) -> SdResult {
@@ -671,7 +743,7 @@ fn stage_and_admit_native_dll(
         let err_code = unsafe { GetLastError() };
         return Err(format!("LoadLibraryExW failed for '{entry}' (win32={err_code})"));
     }
-    let callbacks = resolve_abi_v2_callbacks(h_mod)
+    let callbacks = resolve_abi_v2_callbacks(h_mod, mod_id)
         .ok_or_else(|| format!("Refused '{entry}': missing required SimoderModule_*V2 exports"))?;
     let reg = NativeModuleRegistration {
         module_id: mod_id.to_string(),
@@ -683,7 +755,12 @@ fn stage_and_admit_native_dll(
     };
     let owner = global_simoder_runtime()
         .load_and_admit_native_module(&reg, callbacks)
-        .map_err(|res| format!("NativeModuleHost rejected admission for '{entry}': {res:?}"))?;
+        .map_err(|res| match res {
+            SdResult::Version => format!(
+                "NativeModuleHost rejected admission for '{entry}': unsupported ABI/contract (SD_VERSION); supported ABI major {SD_ABI_MAJOR}, minor {SD_ABI_MINOR}; rebuild the module against a supported SDK contract"
+            ),
+            other => format!("NativeModuleHost rejected admission for '{entry}': {other:?}"),
+        })?;
     admitted_owners_list().lock().push(owner);
     emit_log(
         LogLevel::Info,
@@ -723,7 +800,10 @@ fn stage_native_dll(
         .then_some(staged_dll)
 }
 
-fn resolve_abi_v2_callbacks(h_mod: HModule) -> Option<Arc<dyn NativeModuleCallbacks>> {
+fn resolve_abi_v2_callbacks(
+    h_mod: HModule,
+    module_id: &str,
+) -> Option<Arc<dyn NativeModuleCallbacks>> {
     unsafe fn load_sym(h_mod: HModule, name: &str) -> Option<FarProc> {
         let cstr = CString::new(name).ok()?;
         // SAFETY: Valid loaded `HMODULE` and NUL-terminated ASCII export symbol name.
@@ -734,16 +814,21 @@ fn resolve_abi_v2_callbacks(h_mod: HModule) -> Option<Arc<dyn NativeModuleCallba
     // SAFETY: Each symbol signature matches `Simoder-SDK/Native/native.h` undecorated `__cdecl` V2 exports.
     unsafe {
         let q = load_sym(h_mod, "SimoderModule_QueryV2")?;
+        let qx = load_sym(h_mod, "SimoderModule_QueryV2Ex")
+            .map(|p| transmute::<FarProc, FnQueryV2Ex>(p));
         let p = load_sym(h_mod, "SimoderModule_PrepareV2")?;
         let a = load_sym(h_mod, "SimoderModule_AdmitV2")?;
         let qu = load_sym(h_mod, "SimoderModule_QuiesceV2")?;
         let d = load_sym(h_mod, "SimoderModule_DrainV2")?;
         Some(Arc::new(Win32NativeCallbacks {
+            module_id: module_id.to_string(),
             query_fn: transmute::<FarProc, FnQueryV2>(q),
+            query_v2_ex_fn: qx,
             prepare_fn: transmute::<FarProc, FnPrepareV2>(p),
             admit_fn: transmute::<FarProc, FnAdmitV2>(a),
             quiesce_fn: transmute::<FarProc, FnQuiesceV2>(qu),
             drain_fn: transmute::<FarProc, FnDrainV2>(d),
+            warned_contract: AtomicBool::new(false),
         }))
     }
 }
