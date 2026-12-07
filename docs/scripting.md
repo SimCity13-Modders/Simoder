@@ -82,6 +82,93 @@ Callbacks run on a loader-owned thread. PROP commands publish after successful
 callbacks, outside the VM lock, through the existing verified float patch path.
 See [PROP scripting API](script-prop-api.md) for names, transactions and observation limits.
 
+## Engine events for Luau, JavaScript and TypeScript mods
+
+The `onEnable(api)` argument exposes the read-only `api.engine` capability.
+`api.engine.version` is the payload contract version. In version 1,
+`api.engine.events()` lists the semantic IDs supported by the running build.
+Use that list before subscribing, since an event can be unavailable even when
+its ID is recognized by the loader.
+
+JavaScript and compiled TypeScript expose the same versioned notification surface
+as `simoder.engine`. The current mod generation owns each subscription.
+QuickJS delivers notifications during the scheduler's normal turns. Each mod
+receives at most one engine callback per turn, within the mod's callback budget.
+
+```luau
+local M = {}
+
+function M.onEnable(api)
+    if api.engine.version ~= 1 then
+        return
+    end
+    for _, id in ipairs(api.engine.events()) do
+        if id == "engine.loading.stage" then
+            api.engine.subscribe(id, function(event)
+                print("Loading stage:", event.stage)
+            end)
+        end
+    end
+end
+
+return M
+```
+
+`subscribe(id, callback)` returns a token. `unsubscribe(token)` returns
+`true` only when it removes a subscription owned by that mod generation.
+Disabling a mod or successfully replacing its generation retires the old
+callbacks. A failed replacement leaves the previous subscriptions active.
+Callbacks run in subscription order during the host's script turn. Pending
+callbacks carry over to the next turn if the shared budget is exhausted.
+Keep callbacks short. An error in one callback does not abort delivery to
+other subscribers.
+
+| Semantic ID | Callback payload |
+|---|---|
+| `engine.loading.stage` | `{ event = "loading-stage", stage = string }`, including `launcher-panels`, `launcher-data` and `region-terrain` |
+| `engine.loading.progress` | `{ event = "loading-progress", progress = { kind = "indeterminate" } }` or a measurement with `kind = "determinate"`, `completed` and `total` |
+| `engine.game.loaded` | `{ event = "game-loaded" }` after the game UI accepts the engine's load-completion notification |
+| `engine.city.ready` | `{ event = "city-ready", cityId, cityUid, regionId }` when the selected game view confirms finalization and identifies the city |
+| `engine.region.updated` | `{ event = "region-updated" }` when the game UI receives a region update notification. The event carries no region ID or list of changes. |
+| `engine.simulation.beats` | `{ event = "simulation-beats", count = number }` for consecutive beat notifications accepted by the game UI |
+| `engine.resources.overlay-mounted` | `{ event = "resource-overlay-mounted" }` after successful registration of Simoder's in-memory overlay |
+| `engine.resources.overlay-unmounted` | `{ event = "resource-overlay-unmounted" }` after successful detachment during resource synchronization |
+| `engine.resources.overlay-uncertain` | `{ event = "resource-overlay-uncertain", operation = "register" }` or `operation = "unregister"` when the resource bridge cannot confirm ownership and requires a restart |
+
+The overlay events describe transitions attempted by Simoder's native resource
+bridge. Replacing an overlay emits an unmount followed by a mount when both
+operations succeed. A synchronization with no database change emits no event.
+
+The game-loaded, region-update and simulation-beat events require a
+compatible Base UI bundle and the EAWebKit bridge. They report the selected
+view's dispatch when it is available. View changes can interrupt delivery.
+A beat batch counts received notifications and carries no absolute tick,
+simulation clock, or loading percentage.
+
+The city-ready event is available with Base bundles that report city
+readiness. The first confirmed city and a change of city both emit it.
+Repeated observations and missing data do not emit it again. The same city
+can emit again after an observed loading or menu transition establishes
+that it was no longer ready.
+
+The host selects subscribers when it admits an observation to the script
+queue. Pending callbacks are never reassigned to a new mod generation.
+An observation still waiting at the source can reach a fresh subscription.
+Progress observations can coalesce between script turns. If the native queue
+fills, it evicts older observations. If the Base delivery queue fills, it skips
+incoming observations. The host logs a warning in either case.
+The loader advertises `engine.loading.progress` with a Base bundle that
+reports launcher work. The panel stage measures the three controllers the
+launcher waits for. The data stage measures settled entries in the current
+batch, including tolerated failures of optional entries. When a measurement
+is unavailable, the event carries indeterminate progress. City loading
+currently has no verified work counter or ETA.
+
+With city readiness available, `engine.loading.stage` reports `complete`
+after a confirmed ready city. Older compatible bundles can report
+`complete` from the engine notification. Closing the loading view alone
+does not establish completion.
+
 ## Compilation, cache and installation
 
 The DLL statically links the Luau compiler and interpreter. Script-only Luau

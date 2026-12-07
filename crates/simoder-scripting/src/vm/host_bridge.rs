@@ -15,6 +15,9 @@ use crate::config::{
     MAX_PROP_COMMANDS_PER_CALLBACK, MAX_PROP_REF_BYTES, PROP_RESOURCE_TYPE_ID,
 };
 use crate::delayed_calls::{DelayClock, DelayedCallPolicyOnNoCity};
+use crate::engine_events::{
+    DeferredEngineEvents, EngineEventId, all_engine_event_ids, supported_engine_event,
+};
 use crate::hooks::HookValue;
 use crate::types::{
     FloatObservation, ModIdentity, PropCommandAction, PropHostAccess, PropertyAlias,
@@ -78,6 +81,8 @@ pub struct HostBridge {
     pub(crate) property_aliases: BTreeMap<String, PropertyAlias>,
     started_at: Instant,
     cross_mod: Mutex<Option<Arc<dyn CrossModHost>>>,
+    pub(crate) engine_events: Mutex<DeferredEngineEvents<ModIdentity, ()>>,
+    pub(crate) engine_support: Mutex<fn(EngineEventId) -> bool>,
     pub(crate) mutable: Mutex<HostBridgeMutableState>,
 }
 
@@ -112,6 +117,8 @@ impl HostBridge {
             property_aliases: definition.property_aliases.clone(),
             started_at: Instant::now(),
             cross_mod: Mutex::new(None),
+            engine_events: Mutex::default(),
+            engine_support: Mutex::new(|_| false),
             mutable: Mutex::new(HostBridgeMutableState {
                 runtime_state: ScriptRuntimeState::Staged,
                 logs: Vec::new(),
@@ -139,6 +146,29 @@ impl HostBridge {
         self.cross_mod.lock().clone().ok_or_else(|| {
             ScriptError::EventError("cross-mod host is unavailable in this VM".into())
         })
+    }
+
+    /// List the semantic notifications available to this mod.
+    pub(crate) fn engine_event_names(&self) -> Vec<&'static str> {
+        let supports = *self.engine_support.lock();
+        all_engine_event_ids().iter().copied().filter(|id| supports(*id))
+            .map(EngineEventId::as_str).collect()
+    }
+
+    /// Reserve a callback token for the current VM generation.
+    pub(crate) fn subscribe_engine_event(&self, name: &str) -> Result<u64, ScriptError> {
+        let supports = *self.engine_support.lock();
+        let event = supported_engine_event(name, supports)?;
+        let state = self.mutable.lock();
+        if state.in_disable || !matches!(state.runtime_state, ScriptRuntimeState::Staged | ScriptRuntimeState::Running) {
+            return Err(ScriptError::StaleHandle("engine subscription owner is retired".into()));
+        }
+        self.engine_events.lock().subscribe_script(self.identity.clone(), event, ())
+    }
+
+    /// Remove exactly one live callback token belonging to this VM.
+    pub(crate) fn unsubscribe_engine_event(&self, token: u64) -> bool {
+        self.engine_events.lock().unsubscribe_script(&self.identity, token)
     }
 
     /// Record a bounded `simoder.log(message)` entry (`<= 2048 B`, buffering up to `128`).

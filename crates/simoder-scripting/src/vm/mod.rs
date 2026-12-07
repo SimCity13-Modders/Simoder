@@ -277,25 +277,32 @@ impl ScriptVm {
         pool: &Arc<AggregateMemoryPool>,
         cross_mod: Option<Arc<dyn CrossModHost>>,
     ) -> Result<Self, ScriptError> {
+        Self::spawn_with_host_capabilities(identity, definition, host_access, pool, cross_mod, |_| false)
+    }
+
+    /// Stage a VM with the scheduler's host-only availability predicate.
+    pub(crate) fn spawn_with_host_capabilities(
+        identity: ModIdentity,
+        definition: &ScriptDefinition,
+        host_access: PropHostAccess,
+        pool: &Arc<AggregateMemoryPool>,
+        cross_mod: Option<Arc<dyn CrossModHost>>,
+        engine_support: fn(crate::EngineEventId) -> bool,
+    ) -> Result<Self, ScriptError> {
         let reservation = pool.reserve(definition.limits.memory_bytes)?;
         let budget = ExecutionBudgetTracker::new();
-        let (bridge, backend) = match definition.language {
-            ScriptLanguage::Luau => {
-                let bridge = HostBridge::new(identity, definition, host_access, crate::config::LUAU_DEFAULT_SOURCE_ORIGIN)?;
-                if let Some(host) = cross_mod {
-                    bridge.set_cross_mod_host(host);
-                }
-                let b = luau::LuauBackend::spawn(&bridge, definition, &budget)?;
-                (bridge, EngineBackend::Luau(b))
-            }
-            ScriptLanguage::JavaScript => {
-                let bridge = HostBridge::new(identity, definition, host_access, crate::config::JS_DEFAULT_SOURCE_ORIGIN)?;
-                if let Some(host) = cross_mod {
-                    bridge.set_cross_mod_host(host);
-                }
-                let b = js::JsBackend::spawn(&bridge, definition, &budget)?;
-                (bridge, EngineBackend::JavaScript(b))
-            }
+        let origin = match definition.language {
+            ScriptLanguage::Luau => crate::config::LUAU_DEFAULT_SOURCE_ORIGIN,
+            ScriptLanguage::JavaScript => crate::config::JS_DEFAULT_SOURCE_ORIGIN,
+        };
+        let bridge = HostBridge::new(identity, definition, host_access, origin)?;
+        if let Some(host) = cross_mod {
+            bridge.set_cross_mod_host(host);
+        }
+        *bridge.engine_support.lock() = engine_support;
+        let backend = match definition.language {
+            ScriptLanguage::Luau => EngineBackend::Luau(luau::LuauBackend::spawn(&bridge, definition, &budget)?),
+            ScriptLanguage::JavaScript => EngineBackend::JavaScript(js::JsBackend::spawn(&bridge, definition, &budget)?),
         };
         Ok(Self {
             bridge,
@@ -478,7 +485,7 @@ impl ScriptVm {
         let cmd_guard = self.bridge.begin_callback();
         let res = match &mut self.backend {
             EngineBackend::Luau(b) => b.call_event_handler(callback_id, payload, &guard),
-            EngineBackend::JavaScript(b) => b.call_event_handler(callback_id, payload, &guard),
+            EngineBackend::JavaScript(b) => b.call_event_handler(callback_id, payload, &guard, true),
         };
         match res {
             Ok(val) => {
@@ -487,6 +494,27 @@ impl ScriptVm {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Admit an engine observation without running script code on the publisher's stack.
+    pub(crate) fn queue_engine_event(&self, payload: crate::EngineEventPayload) -> bool {
+        !self.is_running() || self.bridge.engine_events.lock().enqueue(payload)
+    }
+
+    /// Deliver one queued callback inside the VM's ordinary budget and command transaction.
+    pub(crate) fn deliver_engine_event(&mut self) -> Result<(), ScriptError> {
+        // Standalone ScriptVm Luau scripts do not expose `simoder.engine`; Luau mods use `BaseRuntimeHost`.
+        let EngineBackend::JavaScript(backend) = &self.backend else { return Ok(()) };
+        let delivery = self.bridge.engine_events.lock().next_delivery();
+        let Some(delivery) = delivery else { return Ok(()) };
+        let payload = serde_json::to_value(delivery.payload).map_err(|error| {
+            ScriptError::EventError(format!("could not serialize engine observation: {error}"))
+        })?;
+        let guard = self.budget.arm(self.budget_ms);
+        let commands = self.bridge.begin_callback();
+        backend.call_event_handler(&js_cross_mod::engine_handler_key(delivery.token), HookValue::Data(payload), &guard, false)?;
+        commands.keep();
+        Ok(())
     }
 
     /// Report current live heap consumption reported by the engine in bytes.

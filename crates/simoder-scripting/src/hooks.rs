@@ -22,6 +22,15 @@ pub type BodyFn<A, R> = Box<dyn FnMut(&mut A) -> Result<R, ScriptError>>;
 /// Callback type executed after a successful body inside [`HookChain`].
 pub type PostHookFn<A, R> = Box<dyn FnMut(&mut A, R) -> Result<R, ScriptError>>;
 
+/// Native invocation result and the rejected hook decisions, in execution order.
+#[derive(Debug)]
+pub struct NativeHookOutcome<R> {
+    /// Validated value to return through the native ABI.
+    pub value: R,
+    /// Mod-attributed faults to report after the invocation.
+    pub diagnostics: Vec<String>,
+}
+
 /// Ordered synchronous hook chain enforcing Beta rules H-003, H-004, H-006, and H-007.
 pub struct HookChain<A, R> {
     pre_hooks: Vec<(String, PreHookFn<A>)>,
@@ -75,6 +84,67 @@ impl<A, R> HookChain<A, R> {
             result = post(args, result)?;
         }
         Ok(result)
+    }
+
+    /// Run a chain at an engine boundary, with validated decisions and a native fallback.
+    ///
+    /// The last registered override can replace the original body in full. If it fails or its
+    /// return is rejected, the original runs once with the approved arguments. Each post-hook
+    /// receives the most recent validated result and can replace it. A failing post-hook preserves
+    /// that result. Argument edits by overrides and post-hooks are local to their invocation.
+    ///
+    /// Integrations use owned arguments and results whose clones isolate attempted edits. They
+    /// enforce permissions, generation ownership, affinity, reentry and execution budgets.
+    /// Invalid incoming arguments stop dispatch before callbacks run. If the original adapter
+    /// fails or produces an invalid result, the invocation stops without replaying it.
+    pub fn invoke_native(
+        &mut self,
+        mut args: A,
+        validate_args: impl Fn(&A) -> Result<(), ScriptError>,
+        validate_return: impl Fn(&R) -> Result<(), ScriptError>,
+    ) -> Result<NativeHookOutcome<R>, ScriptError>
+    where
+        A: Clone,
+        R: Clone,
+    {
+        validate_args(&args)?;
+        let mut diagnostics = Vec::new();
+        for (owner, pre) in &mut self.pre_hooks {
+            let mut candidate = args.clone();
+            match pre(&mut candidate).and_then(|()| validate_args(&candidate)) {
+                Ok(()) => args = candidate,
+                Err(error) => diagnostics.push(format!("{owner} PreHook: {error}")),
+            }
+        }
+
+        let mut accepted_override = None;
+        if let Some((owner, override_body)) = self.overrides.last_mut() {
+            match override_body(&mut args.clone()).and_then(|value| {
+                validate_return(&value)?;
+                Ok(value)
+            }) {
+                Ok(value) => accepted_override = Some(value),
+                Err(error) => diagnostics.push(format!("{owner} Override: {error}")),
+            }
+        }
+        let mut value = match accepted_override {
+            Some(value) => value,
+            None => {
+                let value = (self.original)(&mut args)?;
+                validate_return(&value)?;
+                value
+            }
+        };
+        for (owner, post) in &mut self.post_hooks {
+            match post(&mut args.clone(), value.clone()).and_then(|candidate| {
+                validate_return(&candidate)?;
+                Ok(candidate)
+            }) {
+                Ok(candidate) => value = candidate,
+                Err(error) => diagnostics.push(format!("{owner} PostHook: {error}")),
+            }
+        }
+        Ok(NativeHookOutcome { value, diagnostics })
     }
 }
 

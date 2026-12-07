@@ -10,6 +10,7 @@ use rquickjs::{Array, Ctx, Function, Object, Value};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
 use crate::events::{EventKey, EventSchema};
+use crate::engine_events::ENGINE_EVENT_API_VERSION;
 use crate::hooks::{HookValue, ProxyHandle};
 use crate::types::{ModIdentity, ScriptError, VmGeneration};
 use crate::vm::HostBridge;
@@ -27,6 +28,11 @@ pub(super) fn install_cross_mod_apis<'js>(
     bridge: &Arc<HostBridge>,
     last_err: &LastHostError,
 ) -> Result<(), ScriptError> {
+    let engine = Object::new(ctx.clone()).map_js(ctx, last_err)?;
+    install_engine(ctx, &engine, bridge, last_err)?;
+    freeze_js_object(ctx, &engine, last_err)?;
+    simoder.prop("engine", engine).map_js(ctx, last_err)?;
+
     let events = Object::new(ctx.clone()).map_js(ctx, last_err)?;
     install_events(ctx, &events, bridge, last_err)?;
     freeze_js_object(ctx, &events, last_err)?;
@@ -60,6 +66,61 @@ pub(super) fn install_cross_mod_apis<'js>(
         .map_js(ctx, last_err)?;
 
     Ok(())
+}
+
+/// VM-local callback key for an engine subscription.
+pub(super) fn engine_handler_key(token: u64) -> String {
+    format!("engine:{token}")
+}
+
+fn install_engine<'js>(
+    ctx: &Ctx<'js>,
+    engine: &Object<'js>,
+    bridge: &Arc<HostBridge>,
+    last_err: &LastHostError,
+) -> Result<(), ScriptError> {
+    engine.set("version", ENGINE_EVENT_API_VERSION).map_js(ctx, last_err)?;
+    let list = Arc::clone(bridge);
+    engine.set("events", Function::new(ctx.clone(), move || list.engine_event_names())
+        .map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+
+    let sub = Arc::clone(bridge);
+    let sub_error = Arc::clone(last_err);
+    engine.set("subscribe", Function::new(ctx.clone(),
+        move |ctx: Ctx<'js>, name: String, callback: Function<'js>| -> rquickjs::Result<f64> {
+            let handlers = js_event_handlers(&ctx, &sub_error)?;
+            let token = sub.subscribe_engine_event(&name)
+                .map_err(|error| throw_host_error(&ctx, error, &sub_error))?;
+            if let Err(error) = handlers.set(engine_handler_key(token), callback) {
+                sub.unsubscribe_engine_event(token);
+                return Err(error);
+            }
+            Ok(token as f64)
+        }).map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+
+    let unsub = Arc::clone(bridge);
+    let unsub_error = Arc::clone(last_err);
+    engine.set("unsubscribe", Function::new(ctx.clone(),
+        move |ctx: Ctx<'js>, token: f64| -> rquickjs::Result<bool> {
+            if !token.is_finite() || token < 1.0 || token.fract() != 0.0 {
+                return Ok(false);
+            }
+            let handlers = js_event_handlers(&ctx, &unsub_error)?;
+            let token = token as u64;
+            if !unsub.unsubscribe_engine_event(token) {
+                return Ok(false);
+            }
+            handlers.remove(engine_handler_key(token))?;
+            Ok(true)
+        }).map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+    Ok(())
+}
+
+fn js_event_handlers<'js>(ctx: &Ctx<'js>, last_err: &LastHostError) -> rquickjs::Result<Object<'js>> {
+    let bag = ctx.userdata::<Object>().ok_or_else(|| throw_host_error(
+        ctx, ScriptError::RuntimeClosed("JS runtime userdata already released".into()), last_err,
+    ))?;
+    bag.get(BAG_EVENT_HANDLERS)
 }
 
 fn install_events<'js>(

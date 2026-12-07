@@ -16,9 +16,13 @@ use parking_lot::Mutex;
 use simoder_mods::{
     KeybindDescriptor, KeybindSnapshotEntry, UiPatchDescriptor, UiPatchEvent, UiViewObservation,
 };
+use simoder_scripting::engine_events::EngineEventId;
 use walkdir::WalkDir;
 
-use self::bindings::{ModCatalogMap, install_private_host_table, load_mod_catalog};
+use self::bindings::{
+    EngineEventLuauRegistry, EngineOwner, ModCatalogMap, build_engine_api,
+    install_private_host_table, load_mod_catalog,
+};
 use crate::app_windows::{AppWindowEvent, AppWindowSpec};
 use crate::runtime::{IntegratedSimoderRuntime, ModsUiSnapshot};
 
@@ -34,6 +38,17 @@ pub struct ModReloadDraft {
 }
 
 type ReloadDraftSlot = Arc<Mutex<Option<ModReloadDraft>>>;
+
+/// Report engine sources that are active in the current host.
+fn supports_engine_event(event: EngineEventId) -> bool {
+    #[cfg(all(windows, not(test)))]
+    return crate::engine_observations::supports_event(event);
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = event;
+        false
+    }
+}
 
 /// Host UI transport state contract shared between runtime-owned and static global runtimes.
 pub trait UiStateHost: Send + Sync {
@@ -360,6 +375,8 @@ pub struct BaseRuntimeHost {
     _base_loader: Arc<Mutex<ModuleLoaderState>>,
     mod_loaders: Mutex<BTreeMap<String, Arc<Mutex<ModuleLoaderState>>>>,
     reload_draft: ReloadDraftSlot,
+    /// Engine event subscriptions owned by this Base VM generation.
+    engine_subscriptions: Arc<EngineEventLuauRegistry>,
     staging: bool,
 }
 
@@ -464,8 +481,10 @@ impl BaseRuntimeHost {
             Self::bound_candidate_execution(&lua);
         }
         let reload_draft = Arc::new(Mutex::new(None));
+        let engine_subscriptions = Arc::new(EngineEventLuauRegistry::new());
         install_private_host_table(
             &lua, runtime.clone(), backend.clone(), catalogs.clone(), !staging, reload_draft.clone(),
+            Arc::clone(&engine_subscriptions),
         )?;
 
         let loader = Arc::new(Mutex::new(ModuleLoaderState {
@@ -497,6 +516,7 @@ impl BaseRuntimeHost {
             _base_loader: loader,
             mod_loaders: Mutex::new(BTreeMap::new()),
             reload_draft,
+            engine_subscriptions,
             staging,
         })
     }
@@ -504,6 +524,31 @@ impl BaseRuntimeHost {
     /// Execute one UI sync tick (`mods-ui.tick()`) and update composed patches inside `IntegratedSimoderRuntime`.
     pub fn tick_ui(&self) -> Result<(), String> {
         self.call_mods_ui_method("tick")
+    }
+
+    /// Deliver queued host observations to the active Base VM on its serialized lane.
+    #[cfg_attr(any(not(windows), test), allow(dead_code))]
+    pub(crate) fn dispatch_engine_observations<'a>(
+        &self,
+        observations: impl IntoIterator<Item = &'a simoder_scripting::EngineEventPayload>,
+    ) -> Vec<String> {
+        if self.staging {
+            return Vec::new();
+        }
+        let lua = self.lua.lock();
+        let mut errors = Vec::new();
+        let mut dropped = 0;
+        for observation in observations {
+            dropped += usize::from(!self.engine_subscriptions.enqueue(*observation));
+        }
+        if dropped > 0 {
+            errors.push(format!("engine event queue full: dropped {dropped} observations"));
+        }
+        match self.engine_subscriptions.drain(&lua) {
+            Ok(callback_errors) => errors.extend(callback_errors),
+            Err(error) => errors.push(error.to_string()),
+        }
+        errors
     }
 
     /// Force `mods-ui.refresh()` so all active composed patches are re-committed to `IntegratedSimoderRuntime`.
@@ -543,6 +588,7 @@ impl BaseRuntimeHost {
         let lua = self.lua.lock();
         let loader = ModuleLoaderState::for_mod(BTreeMap::from([("init".into(), source.into())]));
         self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, "init", entry_fn_name)?;
+        self.engine_subscriptions.finish(mod_id, generation, true);
         self.mod_loaders.lock().insert(mod_id.to_owned(), loader);
         Ok(())
     }
@@ -570,6 +616,7 @@ impl BaseRuntimeHost {
         let mod_loader = ModuleLoaderState::for_mod(scripts);
         mod_loader.lock().assets = crate::script_assets::load(mod_dir)?;
         self.initialize_mod(&lua, mod_id, mod_name, generation, &mod_loader, entry_key, entry_fn_name)?;
+        self.engine_subscriptions.finish(mod_id, generation, true);
         self.mod_loaders.lock().insert(mod_id.to_owned(), mod_loader);
         Ok(())
     }
@@ -596,6 +643,7 @@ impl BaseRuntimeHost {
         facade.set_readonly(true);
         api.set("assets", facade).map_err(|error| error.to_string())?;
         api.set_readonly(true);
+        self.engine_subscriptions.begin(mod_id, generation)?;
         if self.staging {
             Self::bound_candidate_execution(lua);
         }
@@ -610,6 +658,9 @@ impl BaseRuntimeHost {
         })();
         if self.staging {
             lua.remove_interrupt();
+        }
+        if result.is_err() {
+            self.engine_subscriptions.finish(mod_id, generation, false);
         }
         result
     }
@@ -761,6 +812,11 @@ impl BaseRuntimeHost {
         api.set("keybinds", kb_api).map_err(|e| e.to_string())?;
         api.set("i18n", mod_i18n).map_err(|e| e.to_string())?;
         api.set("game", game_api).map_err(|e| e.to_string())?;
+        let engine = build_engine_api(
+            lua, &self.engine_subscriptions, EngineOwner::Mod(mod_id.into(), generation),
+            supports_engine_event,
+        ).map_err(|e| e.to_string())?;
+        api.set("engine", engine).map_err(|e| e.to_string())?;
         Ok(api)
     }
 
@@ -780,6 +836,7 @@ impl BaseRuntimeHost {
     /// Revoke all UI patches, windows, devTools, interfaces, keybinds, and game flags owned by `mod_id`.
     pub fn revoke_mod_in_base(&self, mod_id: &str) {
         let lua = self.lua.lock();
+        self.engine_subscriptions.revoke(mod_id);
         self.runtime.revoke_mod_game_actions(mod_id);
         self.runtime.close_mod_app_windows(mod_id);
         self.catalogs.lock().remove(mod_id);
@@ -1109,7 +1166,14 @@ return {
         let stage = || BaseRuntimeHost::stage_mod_for_reload(
             &base, &root, "test.luau", &entry, UiViewObservation::default(),
         );
-        std::fs::write(&entry, "return { onEnable = function(api) api.game.setSkipIntro(true) end }").unwrap();
+        std::fs::write(&entry, r#"
+return { onEnable = function(api)
+    assert(api.engine.version == 1 and table.isfrozen(api.engine))
+    assert(#api.engine.events() == 0)
+    assert(__simoder_base == nil)
+    api.game.setSkipIntro(true)
+end }
+"#).unwrap();
         stage().unwrap();
         std::fs::write(&entry, r#"
 return { onEnable = function(api)

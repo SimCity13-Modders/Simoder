@@ -3,14 +3,12 @@
 //! Shared audited Win32 memory snapshot and pointer-slot patching helpers for `simoder-d3d9`.
 //!
 //! Centralizes bounded `ReadProcessMemory` reads, loaded PE32 `.text`/`.rdata` snapshotting
-//! into [`simoder_core::LoadedModuleView`], and atomic 4-byte `VirtualProtect` pointer swaps
-//! so all native bridges and hooks share one audited FFI boundary.
+//! into [`simoder_core::LoadedModuleView`] for the native bridges and hooks.
 
 use std::ffi::c_void;
 use std::mem::{MaybeUninit, size_of};
 #[cfg(target_arch = "x86")]
 use std::ptr::null;
-use std::ptr::write_volatile;
 
 #[cfg(target_arch = "x86")]
 use simoder_core::LoadedModuleView;
@@ -21,11 +19,12 @@ use crate::pe::parse_loaded_pe_text_and_rdata_ranges;
 #[cfg(target_arch = "x86")]
 use crate::win32_loader::to_wide_null;
 
+pub(crate) use crate::win32_pointer_slot::patch_pointer_slot;
+
 #[cfg(target_arch = "x86")]
 type HModule = *mut c_void;
 type Handle = *mut c_void;
 
-const PAGE_READWRITE: u32 = 0x04;
 #[cfg(target_arch = "x86")]
 const PE_HEADER_PROBE_BYTES: usize = 4096;
 #[cfg(target_arch = "x86")]
@@ -42,12 +41,6 @@ unsafe extern "system" {
         lp_buffer: *mut c_void,
         n_size: usize,
         lp_number_of_bytes_read: *mut usize,
-    ) -> i32;
-    fn VirtualProtect(
-        lp_address: *mut c_void,
-        dw_size: usize,
-        fl_new_protect: u32,
-        lpfl_old_protect: *mut u32,
     ) -> i32;
 }
 
@@ -214,37 +207,4 @@ pub(crate) fn read_remote_cstr(addr: usize, max_bytes: usize) -> Option<String> 
         buf.push(byte);
     }
     Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
-/// Atomically swap a pointer-sized slot (`vtable` or `IAT`) with `VirtualProtect` and restore protection.
-pub(crate) fn patch_pointer_slot(slot_addr: usize, value: usize) -> bool {
-    if slot_addr < MIN_VALID_USER_ADDRESS as usize {
-        return false;
-    }
-    let mut old_protect: u32 = 0;
-    // SAFETY: Temporarily marks the pointer slot writable, updates it, and restores protection.
-    unsafe {
-        if VirtualProtect(
-            slot_addr as *mut c_void,
-            size_of::<usize>(),
-            PAGE_READWRITE,
-            &mut old_protect,
-        ) == 0
-        {
-            return false;
-        }
-        if slot_addr.is_multiple_of(std::mem::align_of::<usize>()) {
-            write_volatile(slot_addr as *mut usize, value);
-        } else {
-            (slot_addr as *mut usize).write_unaligned(value);
-        }
-        let mut unused: u32 = 0;
-        let _ = VirtualProtect(
-            slot_addr as *mut c_void,
-            size_of::<usize>(),
-            old_protect,
-            &mut unused,
-        );
-        true
-    }
 }

@@ -12,6 +12,10 @@ use crate::config::{MAX_VM_SLOTS, SCHEDULER_SOFT_CYCLE_BUDGET_MS};
 use crate::delayed_calls::{
     DelayedCallQueue, DelayedCallScheduleRequest, DueDelayedCall, SimulationClockSample,
 };
+use crate::engine_events::{
+    EngineEventBus, EngineEventHandler, EngineEventId, EngineEventPayload, EngineEventPublishOutcome,
+    EngineEventSubscriptionId,
+};
 use crate::events::{EventBus, EventEmitOutcome, EventHandler, EventKey, EventSchema, EventSubscriptionId};
 use crate::hooks::{HookPolicyRegistry, HookValue, InvocationFrameStack};
 use crate::interfaces::InterfaceRegistry;
@@ -79,6 +83,8 @@ pub(crate) struct SchedulerState {
     pub(crate) turn_order: VecDeque<String>,
     pub(crate) delayed_calls: DelayedCallQueue,
     pub(crate) events: EventBus,
+    pub(crate) engine_events: EngineEventBus,
+    engine_support: fn(EngineEventId) -> bool,
     pub(crate) interfaces: InterfaceRegistry,
     pub(crate) arena: ProxyArena,
     pub(crate) frames: InvocationFrameStack,
@@ -111,6 +117,8 @@ impl ScriptScheduler {
                 turn_order: VecDeque::new(),
                 delayed_calls: DelayedCallQueue::new(),
                 events: EventBus::new(),
+                engine_events: EngineEventBus::new(),
+                engine_support: |_| false,
                 interfaces: InterfaceRegistry::new(),
                 arena: ProxyArena::default(),
                 frames: InvocationFrameStack::default(),
@@ -126,6 +134,11 @@ impl ScriptScheduler {
     /// Attach an optional external cross-mod bridge (such as `Simoder-Base` Luau host).
     pub fn set_external_cross_mod_bridge(&self, bridge: Option<Arc<dyn ExternalCrossModBridge>>) {
         self.state.lock().external_cross_mod = bridge;
+    }
+
+    /// Configure which engine notifications the host exposes to staged script VMs.
+    pub fn set_engine_event_support(&self, supports: fn(EngineEventId) -> bool) {
+        self.state.lock().engine_support = supports;
     }
 
     fn allocate_generation(&self) -> Result<VmGeneration, ScriptError> {
@@ -186,12 +199,14 @@ impl ScriptScheduler {
             .staged_generations
             .insert(identity.mod_id.clone(), identity.generation);
         let cross_mod = crate::scheduler_cross_mod::new_cross_mod_host(Arc::clone(&self.state));
-        let vm = match ScriptVm::spawn_with_cross_mod(
+        let engine_support = self.state.lock().engine_support;
+        let vm = match ScriptVm::spawn_with_host_capabilities(
             identity.clone(),
             definition,
             host_access,
             &self.pool,
             Some(cross_mod),
+            engine_support,
         ) {
             Ok(vm) => vm,
             Err(err) => {
@@ -397,6 +412,45 @@ impl ScriptScheduler {
             .emit(emitter, key, payload, &state.load_order, state.fault_policy)
     }
 
+    /// Subscribe an active mod generation to a host-owned engine event.
+    pub fn subscribe_engine_event(
+        &self,
+        subscriber: &ModIdentity,
+        event: EngineEventId,
+        handler: EngineEventHandler,
+    ) -> Result<EngineEventSubscriptionId, ScriptError> {
+        let mut state = self.state.lock();
+        ensure_active_gen(&state.active_generations, subscriber)?;
+        state.engine_events.subscribe(subscriber.clone(), event, handler)
+    }
+
+    /// Unsubscribe an active mod generation from a host-owned engine event.
+    pub fn unsubscribe_engine_event(
+        &self,
+        subscriber: &ModIdentity,
+        subscription_id: EngineEventSubscriptionId,
+    ) -> Result<(), ScriptError> {
+        let mut state = self.state.lock();
+        ensure_active_gen(&state.active_generations, subscriber)?;
+        state.engine_events.unsubscribe(subscriber, subscription_id)
+    }
+
+    /// Publish a host-owned engine event to every subscribing mod in deterministic load order.
+    ///
+    /// Subscriber faults are isolated and recorded (never propagated onto the publishing thread).
+    pub fn publish_engine_event(&self, payload: &EngineEventPayload) -> EngineEventPublishOutcome {
+        let state = self.state.lock();
+        let mut outcome = state.engine_events.publish(payload, &state.load_order);
+        for vm in state.active_vms.values() {
+            if !vm.queue_engine_event(*payload) {
+                outcome.diagnostics.push(format!(
+                    "{}: script engine notification queue is full", vm.identity().mod_id,
+                ));
+            }
+        }
+        outcome
+    }
+
     /// Execute one fair round-robin scheduler turn bounded by [`SCHEDULER_SOFT_CYCLE_BUDGET_MS`].
     pub fn tick_cycle(
         &self,
@@ -513,6 +567,9 @@ impl ScriptScheduler {
             let identity = vm.identity().clone();
             let mut delayed_cmds = Vec::new();
             if vm.is_running() {
+                if Instant::now() < cycle_deadline && let Err(error) = vm.deliver_engine_event() {
+                    sink.on_log(&identity, &format!("Engine notification failed: {error}"));
+                }
                 report.ticked_mods.push(identity.clone());
                 if let Err(err) = vm.tick(-1.0) {
                     report.faulted_mods.push((identity.clone(), err.to_string()));
@@ -668,6 +725,7 @@ pub(crate) fn retire_generation_metadata(state: &mut SchedulerState, identity: &
     }
     state.hooks.retire_generation(identity);
     state.events.retire_generation(identity);
+    state.engine_events.retire_generation(identity);
     state.interfaces.retire_generation(identity);
     state.arena.retire_generation(identity);
     state.delayed_calls.retire_generation(identity);

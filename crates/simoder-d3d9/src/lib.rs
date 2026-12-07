@@ -12,6 +12,9 @@ pub mod base_ui_js_host;
 pub mod bootstrap;
 pub mod config;
 pub mod dev_ui_mods;
+#[cfg(any(windows, test))]
+#[cfg_attr(test, allow(dead_code))]
+mod engine_observations;
 pub mod exports;
 pub mod net;
 pub mod pe;
@@ -37,6 +40,10 @@ pub(crate) mod win32_dev_ui;
 pub(crate) mod win32_eawebkit_debuglog_hook;
 #[cfg(all(windows, not(test)))]
 pub(crate) mod win32_hook_util;
+#[cfg(all(windows, any(not(test), target_arch = "x86")))]
+mod win32_pointer_slot;
+#[cfg(all(windows, target_arch = "x86", any(test, feature = "engine-hook-probe")))]
+mod win32_engine_hook_probe;
 #[cfg(all(windows, not(test)))]
 pub(crate) mod win32_loader;
 #[cfg(all(windows, not(test)))]

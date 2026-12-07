@@ -2,16 +2,20 @@
 
 //! Private `__simoder_base` capability table bindings exposed exclusively to `Simoder-Base`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mlua::serde::SerializeOptions;
-use mlua::{Lua, LuaSerdeExt, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
 use parking_lot::Mutex;
 use serde::Serialize;
 use simoder_mods::{KeyChord, KeybindContext, KeybindDescriptor, UiNode, UiPatchDescriptor};
+use simoder_scripting::engine_events::{
+    DeferredEngineEvents, ENGINE_EVENT_API_VERSION, EngineEventId, EngineEventPayload,
+    supported_engine_event,
+};
 use simoder_scripting::localization::{
     ModLocalizationCatalog, ModLocalizationConfig, ResolvedText, StagedLocaleFile,
 };
@@ -44,6 +48,168 @@ fn action_result_to_lua(lua: &Lua, res: Result<(), String>) -> mlua::Result<Valu
 
 pub(super) type ModCatalogMap =
     Arc<Mutex<BTreeMap<String, (PathBuf, String, ModLocalizationCatalog)>>>;
+
+/// Host-owned registry of `Simoder-Base` engine-event Lua handlers (semantic IDs only).
+///
+/// Subscriptions belong to one Base VM. The host dispatches them in registration order
+/// during its normal game thread turn.
+pub(super) struct EngineEventLuauRegistry {
+    state: Mutex<EngineSubscriptions>,
+}
+
+/// Identity bound into a frozen engine capability for its lifetime.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum EngineOwner {
+    Base,
+    Mod(String, u64),
+}
+
+#[derive(Default)]
+struct EngineSubscriptions {
+    admitted: BTreeSet<EngineOwner>,
+    events: DeferredEngineEvents<EngineOwner, Function>,
+}
+
+impl EngineEventLuauRegistry {
+    /// Create an empty registry.
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(EngineSubscriptions::default()),
+        }
+    }
+
+    /// Retain `handler` for the validated semantic `event` and return an owner-checked token.
+    fn subscribe(&self, owner: EngineOwner, event: EngineEventId, handler: Function) -> mlua::Result<u64> {
+        let mut state = self.state.lock();
+        if owner != EngineOwner::Base && !state.admitted.contains(&owner) {
+            return Err(mlua::Error::runtime("stale engine subscription owner"));
+        }
+        state.events.subscribe_script(owner, event, handler)
+            .map_err(mlua::Error::runtime)
+    }
+
+    /// Remove the subscription bound to `token`, returning `true` when it existed.
+    fn unsubscribe(&self, owner: &EngineOwner, token: u64) -> bool {
+        self.state.lock().events.unsubscribe_script(owner, token)
+    }
+
+    /// Admit a mod candidate while its initializer runs on the Base VM lane.
+    pub(super) fn begin(&self, mod_id: &str, generation: u64) -> Result<(), String> {
+        if self.state.lock().admitted.insert(EngineOwner::Mod(mod_id.into(), generation)) {
+            Ok(())
+        } else {
+            Err(format!("engine generation {generation} already registered for '{mod_id}'"))
+        }
+    }
+
+    /// Retire the rejected candidate or the generations replaced by a successful candidate.
+    pub(super) fn finish(&self, mod_id: &str, generation: u64, published: bool) {
+        self.retire(|owner| matches!(owner, EngineOwner::Mod(id, owner_generation)
+            if id == mod_id && (*owner_generation == generation) != published));
+    }
+
+    /// Revoke all generations and callbacks for a disabled mod.
+    pub(super) fn revoke(&self, mod_id: &str) {
+        self.retire(|owner| matches!(owner, EngineOwner::Mod(id, _) if id == mod_id));
+    }
+
+    /// Retire capability identities together with the handlers they own.
+    fn retire(&self, matches: impl Fn(&EngineOwner) -> bool) {
+        let mut state = self.state.lock();
+        state.admitted.retain(|owner| !matches(owner));
+        state.events.retain(|owner| !matches(owner));
+    }
+
+    /// Return the number of retained subscriptions for tests.
+    #[cfg(test)]
+    pub(super) fn subscription_count(&self) -> usize {
+        self.state.lock().events.subscription_count()
+    }
+
+    /// Queue a typed event for its current subscribers, returning false on a full queue.
+    pub(super) fn enqueue(&self, payload: EngineEventPayload) -> bool {
+        self.state.lock().events.enqueue(payload)
+    }
+
+    /// Run pending callbacks on the Base VM lane within a shared per-turn deadline.
+    pub(super) fn drain(&self, lua: &Lua) -> mlua::Result<Vec<String>> {
+        use simoder_scripting::config::{DEFAULT_CALLBACK_BUDGET_MS, SCHEDULER_SOFT_CYCLE_BUDGET_MS};
+        use std::time::{Duration, Instant};
+
+        let turn_deadline = Instant::now() + Duration::from_millis(SCHEDULER_SOFT_CYCLE_BUDGET_MS);
+        let mut errors = Vec::new();
+        while Instant::now() < turn_deadline {
+            let delivery = self.state.lock().events.next_delivery();
+            let Some(delivery) = delivery else { break };
+            let simoder_scripting::DeferredEngineDelivery { payload, token, owner, callback } = delivery;
+            let value = lua.to_value_with(&payload, SERDE_NIL_OPTIONS)?;
+            let deadline = turn_deadline.min(
+                Instant::now() + Duration::from_millis(u64::from(DEFAULT_CALLBACK_BUDGET_MS)),
+            );
+            lua.set_interrupt(move |_| {
+                if Instant::now() >= deadline {
+                    Err(mlua::Error::runtime("engine callback exceeded its execution budget"))
+                } else {
+                    Ok(mlua::VmState::Continue)
+                }
+            });
+            let result = callback.call::<()>(value);
+            lua.remove_interrupt();
+            if let Err(error) = result {
+                errors.push(format!("{} subscription {token} ({owner:?}): {error}", payload.event_id().as_str()));
+            }
+        }
+        Ok(errors)
+    }
+
+    #[cfg(test)]
+    fn dispatch(&self, lua: &Lua, payload: &EngineEventPayload) -> mlua::Result<Vec<String>> {
+        assert!(self.enqueue(*payload));
+        self.drain(lua)
+    }
+}
+
+/// Install the frozen `engine` capability table (`subscribe` / `unsubscribe` / `events`).
+fn install_engine_bindings(
+    lua: &Lua,
+    host: &Table,
+    registry: &Arc<EngineEventLuauRegistry>,
+) -> Result<(), String> {
+    let engine = build_engine_api(lua, registry, EngineOwner::Base, |_| true)
+        .map_err(|e| e.to_string())?;
+    host.set("engine", engine).map_err(|e| e.to_string())
+}
+
+/// Create a frozen engine capability bound to one owner and a host availability check.
+pub(super) fn build_engine_api(
+    lua: &Lua,
+    registry: &Arc<EngineEventLuauRegistry>,
+    owner: EngineOwner,
+    supports: fn(EngineEventId) -> bool,
+) -> mlua::Result<Table> {
+    let engine = lua.create_table()?;
+    engine.set("version", ENGINE_EVENT_API_VERSION)?;
+    let reg_sub = Arc::downgrade(registry);
+    let subscriber = owner.clone();
+    engine.set("subscribe", lua.create_function(move |_, (event_id, handler): (String, Function)| {
+        let id = supported_engine_event(&event_id, supports).map_err(mlua::Error::runtime)?;
+        let registry = reg_sub.upgrade()
+            .ok_or_else(|| mlua::Error::runtime("engine subscription host retired"))?;
+        registry.subscribe(subscriber.clone(), id, handler)
+    })?)?;
+    let reg_unsub = Arc::downgrade(registry);
+    engine.set("unsubscribe", lua.create_function(move |_, token: u64| {
+        Ok(reg_unsub.upgrade().is_some_and(|registry| registry.unsubscribe(&owner, token)))
+    })?)?;
+    engine.set("events", lua.create_function(move |lua, ()| {
+        let ids = simoder_scripting::engine_events::all_engine_event_ids()
+            .iter().copied().filter(|id| supports(*id))
+            .map(|id| id.as_str()).collect::<Vec<_>>();
+        lua.to_value(&ids)
+    })?)?;
+    engine.set_readonly(true);
+    Ok(engine)
+}
 
 pub(super) fn load_mod_catalog(
     mod_id: &str,
@@ -92,6 +258,7 @@ pub(super) fn install_private_host_table(
     catalogs: ModCatalogMap,
     allow_external_effects: bool,
     reload_draft: ReloadDraftSlot,
+    engine_subscriptions: Arc<EngineEventLuauRegistry>,
 ) -> Result<(), String> {
     let host = lua.create_table().map_err(|e| e.to_string())?;
 
@@ -282,6 +449,7 @@ pub(super) fn install_private_host_table(
     if allow_external_effects {
         install_net_and_system_bindings(lua, &host)?;
     }
+    install_engine_bindings(lua, &host, &engine_subscriptions)?;
 
     lua.globals()
         .set("__simoder_base", host)
@@ -760,5 +928,120 @@ fn normalize_empty_array_collections(val: &mut serde_json::Value) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod engine_surface_tests {
+    use super::*;
+    use mlua::Lua;
+
+    #[test]
+    fn engine_surface_validates_semantic_ids_and_retains_handlers() {
+        let lua = Lua::new();
+        let registry = Arc::new(EngineEventLuauRegistry::new());
+        let host = lua.create_table().unwrap();
+        install_engine_bindings(&lua, &host, &registry).unwrap();
+        lua.globals().set("host", host).unwrap();
+
+        let events: Vec<String> = lua.load(r"return host.engine.events()").eval().unwrap();
+        assert!(events.contains(&"engine.loading.progress".to_string()));
+        assert!(events.contains(&"engine.loading.stage".to_string()));
+
+        let token: u64 = lua
+            .load(r#"return host.engine.subscribe("engine.loading.progress", function(payload) end)"#)
+            .eval()
+            .unwrap();
+        assert_eq!(registry.subscription_count(), 1);
+        assert!(registry.unsubscribe(&EngineOwner::Base, token));
+        assert_eq!(registry.subscription_count(), 0);
+    }
+
+    #[test]
+    fn engine_dispatch_filters_events_and_isolates_callback_faults() {
+        use simoder_scripting::engine_events::LoadingProgress;
+
+        let lua = Lua::new();
+        let registry = Arc::new(EngineEventLuauRegistry::new());
+        let host = lua.create_table().unwrap();
+        install_engine_bindings(&lua, &host, &registry).unwrap();
+        lua.globals().set("host", host).unwrap();
+        lua.load(r#"
+            samples = {}
+            host.engine.subscribe("engine.loading.stage", function() error("wrong event") end)
+            host.engine.subscribe("engine.loading.progress", function() error("callback failed") end)
+            host.engine.subscribe("engine.loading.progress", function(payload)
+                table.insert(samples, payload["remaining-items"])
+            end)
+        "#).exec().unwrap();
+        let payload = EngineEventPayload::loading_progress_with_remaining(
+            LoadingProgress::Indeterminate,
+            Some(7),
+        );
+        let errors = registry.dispatch(&lua, &payload).unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("callback failed"));
+        assert_eq!(lua.globals().get::<Vec<u32>>("samples").unwrap(), vec![7]);
+    }
+
+    #[test]
+    fn mod_engine_api_owns_tokens_and_retires_generations() {
+        let lua = Lua::new();
+        let registry = Arc::new(EngineEventLuauRegistry::new());
+        let expose = |name, owner, generation| {
+            registry.begin(owner, generation).unwrap();
+            let api = build_engine_api(
+                &lua, &registry, EngineOwner::Mod(owner.into(), generation),
+                |id| id == EngineEventId::LoadingStage,
+            ).unwrap();
+            lua.globals().set(name, api).unwrap();
+        };
+        let run = |source| lua.load(source).exec().unwrap();
+        let event = EngineEventPayload::loading_stage(simoder_scripting::engine_events::LoadingStage::Waiting);
+        expose("first", "test.first", 1);
+        expose("other", "test.other", 1);
+        run(r#"
+            assert(first.version == 1 and table.isfrozen(first))
+            assert(#first.events() == 1 and first.events()[1] == "engine.loading.stage")
+            assert(not pcall(first.subscribe, "engine.loading.progress", function() end))
+            seen = {}
+            firstToken = first.subscribe("engine.loading.stage", function() table.insert(seen, "first") end)
+            assert(other.unsubscribe(firstToken) == false)
+            other.subscribe("engine.loading.stage", function() table.insert(seen, "other") end)
+        "#);
+        expose("candidate", "test.first", 2);
+        run(r#"candidate.subscribe("engine.loading.stage", function() error("rejected callback") end)"#);
+        registry.finish("test.first", 2, false);
+        assert!(registry.dispatch(&lua, &event).unwrap().is_empty());
+        run(r#"assert(table.concat(seen, ",") == "first,other")"#);
+        assert!(registry.enqueue(event));
+        expose("replacement", "test.first", 3);
+        run(r#"replacement.subscribe("engine.loading.stage", function() table.insert(seen, "new") end)"#);
+        registry.finish("test.first", 3, true);
+        registry.revoke("test.other");
+        assert!(registry.drain(&lua).unwrap().is_empty());
+        run(r#"assert(table.concat(seen, ",") == "first,other")"#);
+        assert!(registry.dispatch(&lua, &event).unwrap().is_empty());
+        run(r#"
+            assert(table.concat(seen, ",") == "first,other,new")
+            assert(not pcall(first.subscribe, "engine.loading.stage", function() end))
+            assert(not pcall(other.subscribe, "engine.loading.stage", function() end))
+        "#);
+    }
+
+    #[test]
+    fn engine_surface_rejects_non_semantic_event_ids() {
+        let lua = Lua::new();
+        let registry = Arc::new(EngineEventLuauRegistry::new());
+        let host = lua.create_table().unwrap();
+        install_engine_bindings(&lua, &host, &registry).unwrap();
+        lua.globals().set("host", host).unwrap();
+
+        let err = lua
+            .load(r#"host.engine.subscribe("0x00232EE0", function() end)"#)
+            .eval::<()>()
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown engine event"), "{err}");
+        assert_eq!(registry.subscription_count(), 0);
     }
 }

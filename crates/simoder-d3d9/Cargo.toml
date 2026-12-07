@@ -7,6 +7,10 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Separate observational qualification build for the verified retail x86 build.
+engine-hook-probe = []
+
 [dependencies]
 base64.workspace = true
 dbpf.workspace = true

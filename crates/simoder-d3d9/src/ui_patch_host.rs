@@ -77,6 +77,19 @@ pub struct UiSyncReply {
     /// Bounded user interaction events raised since the previous sync tick.
     #[serde(default)]
     pub events: Vec<UiPatchEvent>,
+    /// Allowlisted observations from the game-to-EAWebKit bridge.
+    #[serde(default, deserialize_with = "deserialize_ui_engine_events")]
+    pub(crate) engine_events_v1: Vec<UiEngineObservation>,
+    /// Finalization evidence from the selected game view, when available.
+    #[serde(default, deserialize_with = "deserialize_optional_observation")]
+    pub(crate) city_readiness_v1: Option<CityReadinessObservation>,
+    /// Work counts for a verified launcher loading stage.
+    #[serde(default, deserialize_with = "deserialize_optional_observation")]
+    pub(crate) loading_work_v1: Option<LoadingWorkObservation>,
+    /// Current loading stage observed in the selected UI view.
+    #[cfg_attr(test, allow(dead_code))]
+    #[serde(default, deserialize_with = "deserialize_optional_observation")]
+    pub(crate) loading_stage_v1: Option<simoder_scripting::LoadingStage>,
     /// Bounded game console and `window.Client` bridge logs drained during this sync tick.
     #[serde(default)]
     pub console_logs: Vec<UiConsoleLogEntry>,
@@ -89,6 +102,114 @@ pub struct UiSyncReply {
     /// True when the active DOM view (e.g. Launcher) lacks native SimCity CSS stylesheets.
     #[serde(default)]
     pub needs_game_css: bool,
+}
+
+/// An explicit transition out of a ready city or the verified identity of a ready city.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub(crate) enum CityReadinessObservation {
+    /// The engine reports an unfinished load, or the menu confirms no active city.
+    NotReady,
+    /// The engine confirms finalization and all three city identifiers.
+    Ready {
+        /// Identity of the finalized city.
+        #[serde(flatten)]
+        city: simoder_scripting::engine_events::ReadyCity,
+    },
+    /// Identifies an unrecognized observation from a newer bundle.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Ignore malformed optional evidence without discarding the rest of the reply.
+fn deserialize_optional_observation<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Packet<T> {
+        Observation(T),
+        Invalid(serde::de::IgnoredAny),
+    }
+    match Packet::deserialize(deserializer)? {
+        Packet::Observation(observation) => Ok(Some(observation)),
+        Packet::Invalid(_) => Ok(None),
+    }
+}
+
+/// Work counts read from an observable loading stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) struct LoadingWorkObservation {
+    /// Stage measured by the counters.
+    pub stage: simoder_scripting::LoadingStage,
+    /// Units already accounted for by the game.
+    pub completed: u32,
+    /// Units in the same fixed batch.
+    pub total: u32,
+}
+
+impl LoadingWorkObservation {
+    /// Verify that the units belong to a recognized launcher batch.
+    pub(crate) fn is_valid(self) -> bool {
+        use simoder_scripting::LoadingStage;
+        self.completed <= self.total && match self.stage {
+            LoadingStage::LauncherPanels => self.total == 3,
+            LoadingStage::LauncherData => (1..=64).contains(&self.total),
+            _ => false,
+        }
+    }
+}
+
+/// Supported game signals carried by the Base UI synchronization packet.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+pub(crate) enum UiEngineObservation {
+    /// Completion notification received by the game UI.
+    GameLoaded,
+    /// Region update notification received by the game UI.
+    RegionUpdated,
+    /// Consecutive beat notifications received by the game UI.
+    SimulationBeats {
+        /// Observed notifications in this batch.
+        count: u32,
+    },
+    /// Observation type from a newer Base bundle.
+    #[serde(other)]
+    Unknown,
+}
+
+impl UiEngineObservation {
+    /// Convert a validated bridge observation to the public engine payload.
+    pub(crate) fn engine_payload(self) -> Option<simoder_scripting::EngineEventPayload> {
+        use simoder_scripting::EngineEventPayload;
+        match self {
+            Self::GameLoaded => Some(EngineEventPayload::GameLoaded),
+            Self::RegionUpdated => Some(EngineEventPayload::RegionUpdated),
+            Self::SimulationBeats { count } if (1..=4096).contains(&count) => {
+                Some(EngineEventPayload::SimulationBeats { count })
+            }
+            Self::SimulationBeats { .. } | Self::Unknown => None,
+        }
+    }
+}
+
+/// Isolate an incompatible optional packet without losing independent SCRUI events.
+fn deserialize_ui_engine_events<'de, D>(deserializer: D) -> Result<Vec<UiEngineObservation>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Packet {
+        Observations(Vec<UiEngineObservation>),
+        Invalid(serde::de::IgnoredAny),
+    }
+    match Packet::deserialize(deserializer)? {
+        Packet::Observations(observations) if observations.len() <= 32 => Ok(observations),
+        Packet::Observations(_) | Packet::Invalid(_) => Ok(Vec::new()),
+    }
 }
 
 /// Serialize a bounded [`UiSyncRequest`] packet for EAWebKit dispatch (`reload_gen = 0`).
@@ -211,6 +332,13 @@ pub(crate) fn prepare_native_ui(
         }
     };
     let mut layouts = collect_referenced_game_layouts(patches, resolve);
+    // The loading control is mounted by the Base applicator itself, outside mod patches.
+    const LOADING_BAR: &str = "Layouts/Region/ProgressBar_horizontal.js";
+    if game_view && script.contains("loading.status") && !layouts.contains_key(LOADING_BAR)
+        && let Some(tree) = resolve(LOADING_BAR)
+    {
+        layouts.insert(LOADING_BAR.to_owned(), tree);
+    }
     if game_view {
         for (view_name, default_ref) in [
             ("ingame.options", "Layouts/GlobalUI2.js#212665064"),
@@ -317,6 +445,82 @@ mod layout_reference_tests {
             Some(serde_json::json!({}))
         })
         .is_empty());
+    }
+
+    #[test]
+    fn game_loading_status_resolves_its_native_layout_without_mod_patches() {
+        let expected = "Layouts/Region/ProgressBar_horizontal.js";
+        assert!(prepare_native_ui(&[], "loading.status", true, |key| {
+            (key == expected).then(|| serde_json::json!({"native": true}))
+        }).contains_key(expected));
+        assert!(prepare_native_ui(&[], "loading.status", false, |_| {
+            Some(serde_json::json!({}))
+        }).is_empty());
+    }
+
+    #[test]
+    fn loading_work_uses_only_valid_counts_from_documented_stages() {
+        for (stage, completed, total, valid) in [
+            ("launcher-panels", 2, 3, true), ("launcher-data", 3, 4, true),
+            ("launcher-panels", 2, 4, false), ("launcher-data", 5, 4, false),
+            ("launcher-data", 0, 0, false), ("waiting", 1, 2, false),
+        ] {
+            let reply = serde_json::json!({
+                "ok": true, "loadingWorkV1": {"stage": stage, "completed": completed, "total": total}
+            });
+            let parsed = parse_sync_reply(&reply.to_string()).unwrap();
+            assert_eq!(parsed.loading_work_v1.is_some_and(|work| work.is_valid()), valid);
+        }
+    }
+
+    #[test]
+    fn city_readiness_requires_a_complete_positive_identity() {
+        let valid = parse_sync_reply(r#"{"ok":true,"cityReadinessV1":{
+            "state":"ready","cityId":34,"cityUid":1026,"regionId":6
+        }}"#).unwrap();
+        let Some(CityReadinessObservation::Ready { city }) = valid.city_readiness_v1 else {
+            panic!("expected finalized city");
+        };
+        assert_eq!((city.city_id.get(), city.city_uid.get(), city.region_id.get()), (34, 1026, 6));
+        for invalid in [
+            r#"{"ok":true}"#,
+            r#"{"ok":true,"cityReadinessV1":null}"#,
+            r#"{"ok":true,"cityReadinessV1":{"state":"ready","cityId":34,"cityUid":0,"regionId":6}}"#,
+            r#"{"ok":true,"cityReadinessV1":{"state":"ready","cityId":34,"regionId":6}}"#,
+        ] {
+            assert!(parse_sync_reply(invalid).unwrap().city_readiness_v1.is_none());
+        }
+    }
+
+    #[test]
+    fn sync_accepts_only_valid_allowlisted_engine_observations() {
+        use simoder_scripting::EngineEventPayload;
+        let reply = parse_sync_reply(r#"{
+            "ok": true,
+            "engineEventsV1": [
+                {"event":"game-loaded"},
+                {"event":"region-updated"},
+                {"event":"simulation-beats","count":42},
+                {"event":"simulation-beats","count":0},
+                {"event":"simulation-beats","count":4097},
+                {"event":"resource-overlay-mounted"}
+            ]
+        }"#).unwrap();
+        let observations = reply.engine_events_v1.into_iter()
+            .filter_map(UiEngineObservation::engine_payload).collect::<Vec<_>>();
+        assert_eq!(observations, [
+            EngineEventPayload::GameLoaded,
+            EngineEventPayload::RegionUpdated,
+            EngineEventPayload::SimulationBeats { count: 42 },
+        ]);
+        assert!(parse_sync_reply(r#"{"ok":true}"#).unwrap().engine_events_v1.is_empty());
+        let oversized = serde_json::json!({
+            "ok": true,
+            "engineEventsV1": vec![serde_json::json!({"event": "game-loaded"}); 33]
+        });
+        assert!(parse_sync_reply(&oversized.to_string()).unwrap().engine_events_v1.is_empty());
+        assert!(parse_sync_reply(r#"{"ok":true,"engineEventsV1":[{"event":"simulation-beats"}]}"#)
+            .unwrap().engine_events_v1.is_empty());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use simoder_mods::{
 use crate::base_bridge::{BaseRuntimeHost, ModsActionBackend, UiStateHost};
 use crate::base_hot_reload::{
     BaseHotReloadState, ScriptFingerprint, ScriptModChanges, is_javascript_code_edit,
-    javascript_definition, javascript_limits, load_applicator_script,
+    javascript_definition, javascript_limits,
     validate_script_candidate,
 };
 use crate::base_ui_js_host::BaseUiQuickJsHost;
@@ -206,6 +206,9 @@ pub(crate) fn start_base_ui_host(mods_root: &Path, config: &simoder_formats::con
         Arc::new(Win32ModsBackend),
     ) {
         Ok(host) => {
+            let watcher = BaseHotReloadState::new(base_dir.clone());
+            let ext_app = applicator_body(watcher.applicator_script()).is_some();
+            crate::engine_observations::set_ui_bundle(watcher.applicator_script());
             sync_luau_authoring_mods(&host, 0);
             *SCRIPT_MOD_CHANGES.lock() = Some(ScriptModPoll {
                 hot_reload: script_hot_reload,
@@ -230,8 +233,6 @@ pub(crate) fn start_base_ui_host(mods_root: &Path, config: &simoder_formats::con
                     &format!("QuickJS UI host skipped: {err}"),
                 ),
             }
-            let watcher = BaseHotReloadState::new(base_dir.clone());
-            let (_, ext_app) = load_applicator_script(&base_dir);
             if !ext_app {
                 emit_log(
                     LogLevel::Warning,
@@ -811,6 +812,8 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
     if LOADER_STOPPING.load(Ordering::Acquire) {
         return;
     }
+    #[cfg(all(target_arch = "x86", feature = "engine-hook-probe"))]
+    crate::win32_engine_hook_probe::report();
     sync_raw_resources_on_game_thread();
     let runtime = global_simoder_runtime();
     let now_ms = unix_time_ms();
@@ -830,6 +833,7 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
             watcher.check_and_reload(host, Arc::new(runtime), Arc::new(Win32ModsBackend))
         } else { Ok(None) } {
             Ok(Some(report)) => {
+                crate::engine_observations::set_ui_bundle(watcher.applicator_script());
                 if !report.external_applicator {
                     emit_log(
                         LogLevel::Warning,
@@ -859,6 +863,34 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                 &format!("Simoder-Base hot-reload rejected (keeping previous version): {err}"),
             ),
         }
+    }
+    let lua_generation = base_hot_reload_slot()
+        .lock()
+        .as_ref()
+        .map_or(0, BaseHotReloadState::lua_generation);
+    if let Some(base) = base_host_slot().lock().as_ref() {
+        sync_luau_authoring_mods(base, lua_generation);
+    }
+    let (observations, dropped) = crate::engine_observations::take();
+    if dropped > 0 {
+        emit_log(
+            LogLevel::Warning, LogSourceType::Loader, "engine-events",
+            &format!("Native engine event queue evicted {dropped} observations"),
+        );
+    }
+    for payload in &observations {
+        let outcome = runtime.with_script_scheduler_mut(|scheduler| {
+            scheduler.publish_engine_event(payload)
+        });
+        for error in outcome.diagnostics {
+            emit_log(LogLevel::Warning, LogSourceType::Mod, "engine-events", &error);
+        }
+    }
+    let errors = base_host_slot().lock().as_ref()
+        .map(|base| base.dispatch_engine_observations(&observations))
+        .unwrap_or_default();
+    for error in errors {
+        emit_log(LogLevel::Warning, LogSourceType::Mod, RESERVED_BASE_MOD_ID, &error);
     }
     tick_javascript();
     if !is_eawebkit_bridge_ready() {
@@ -963,16 +995,12 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                         .observation
                         .as_ref()
                         .is_some_and(|obs| *obs != prev_obs);
-                    let cur_phase = reply
-                        .observation
-                        .as_ref()
-                        .map(|obs| obs.phase.clone())
-                        .unwrap_or_default();
-                    {
+                    if let Some(obs) = reply.observation {
+                        let cur_phase = &obs.phase;
                         let mut last_view = LAST_DEV_UI_VIEW
                             .get_or_init(|| Mutex::new((0, String::new())))
                             .lock();
-                        if recovered || last_view.0 != hwnd || last_view.1 != cur_phase {
+                        if recovered || last_view.0 != hwnd || last_view.1 != *cur_phase {
                             emit_log(
                                 LogLevel::Debug,
                                 LogSourceType::Loader,
@@ -981,12 +1009,26 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                                     "UI view phase -> '{cur_phase}' (hwnd=0x{hwnd:X}, recovered={recovered})"
                                 ),
                             );
-                            *last_view = (hwnd, cur_phase);
+                            *last_view = (hwnd, cur_phase.clone());
                             view_changed = true;
                         }
-                    }
-                    if let Some(obs) = reply.observation {
+                        drop(last_view);
+                        let stage = (cur_phase == "loading")
+                            .then(|| reply.loading_stage_v1.unwrap_or(simoder_scripting::LoadingStage::Waiting));
+                        crate::engine_observations::observe_loading_status(stage, reply.loading_work_v1);
                         runtime.set_ui_observation(obs);
+                    }
+                    for observation in reply.engine_events_v1.into_iter().filter_map(|event| event.engine_payload()) {
+                        use simoder_scripting::{EngineEventId, EngineEventPayload, LoadingStage};
+                        crate::engine_observations::push(observation);
+                        if observation == EngineEventPayload::GameLoaded
+                            && !crate::engine_observations::supports_event(EngineEventId::CityReady)
+                        {
+                            crate::engine_observations::push(EngineEventPayload::loading_stage(LoadingStage::Complete));
+                        }
+                    }
+                    if let Some(city) = reply.city_readiness_v1 {
+                        crate::engine_observations::observe_city(city);
                     }
                     let has_events = !reply.events.is_empty();
                     if has_events {

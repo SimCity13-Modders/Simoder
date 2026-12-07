@@ -7,7 +7,9 @@
 //! `ValueScope` wrappers, and compiles/invokes ES5 scripts safely.
 
 #[cfg(target_pointer_width = "32")]
-use std::ffi::{CString, c_void};
+use std::ffi::{CStr, CString, c_void};
+#[cfg(target_pointer_width = "32")]
+use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(target_pointer_width = "32")]
 use std::mem::{size_of, transmute, zeroed};
 #[cfg(target_pointer_width = "32")]
@@ -452,6 +454,39 @@ fn copy_value_utf8(value: *mut c_void) -> Result<String, String> {
     String::from_utf16(&units).map_err(|_| "Invalid UTF-16 returned by EAWebKit UI script".into())
 }
 
+/// Compile and invoke a script in one verified view, releasing all native values before returning.
+#[cfg(target_pointer_width = "32")]
+fn invoke_view(
+    bridge: &ResolvedEaWebKitBridge,
+    ctx: *mut c_void,
+    source: &CStr,
+    argument: &CStr,
+) -> Result<String, String> {
+    type FnCompile = unsafe extern "thiscall" fn(*mut c_void, *const i8, *mut ValueScopeStorage) -> bool;
+    type FnInvoke = unsafe extern "thiscall" fn(*mut c_void, *mut ValueScopeStorage, *mut ValueScopeStorage, *mut ValueScopeStorage) -> bool;
+    type FnText = unsafe extern "C" fn(*const i8, *mut ValueScopeStorage);
+    let compile_addr = vtable_method(ctx, 0x58, bridge.compile)?;
+    let invoke_addr = vtable_method(ctx, 0x50, bridge.invoke)?;
+    let mut function = ValueScope::new(bridge, ctx);
+    let mut input = ValueScope::new(bridge, ctx);
+    let mut output = ValueScope::new(bridge, ctx);
+    // SAFETY: The caller selected a readable view on the verified owning thread. The vtable
+    // targets match the bridge signatures and each value scope lives through the invocation.
+    unsafe {
+        let compile: FnCompile = transmute(compile_addr);
+        let invoke: FnInvoke = transmute(invoke_addr);
+        let text: FnText = transmute(bridge.text_assign);
+        if !compile(ctx, source.as_ptr(), &mut function.storage) {
+            return Err("EAWebKit UI script compilation failed".into());
+        }
+        text(argument.as_ptr(), &mut input.storage);
+        if !invoke(ctx, &mut function.storage, &mut output.storage, &mut input.storage) {
+            return Err("EAWebKit UI script invocation failed".into());
+        }
+    }
+    copy_value_utf8(output.storage.value)
+}
+
 #[cfg(target_pointer_width = "32")]
 fn execute_packet_x86(
     bridge: &ResolvedEaWebKitBridge,
@@ -463,12 +498,33 @@ fn execute_packet_x86(
     if packet_json.len() > 131_072 {
         return Err("UI packet size out of bounds".into());
     }
-    let script_c = CString::new(script_source).map_err(|_| "script contains NUL".to_string())?;
     let packet_c = CString::new(packet_json).map_err(|_| "packet contains NUL".to_string())?;
-    let probe_source = probe_script.unwrap_or(script_source);
-    let probe_c = CString::new(probe_source).map_err(|_| "probe script contains NUL".to_string())?;
+    let uncached = probe_script
+        .map(|probe| Ok::<_, std::ffi::NulError>((CString::new(probe)?, CString::new(script_source)?)))
+        .transpose()
+        .map_err(|_| "uncached script contains NUL".to_owned())?;
     let observe_c = CString::new(crate::ui_patch_host::UI_OBSERVE_PACKET_JSON)
         .map_err(|_| "observe packet NUL".to_string())?;
+    // Keep the compiled Base renderer in its own document. The owning thread can keep using
+    // the same renderer while game views transition, without retaining native JS values.
+    let mut hasher = DefaultHasher::new();
+    if probe_script.is_none() {
+        script_source.hash(&mut hasher);
+    }
+    let cache_id = hasher.finish();
+    let run_cached = CString::new(format!(
+        r#"(function(p){{var c=window.__simoderApplicatorV1;return c&&c.id==="{cache_id}"&&typeof c.run==="function"?c.run(p):"simoder:applicator-missing";}})"#
+    )).map_err(|_| "cached applicator probe contains NUL".to_owned())?;
+    let run_applicator = |ctx, arg: &CStr| {
+        let response = invoke_view(bridge, ctx, &run_cached, arg)?;
+        if response != "simoder:applicator-missing" {
+            return Ok(response);
+        }
+        let install = CString::new(format!(
+            "(function(p){{var renderer={script_source}\n;window.__simoderApplicatorV1={{id:\"{cache_id}\",run:renderer}};return renderer(p);}})"
+        )).map_err(|_| "applicator installer contains NUL".to_owned())?;
+        invoke_view(bridge, ctx, &install, arg)
+    };
 
     // SAFETY: Verify owning thread affinity against resolved `native_thread_slot` and `hwnd_val`.
     let (current_tid, native_tid, window_tid) = unsafe {
@@ -504,9 +560,6 @@ fn execute_packet_x86(
 
     type FnCount = unsafe extern "thiscall" fn(*mut c_void) -> i32;
     type FnContext = unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void;
-    type FnCompile = unsafe extern "thiscall" fn(*mut c_void, *const i8, *mut ValueScopeStorage) -> bool;
-    type FnInvoke = unsafe extern "thiscall" fn(*mut c_void, *mut ValueScopeStorage, *mut ValueScopeStorage, *mut ValueScopeStorage) -> bool;
-    type FnText = unsafe extern "C" fn(*const i8, *mut ValueScopeStorage);
 
     let count_addr = vtable_method(root, 0x54, bridge.view_count)?;
     // SAFETY: Verified `GetViewCount`.
@@ -518,7 +571,6 @@ fn execute_packet_x86(
         return Err(format!("Native UI view count {count} out of range"));
     }
     let ctx_fn: FnContext = unsafe { transmute(vtable_method(root, 0x4C, bridge.context_at)?) };
-    let text_fn: FnText = unsafe { transmute(bridge.text_assign) };
 
     let mut selected_ctx: *mut c_void = null_mut();
     let mut selected_rank: i32 = -1;
@@ -548,35 +600,12 @@ fn execute_packet_x86(
             continue;
         }
 
-        let Ok(compile_addr) = vtable_method(ctx, 0x58, bridge.compile) else {
-            continue;
+        let probe = if let Some((probe, _)) = &uncached {
+            invoke_view(bridge, ctx, probe, &observe_c)
+        } else {
+            run_applicator(ctx, &observe_c)
         };
-        let Ok(invoke_addr) = vtable_method(ctx, 0x50, bridge.invoke) else {
-            continue;
-        };
-        let compile: FnCompile = unsafe { transmute(compile_addr) };
-        let invoke: FnInvoke = unsafe { transmute(invoke_addr) };
-
-        let mut func_scope = ValueScope::new(bridge, ctx);
-        // SAFETY: Verified `Compile` on active EAWebKit view context.
-        if !unsafe { compile(ctx, probe_c.as_ptr(), &mut func_scope.storage) } {
-            continue;
-        }
-        let mut arg_scope = ValueScope::new(bridge, ctx);
-        let mut res_scope = ValueScope::new(bridge, ctx);
-        // SAFETY: Verified `Text` assign + `Invoke`.
-        unsafe {
-            text_fn(observe_c.as_ptr(), &mut arg_scope.storage);
-            if !invoke(
-                ctx,
-                &mut func_scope.storage,
-                &mut res_scope.storage,
-                &mut arg_scope.storage,
-            ) {
-                continue;
-            }
-        }
-        let Ok(obs_json) = copy_value_utf8(res_scope.storage.value) else {
+        let Ok(obs_json) = probe else {
             continue;
         };
         if !obs_json.contains("\"ok\":true") {
@@ -607,26 +636,9 @@ fn execute_packet_x86(
         return Err("No active EAWebKit view accepted UI patch script".into());
     }
 
-    let compile: FnCompile = unsafe { transmute(vtable_method(selected_ctx, 0x58, bridge.compile)?) };
-    let invoke: FnInvoke = unsafe { transmute(vtable_method(selected_ctx, 0x50, bridge.invoke)?) };
-    let mut func_scope = ValueScope::new(bridge, selected_ctx);
-    // SAFETY: Verified `Compile` for final sync packet.
-    if !unsafe { compile(selected_ctx, script_c.as_ptr(), &mut func_scope.storage) } {
-        return Err("Selected EAWebKit view failed compiling UI patch applicator".into());
+    if let Some((_, script)) = &uncached {
+        invoke_view(bridge, selected_ctx, script, &packet_c)
+    } else {
+        run_applicator(selected_ctx, &packet_c)
     }
-    let mut arg_scope = ValueScope::new(bridge, selected_ctx);
-    let mut res_scope = ValueScope::new(bridge, selected_ctx);
-    // SAFETY: Verified `Text` assign + `Invoke`.
-    unsafe {
-        text_fn(packet_c.as_ptr(), &mut arg_scope.storage);
-        if !invoke(
-            selected_ctx,
-            &mut func_scope.storage,
-            &mut res_scope.storage,
-            &mut arg_scope.storage,
-        ) {
-            return Err("EAWebKit UI patch invoke failed".into());
-        }
-    }
-    copy_value_utf8(res_scope.storage.value)
 }

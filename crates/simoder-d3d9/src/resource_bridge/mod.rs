@@ -407,6 +407,8 @@ mod native {
     pub fn sync_in_memory_raw_resources(
         resources: &[ActiveRawResource],
     ) -> Result<Option<usize>, String> {
+        use simoder_scripting::engine_events::{EngineEventPayload, ResourceOverlayOperation};
+
         let Some(bridge) = *RESOLVED_BRIDGE.lock() else {
             return Err("Resource bridge not initialized".into());
         };
@@ -430,10 +432,22 @@ mod native {
         // SAFETY: Validated `IResourceManager` global pointer and `RegisterDatabase` vtable slot.
         let p_rm = unsafe { read_resource_manager(&bridge)? };
 
-        retire_mount(&mut guard, |db_ptr| {
+        let had_overlay = matches!(guard.as_ref(), Some(MountedDbState::Active { db_ptr, .. }) if *db_ptr != 0);
+        let removal = retire_mount(&mut guard, |db_ptr| {
             // SAFETY: The database pointer belongs to the current mount and the manager was verified.
             unsafe { unregister_and_release_db(&bridge, p_rm, db_ptr) }
-        })?;
+        });
+        if let Err(error) = removal {
+            crate::engine_observations::push(EngineEventPayload::ResourceOverlayUncertain {
+                operation: ResourceOverlayOperation::Unregister,
+            });
+            return Err(error);
+        }
+        if had_overlay {
+            crate::engine_observations::push(
+                EngineEventPayload::ResourceOverlayUnmounted,
+            );
+        }
 
         let Some(dbpf_bytes) = dbpf_bytes else {
             *guard = Some(MountedDbState::Active {
@@ -502,6 +516,9 @@ mod native {
                 /* @summary Retain the database when failed registration leaves its ownership uncertain. */
                 let _ = istream_release(stream_ptr);
                 *guard = Some(MountedDbState::Uncertain { db_ptr: db_addr });
+                crate::engine_observations::push(EngineEventPayload::ResourceOverlayUncertain {
+                    operation: ResourceOverlayOperation::Register,
+                });
                 return Err("IResourceManager::RegisterDatabase returned false; resource state is indeterminate and requires restart".into());
             }
 
@@ -513,6 +530,9 @@ mod native {
                 db_ptr: db_addr,
                 fingerprint: fp,
             });
+            crate::engine_observations::push(
+                EngineEventPayload::ResourceOverlayMounted,
+            );
             Ok(Some(resource_count))
         }
     }

@@ -178,6 +178,7 @@ impl SchedulerTickSink for LiveScriptSink {
 /// Register the `Simoder-Base` Luau bridge on the shared `ScriptScheduler` for cross-mod calls.
 pub(crate) fn init_cross_mod_bridge() {
     global_simoder_runtime().with_script_scheduler_mut(|scheduler| {
+        scheduler.set_engine_event_support(crate::engine_observations::supports_event);
         scheduler.set_external_cross_mod_bridge(Some(Arc::new(BaseCrossModBridge)));
     });
 }

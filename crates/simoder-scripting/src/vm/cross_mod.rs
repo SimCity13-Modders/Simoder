@@ -1,6 +1,6 @@
 //! Synchronous cross-mod collaboration contracts (`CrossModHost` and `ExternalCrossModBridge`)
-//! connecting isolated Luau and QuickJS VMs through [`ProxyArena`], [`EventBus`], and
-//! [`InterfaceRegistry`].
+//! connecting isolated Luau and QuickJS VMs through proxy arenas, event buses, and
+//! interface registries.
 
 use std::collections::BTreeMap;
 

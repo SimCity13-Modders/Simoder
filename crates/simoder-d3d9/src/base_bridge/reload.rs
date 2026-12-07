@@ -86,11 +86,15 @@ impl BaseRuntimeHost {
             ui_patches: None,
         });
         Self::bound_candidate_execution(&lua);
-        let prepared = self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, &key, "onEnable")
-            .and_then(|()| stage_ui.call::<()>(()).map_err(|error| error.to_string()));
+        let initialized = self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, &key, "onEnable");
+        let initialized_engine_owner = initialized.is_ok();
+        let prepared = initialized.and_then(|()| stage_ui.call::<()>(()).map_err(|error| error.to_string()));
         lua.remove_interrupt();
         let draft = self.reload_draft.lock().take();
         let published = prepared.and_then(|()| publish(draft.ok_or("missing native reload draft")?));
+        if initialized_engine_owner {
+            self.engine_subscriptions.finish(mod_id, generation, published.is_ok());
+        }
         if let Err(error) = published {
             let mut catalogs = self.catalogs.lock();
             if let Some(previous) = old_catalog {

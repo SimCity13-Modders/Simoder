@@ -164,6 +164,8 @@ pub fn spawn_bootstrap_once() {
 /// Cooperatively quiesce and drain loaded native mod generations on safe DLL detach.
 pub fn shutdown_loaded_native_modules() {
     LOADER_STOPPING.store(true, Ordering::Release);
+    #[cfg(all(target_arch = "x86", feature = "engine-hook-probe"))]
+    crate::win32_engine_hook_probe::stop();
     shutdown_window_dispatch();
     for _ in 0..40 {
         if is_window_dispatch_drained() {
@@ -179,6 +181,24 @@ pub fn shutdown_loaded_native_modules() {
     crate::win32_eawebkit_debuglog_hook::uninstall_eawebkit_debuglog_hook();
     crate::win32_ods_hook::uninstall_output_debug_string_hooks();
     stop_global_logger();
+}
+
+/// Confirm that the DLL containing a tested native callback stays mapped until process exit.
+#[cfg(all(target_arch = "x86", feature = "engine-hook-probe"))]
+pub(crate) fn pin_proxy_code(address: *const ()) -> bool {
+    // SAFETY: The address is a callback compiled into this proxy. In FROM_ADDRESS mode
+    // Windows uses the address to locate the owning module without reading a string.
+    unsafe {
+        let before = GetLastError();
+        let mut module = null_mut();
+        let result = GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            address.cast::<u16>(),
+            &mut module,
+        ) != 0 && !module.is_null();
+        SetLastError(before);
+        result
+    }
 }
 
 fn run_bootstrap_worker() {
@@ -266,6 +286,13 @@ fn run_bootstrap_worker() {
             }
 
             let mods_root = paths.game_root.join(&config.mods_dir);
+            #[cfg(all(target_arch = "x86", feature = "engine-hook-probe"))]
+            if config.enabled && let Some(build) = &build {
+                match crate::win32_engine_hook_probe::install(&build.file_sha256) {
+                    Ok(()) => emit_log(LogLevel::Info, LogSourceType::Loader, "simoder.engine.probe", "Observing engine.city.read-save"),
+                    Err(error) => emit_log(LogLevel::Warning, LogSourceType::Loader, "simoder.engine.probe", &error),
+                }
+            }
             if config.enabled && !mods_root.join(RESERVED_BASE_MOD_ID).exists() {
                 let _ = crate::win32_console::prompt_and_bootstrap_base(&mods_root);
             }

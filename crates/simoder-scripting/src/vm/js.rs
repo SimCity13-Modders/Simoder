@@ -224,6 +224,7 @@ impl JsBackend {
         callback_id: &str,
         payload: HookValue,
         guard: &BudgetGuard<'_>,
+        collect_return: bool,
     ) -> Result<Option<HookValue>, ScriptError> {
         self.interrupted.store(false, Ordering::Release);
         *self.last_host_error.lock() = None;
@@ -245,7 +246,7 @@ impl JsBackend {
             match func.call::<_, Value>((js_payload,)) {
                 Ok(ret) => {
                     *self.last_host_error.lock() = None;
-                    if ret.is_undefined() || ret.is_null() {
+                    if !collect_return || ret.is_undefined() || ret.is_null() {
                         Ok(None)
                     } else {
                         super::js_cross_mod::js_to_hook_value(&ctx, ret, &self.last_host_error)
