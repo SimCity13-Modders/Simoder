@@ -737,7 +737,7 @@ pub fn ensure_window_dispatch_healthy(hwnd_val: usize) -> Option<&'static str> {
     }
     let now_ms = crate::win32_console::unix_time_ms();
     let last_ms = LAST_TICK_MS.load(Ordering::Acquire);
-    if now_ms.saturating_sub(last_ms) < 1500 {
+    if now_ms.saturating_sub(last_ms) < 3000 {
         return None;
     }
     // SAFETY: Queries current `GWLP_WNDPROC` on a verified live `HWND`.
@@ -758,7 +758,17 @@ pub fn ensure_window_dispatch_healthy(hwnd_val: usize) -> Option<&'static str> {
         let _ = PostMessageW(hwnd, WM_APP_SIMODER_SYNC, 0, 0);
     }
     LAST_TICK_MS.store(now_ms, Ordering::Release);
-    Some("timer re-armed")
+    static LAST_REARM_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    let prev_log = LAST_REARM_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_log) >= 15_000
+        && LAST_REARM_LOG_MS
+            .compare_exchange(prev_log, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        Some("timer re-armed")
+    } else {
+        None
+    }
 }
 
 /// Enqueue an immediate UI sync message onto the subclassed game window thread.

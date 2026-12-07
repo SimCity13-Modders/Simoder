@@ -198,7 +198,7 @@ fn build_window_packet(spec: &AppWindowSpec, state: &SharedWindowState) -> Strin
         node: spec.node.clone(),
     };
     let patches = [patch];
-    let game_layouts = prepare_native_ui(&patches, &state.applicator_script, |r| {
+    let game_layouts = prepare_native_ui(&patches, &state.applicator_script, false, |r| {
         global_simoder_runtime().resolve_game_layout(r)
     });
     serde_json::to_string(&serde_json::json!({

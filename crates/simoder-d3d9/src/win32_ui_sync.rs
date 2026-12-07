@@ -623,13 +623,83 @@ fn sync_luau_authoring_mods(base: &BaseRuntimeHost, reload_gen: u64) {
     }
 }
 
+fn build_scrui_bootstrap_resource() -> Option<simoder_mods::ActiveRawResource> {
+    const SCRUI_RES_ID: &str = "67771F5C:40464200:000000007D14BE70";
+    static SCRUI_BOOTSTRAP_CACHE: OnceLock<Mutex<Option<(u64, simoder_mods::ActiveRawResource)>>> =
+        OnceLock::new();
+    static INITIAL_BASE_TICK_DONE: AtomicBool = AtomicBool::new(false);
+
+    let runtime = global_simoder_runtime();
+
+    let (reload_gen, applicator_script) = {
+        let guard = base_hot_reload_slot().lock();
+        let watcher = guard.as_ref()?;
+        (watcher.reload_gen(), watcher.applicator_script().to_string())
+    };
+    let cache = SCRUI_BOOTSTRAP_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((cached_gen, cached_res)) = cache.lock().as_ref()
+        && *cached_gen == reload_gen
+    {
+        return Some(cached_res.clone());
+    }
+
+    let applicator = applicator_body(&applicator_script)?;
+    if !INITIAL_BASE_TICK_DONE.swap(true, Ordering::AcqRel)
+        && let Some(base) = base_host_slot().lock().as_ref()
+    {
+        let lua_gen = base_hot_reload_slot()
+            .lock()
+            .as_ref()
+            .map_or(0, BaseHotReloadState::lua_generation);
+        sync_luau_authoring_mods(base, lua_gen);
+        let _ = base.tick_ui();
+    }
+
+    let assets = crate::app_windows::game_assets::shared_game_assets()?;
+    let mut bytes = assets.read_scrui_runtime_js()?;
+    let (revision, patches) = runtime.composed_ui_snapshot();
+    let game_layouts = prepare_native_ui(&patches, &applicator_script, true, |r| {
+        runtime.resolve_game_layout(r)
+    });
+    let packet = build_sync_packet_ext(
+        revision,
+        reload_gen,
+        &patches,
+        runtime.skip_intro_requested(),
+        None,
+        game_layouts,
+    )
+    .ok()?;
+    let packet_literal = serde_json::to_string(&packet).ok()?;
+    let suffix = format!(
+        "\n;(function(){{try{{if(window.scrui&&!window.__simoderBootstrapped){{window.__simoderBootstrapped=true;var fn={applicator};fn({packet_literal});}}}}catch(_e){{}}}})();\n"
+    );
+    bytes.extend_from_slice(suffix.as_bytes());
+    let resource = simoder_mods::ActiveRawResource {
+        owner: RESERVED_BASE_MOD_ID.to_string(),
+        id: SCRUI_RES_ID.to_string(),
+        operation: simoder_mods::RawResourceOperation::Replace,
+        sha256: "0".repeat(64),
+        bytes,
+    };
+    *cache.lock() = Some((reload_gen, resource.clone()));
+    Some(resource)
+}
+
 fn sync_raw_resources_on_game_thread() {
     if !is_resource_bridge_ready() {
         return;
     }
     let runtime = global_simoder_runtime();
     let active_region = runtime.active_region();
-    let resources = runtime.effective_active_raw_resources(active_region.as_deref());
+    let mut resources = runtime.effective_active_raw_resources(active_region.as_deref());
+    if !resources
+        .iter()
+        .any(|r| r.id.eq_ignore_ascii_case("67771F5C:40464200:000000007D14BE70"))
+        && let Some(bootstrap) = build_scrui_bootstrap_resource()
+    {
+        resources.push(bootstrap);
+    }
     match sync_in_memory_raw_resources(&resources) {
         Ok(Some(count)) => emit_log(
             LogLevel::Info,
@@ -717,6 +787,7 @@ fn locate_debug_tool_base_package(simcity_data: &Path) -> Option<PathBuf> {
 
 /// Unmount Simoder-owned UI when there is no valid Base renderer.
 const SUSPEND_SIMODER_UI: &str = r#"(function() {
+    window.__simoderApplicatorV1 = null;
     var host = window.__simoderUiHost;
     if (!host) return "{}";
     var controls = host.nativeLayoutControls || [];
@@ -837,7 +908,7 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
         }
         let (revision, patches) = runtime.composed_ui_snapshot();
         set_modal_overlay_active(patches.iter().any(|p| p.slot == "modal.overlay"));
-        let game_layouts = prepare_native_ui(&patches, &applicator_script, |r| {
+        let game_layouts = prepare_native_ui(&patches, &applicator_script, true, |r| {
             runtime.resolve_game_layout(r)
         });
         let game_css_owned = if send_game_css {

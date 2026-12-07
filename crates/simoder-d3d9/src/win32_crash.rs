@@ -87,6 +87,15 @@ unsafe extern "system" {
     fn Module32NextW(h_snapshot: *mut c_void, lpme: *mut ModuleEntry32W) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    fn GetConsoleWindow() -> *mut c_void;
+    fn FreeConsole() -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
 }
 
 struct CrashRuntimeConfig {
@@ -317,13 +326,33 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
         "Simoder Crash Report ({:#010X})",
         req.context.raw_exception_code
     );
-    show_crash_report_window(
+    crate::win32_window_dispatch::shutdown_window_dispatch();
+    let game_hwnd = crate::win32_window_dispatch::current_bound_window();
+    // SAFETY: Hide the frozen game window and detach/hide the developer console so only the Crash Handler stays visible.
+    unsafe {
+        if game_hwnd != 0 {
+            let _ = ShowWindow(game_hwnd as *mut c_void, 0);
+        }
+        let console_hwnd = GetConsoleWindow();
+        if !console_hwnd.is_null() {
+            let _ = ShowWindow(console_hwnd, 0);
+        }
+        let _ = FreeConsole();
+    }
+
+    let launched_external = show_crash_report_window(
         &title,
         &shareable_text,
         saved_path.as_deref(),
         &cfg.primary_crash_dir,
         &cfg.log_dir,
     );
+    if launched_external {
+        // SAFETY: External Crash Handler process owns the report UI; terminate the faulted game process cleanly.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), req.context.raw_exception_code);
+        }
+    }
 
     EXCEPTION_EXECUTE_HANDLER
 }

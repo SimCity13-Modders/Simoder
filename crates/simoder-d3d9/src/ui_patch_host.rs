@@ -195,10 +195,10 @@ pub fn collect_referenced_game_layouts(
 }
 
 /// Resolve `.layout` trees referenced by composed patches without mutating or inspecting widget semantics.
-#[cfg_attr(test, allow(dead_code))]
 pub(crate) fn prepare_native_ui(
     patches: &[UiPatchDescriptor],
     script: &str,
+    game_view: bool,
     resolver: impl Fn(&str) -> Option<Value>,
 ) -> BTreeMap<String, Value> {
     let catalog = native_control_catalog(script);
@@ -211,6 +211,21 @@ pub(crate) fn prepare_native_ui(
         }
     };
     let mut layouts = collect_referenced_game_layouts(patches, resolve);
+    if game_view {
+        for (view_name, default_ref) in [
+            ("ingame.options", "Layouts/GlobalUI2.js#212665064"),
+            ("main.menu", "0x4C4E6600#237051648"),
+        ] {
+            if patches
+                .iter()
+                .any(|p| p.view == view_name && p.slot == "menu.actions")
+                && !layouts.contains_key(default_ref)
+                && let Some(tree) = resolve(default_ref)
+            {
+                layouts.insert(default_ref.to_owned(), tree);
+            }
+        }
+    }
     if !patches.is_empty() && catalog.is_some() {
         for key in ["launcher.close", "launcher.minimize", "tree.folder"] {
             let alias = format!("simoder:{key}");
@@ -277,6 +292,32 @@ pub fn parse_sync_reply(raw_json: &str) -> Result<UiSyncReply, String> {
 #[cfg(test)]
 mod layout_reference_tests {
     use super::*;
+
+    #[test]
+    fn menu_actions_patches_resolve_slot_default_native_layouts() {
+        let make_patch = |view: &str| -> UiPatchDescriptor {
+            serde_json::from_value(serde_json::json!({
+                "patchId": format!("mod.{view}"),
+                "ownerModId": "example",
+                "ownerGeneration": 1,
+                "view": view,
+                "slot": "menu.actions",
+                "op": "append",
+                "node": { "kind": "button", "id": "b1", "label": "Tool" }
+            }))
+            .unwrap()
+        };
+        let patches = vec![make_patch("ingame.options"), make_patch("main.menu")];
+        let layouts = prepare_native_ui(&patches, "", true, |key| {
+            Some(serde_json::json!({ "ref": key }))
+        });
+        assert!(layouts.contains_key("Layouts/GlobalUI2.js#212665064"));
+        assert!(layouts.contains_key("0x4C4E6600#237051648"));
+        assert!(prepare_native_ui(&patches, "", false, |_| {
+            Some(serde_json::json!({}))
+        })
+        .is_empty());
+    }
 
     #[test]
     fn collects_layout_refs_without_mutating_nodes() {

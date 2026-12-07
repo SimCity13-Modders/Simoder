@@ -380,15 +380,132 @@ unsafe extern "system" fn crash_window_proc(
     }
 }
 
+/// Launch an isolated out-of-process WinForms crash viewer so the dialog remains responsive even
+/// after OOM or UI-thread corruption inside the faulted x86 game process.
+fn launch_external_crash_viewer(
+    title: &str,
+    header_text: &str,
+    shareable_text: &str,
+    crash_dir: &Path,
+    log_dir: &Path,
+) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if validate_shareable_redaction(shareable_text).is_err() {
+        return false;
+    }
+    if std::fs::create_dir_all(crash_dir).is_err() {
+        return false;
+    }
+    let report_txt = crash_dir.join("crash-report-latest.txt");
+    let script_ps1 = crash_dir.join("crash-viewer.ps1");
+    if std::fs::write(&report_txt, shareable_text).is_err() {
+        return false;
+    }
+
+    let ps_escape = |s: &str| s.replace('\'', "''");
+    let script_body = format!(
+        r#"Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$reportText = [System.IO.File]::ReadAllText('{report_path}', [System.Text.Encoding]::UTF8)
+$form = New-Object System.Windows.Forms.Form
+$form.Text = '{title}'
+$form.Size = New-Object System.Drawing.Size(780, 560)
+$form.StartPosition = 'CenterScreen'
+$form.TopMost = $true
+
+$header = New-Object System.Windows.Forms.Label
+$header.Text = '{header}'
+$header.Location = New-Object System.Drawing.Point(16, 12)
+$header.Size = New-Object System.Drawing.Size(732, 36)
+$form.Controls.Add($header)
+
+$box = New-Object System.Windows.Forms.TextBox
+$box.Multiline = $true
+$box.ReadOnly = $true
+$box.ScrollBars = 'Both'
+$box.WordWrap = $false
+$box.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+$box.Text = $reportText
+$box.Location = New-Object System.Drawing.Point(16, 54)
+$box.Size = New-Object System.Drawing.Size(732, 412)
+$box.Anchor = 'Top,Bottom,Left,Right'
+$form.Controls.Add($box)
+
+$btnCopy = New-Object System.Windows.Forms.Button
+$btnCopy.Text = 'Copy Report'
+$btnCopy.Location = New-Object System.Drawing.Point(16, 478)
+$btnCopy.Size = New-Object System.Drawing.Size(130, 32)
+$btnCopy.Anchor = 'Bottom,Left'
+$btnCopy.Add_Click({{
+    [System.Windows.Forms.Clipboard]::SetText($reportText)
+    $btnCopy.Text = 'Copied!'
+}})
+$form.Controls.Add($btnCopy)
+
+$btnCrashDir = New-Object System.Windows.Forms.Button
+$btnCrashDir.Text = 'Open Crash Folder'
+$btnCrashDir.Location = New-Object System.Drawing.Point(156, 478)
+$btnCrashDir.Size = New-Object System.Drawing.Size(145, 32)
+$btnCrashDir.Anchor = 'Bottom,Left'
+$btnCrashDir.Add_Click({{ Start-Process explorer.exe '{crash_dir}' }})
+$form.Controls.Add($btnCrashDir)
+
+$btnLogs = New-Object System.Windows.Forms.Button
+$btnLogs.Text = 'Open Logs'
+$btnLogs.Location = New-Object System.Drawing.Point(311, 478)
+$btnLogs.Size = New-Object System.Drawing.Size(120, 32)
+$btnLogs.Anchor = 'Bottom,Left'
+$btnLogs.Add_Click({{ Start-Process explorer.exe '{log_dir}' }})
+$form.Controls.Add($btnLogs)
+
+$btnClose = New-Object System.Windows.Forms.Button
+$btnClose.Text = 'Close'
+$btnClose.Location = New-Object System.Drawing.Point(638, 478)
+$btnClose.Size = New-Object System.Drawing.Size(110, 32)
+$btnClose.Anchor = 'Bottom,Right'
+$btnClose.Add_Click({{ $form.Close() }})
+$form.Controls.Add($btnClose)
+
+[void]$form.ShowDialog()
+"#,
+        report_path = ps_escape(&report_txt.to_string_lossy()),
+        title = ps_escape(title),
+        header = ps_escape(header_text),
+        crash_dir = ps_escape(&crash_dir.to_string_lossy()),
+        log_dir = ps_escape(&log_dir.to_string_lossy()),
+    );
+    if std::fs::write(&script_ps1, script_body).is_err() {
+        return false;
+    }
+
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_ps1)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
 /// Display a native Win32 crash report window with copy-to-clipboard (re-validated for redaction)
 /// and folder actions, falling back to `MessageBoxW` if window creation fails.
+/// Returns `true` if an external Crash Handler process was launched and took over the UI.
 pub(crate) fn show_crash_report_window(
     title: &str,
     shareable_text: &str,
     saved_path: Option<&Path>,
     crash_dir: &Path,
     log_dir: &Path,
-) {
+) -> bool {
     let header_text = match saved_path {
         Some(p) => format!(
             "SimCity encountered a fatal native exception. Anonymous report saved to:\n{}",
@@ -396,6 +513,10 @@ pub(crate) fn show_crash_report_window(
         ),
         None => "SimCity encountered a fatal native exception. Review or copy the anonymous report below.".to_string(),
     };
+
+    if launch_external_crash_viewer(title, &header_text, shareable_text, crash_dir, log_dir) {
+        return true;
+    }
 
     *window_state_slot().lock() = Some(ActiveCrashWindowState {
         shareable_text: shareable_text.to_string(),
@@ -453,7 +574,7 @@ pub(crate) fn show_crash_report_window(
             let body_w = to_wide_null(std::ffi::OsStr::new(&fallback_body));
             let _ = MessageBoxW(null_mut(), body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
             *window_state_slot().lock() = None;
-            return;
+            return false;
         }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -465,4 +586,5 @@ pub(crate) fn show_crash_report_window(
             let _ = DispatchMessageW(&msg);
         }
     }
+    false
 }

@@ -298,8 +298,6 @@ fn run_bootstrap_worker() {
                     &paths.game_root.join("SimCityData"),
                     &paths.data_root,
                 );
-                start_base_ui_host(&mods_root, &config);
-
                 if let Err(err) = initialize_resource_bridge(build_verified) {
                     emit_log(
                         LogLevel::Warning,
@@ -316,7 +314,9 @@ fn run_bootstrap_worker() {
                     );
                 }
 
-                if let Err(err) = initialize_eawebkit_bridge(build_verified) {
+                let eawebkit = initialize_eawebkit_bridge(build_verified);
+                start_base_ui_host(&mods_root, &config);
+                if let Err(err) = eawebkit {
                     emit_log(
                         LogLevel::Warning,
                         LogSourceType::Loader,
@@ -347,6 +347,7 @@ fn run_bootstrap_worker() {
                         if let Some(hwnd) = found {
                             if hwnd != bound {
                                 if bind_game_window(hwnd) {
+                                    crate::win32_window_dispatch::wake_ui_dispatch();
                                     last_failed_bind = None;
                                     emit_log(
                                         LogLevel::Info,
