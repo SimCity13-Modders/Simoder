@@ -308,6 +308,14 @@ pub(crate) fn active_dev_ui_bundles() -> Vec<(String, String, BTreeMap<String, S
     out
 }
 
+/// Return the approved and enabled ES5 overlay script for `mod_id`, if any.
+pub(crate) fn active_dev_ui_script(mod_id: &str) -> Option<String> {
+    active_dev_ui_bundles()
+        .into_iter()
+        .find(|(id, _, _)| id == mod_id)
+        .map(|(_, script, _)| script)
+}
+
 /// Report the live trust/enablement status of a `dev_ui` script mod (`"approved"`, `"disabled"`,
 /// `"pending_approval"`, `"denied"`, or `"missing"`) for `AppWindow` toolbars.
 #[cfg_attr(test, allow(dead_code))]

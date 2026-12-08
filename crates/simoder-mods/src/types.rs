@@ -541,6 +541,20 @@ pub struct ScriptModConfig {
     pub resolved_path: PathBuf,
 }
 
+/// Validated `[dev_ui]` direct DOM overlay configuration declared in a `mod.toml` manifest.
+///
+/// A `dev_ui` entry is an optional ES5 script evaluated inside the game's `EAWebKit`
+/// page. It is trust-gated separately from the declarative `[scripts]` entrypoint, so a
+/// single mod may ship both a sandboxed Luau/TSX runtime and a direct DOM overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevUiModConfig {
+    /// Normalized relative POSIX path to the ES5 overlay script inside the mod directory.
+    pub entry: String,
+    /// Verified safe non-symlink absolute path to `entry`.
+    #[serde(skip)]
+    pub resolved_path: PathBuf,
+}
+
 /// Validated `[native]` DLL configuration declared in a `mod.toml` manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeModConfig {
@@ -558,7 +572,8 @@ pub struct NativeModConfig {
 }
 
 /// Schema 2 authoring payload containing declarative property patches, newly authored assets,
-/// unbundled vanilla references, custom 5-slot material bundles, and optional script/native entries.
+/// unbundled vanilla references, custom 5-slot material bundles, and optional script, dev_ui and
+/// native entries.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AuthoringModData {
     /// Validated Schema 2 property patch blocks (`[[patches]]`).
@@ -571,6 +586,8 @@ pub struct AuthoringModData {
     pub materials: Vec<MaterialBundleDefinition>,
     /// Validated optional `[scripts]` runtime entrypoint.
     pub scripts: Option<ScriptModConfig>,
+    /// Validated optional `[dev_ui]` direct `EAWebKit` DOM overlay entrypoint.
+    pub dev_ui: Option<DevUiModConfig>,
     /// Validated optional `[native]` `.dll` module entrypoint.
     pub native: Option<NativeModConfig>,
 }
@@ -645,6 +662,11 @@ impl ModDefinition {
     /// Return the optional validated `[scripts]` configuration when declared in `mod.toml`.
     pub fn scripts(&self) -> Option<&ScriptModConfig> {
         self.authoring().and_then(|data| data.scripts.as_ref())
+    }
+
+    /// Return the optional validated `[dev_ui]` overlay configuration when declared in `mod.toml`.
+    pub fn dev_ui(&self) -> Option<&DevUiModConfig> {
+        self.authoring().and_then(|data| data.dev_ui.as_ref())
     }
 
     /// Return the optional validated `[native]` DLL configuration when declared in `mod.toml`.

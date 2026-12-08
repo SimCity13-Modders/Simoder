@@ -257,6 +257,7 @@ pub(crate) fn install_debug_tool_overlay_on_game_thread(
 struct PendingJsEval {
     script: String,
     arg: String,
+    cached: bool,
     reply: SyncSender<Result<String, String>>,
 }
 
@@ -270,7 +271,11 @@ fn drain_pending_js_evals(hwnd_val: usize) {
         let Some(req) = next else {
             break;
         };
-        let res = crate::eawebkit_bridge::eval_active_view_script(hwnd_val, &req.script, &req.arg);
+        let res = if req.cached {
+            crate::eawebkit_bridge::eval_active_view_script_cached(hwnd_val, &req.script, &req.arg)
+        } else {
+            crate::eawebkit_bridge::eval_active_view_script(hwnd_val, &req.script, &req.arg)
+        };
         let _ = req.reply.send(res);
     }
 }
@@ -280,6 +285,24 @@ pub fn eval_js_on_game_thread(
     script: &str,
     arg: &str,
     timeout_ms: u32,
+) -> Result<String, String> {
+    eval_js_on_game_thread_inner(script, arg, timeout_ms, false)
+}
+
+/// Evaluate an approved `dev_ui` overlay with per-page function caching.
+pub fn eval_dev_ui_on_game_thread(
+    script: &str,
+    arg: &str,
+    timeout_ms: u32,
+) -> Result<String, String> {
+    eval_js_on_game_thread_inner(script, arg, timeout_ms, true)
+}
+
+fn eval_js_on_game_thread_inner(
+    script: &str,
+    arg: &str,
+    timeout_ms: u32,
+    cached: bool,
 ) -> Result<String, String> {
     if DISPATCH_CLOSED.load(Ordering::Acquire) {
         return Err("game window dispatch is closed".into());
@@ -292,12 +315,17 @@ pub fn eval_js_on_game_thread(
     // SAFETY: Queries current Win32 thread ID.
     let current_tid = unsafe { GetCurrentThreadId() };
     if current_tid == tid {
-        return crate::eawebkit_bridge::eval_active_view_script(hwnd_val, script, arg);
+        return if cached {
+            crate::eawebkit_bridge::eval_active_view_script_cached(hwnd_val, script, arg)
+        } else {
+            crate::eawebkit_bridge::eval_active_view_script(hwnd_val, script, arg)
+        };
     }
     let (tx, rx) = mpsc::sync_channel(1);
     pending_js_evals().lock().push_back(PendingJsEval {
         script: script.to_string(),
         arg: arg.to_string(),
+        cached,
         reply: tx,
     });
     wake_ui_dispatch();

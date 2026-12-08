@@ -8,7 +8,6 @@
 
 #[cfg(target_pointer_width = "32")]
 use std::ffi::{CStr, CString, c_void};
-#[cfg(target_pointer_width = "32")]
 use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(target_pointer_width = "32")]
 use std::mem::{size_of, transmute, zeroed};
@@ -295,6 +294,38 @@ pub fn eval_active_view_script(
     arg_json: &str,
 ) -> Result<String, String> {
     eval_active_view_inner(hwnd_val, Some(VIEW_PROBE_ES5), script_fn, arg_json)
+}
+
+/// Evaluate an approved `dev_ui` overlay while caching its compiled function per view.
+///
+/// The overlay function is installed once per page and script revision, then invoked
+/// through a small dispatcher. This keeps packet-heavy overlays (for example a DOM
+/// inspector polled from a DevTools window) from re-parsing their full source on
+/// every call, while page reloads transparently reinstall the function.
+///
+/// @param hwnd_val Verified game window handle.
+/// @param script_fn Overlay function expression `(function (packetText) { ... })`.
+/// @param arg_json Packet JSON passed to the overlay.
+/// @return The overlay's JSON reply.
+pub fn eval_active_view_script_cached(
+    hwnd_val: usize,
+    script_fn: &str,
+    arg_json: &str,
+) -> Result<String, String> {
+    let mut hasher = DefaultHasher::new();
+    script_fn.hash(&mut hasher);
+    let cache_id = hasher.finish();
+    let run = format!(
+        "(function(p){{var c=window.__simoderDevUiCache;var f=c&&c[\"{cache_id}\"];return (typeof f===\"function\")?f(p):\"simoder:dev-ui-missing\";}})"
+    );
+    let reply = eval_active_view_script(hwnd_val, &run, arg_json)?;
+    if reply != "simoder:dev-ui-missing" {
+        return Ok(reply);
+    }
+    let install = format!(
+        "(function(p){{var fn={script_fn}\n;var c=window.__simoderDevUiCache||{{}};c[\"{cache_id}\"]=fn;window.__simoderDevUiCache=c;return fn(p);}})"
+    );
+    eval_active_view_script(hwnd_val, &install, arg_json)
 }
 
 #[cfg(target_pointer_width = "32")]

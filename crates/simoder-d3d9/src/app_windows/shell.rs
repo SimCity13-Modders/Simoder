@@ -34,6 +34,51 @@ pub fn render_app_window_html(
         }
         None => "window.__simoderRefreshWindow();".to_string(),
     };
+    let game_rpc_js = r#"
+window.__simoderGameRpcPending = {};
+window.__simoderGameRpcSeq = 0;
+window.__simoderGameRpc = function (op, args) {
+    return new Promise(function (resolve, reject) {
+        if (!window.ipc || typeof window.ipc.postMessage !== "function") {
+            reject(new Error("host IPC unavailable"));
+            return;
+        }
+        var id = "rpc" + (++window.__simoderGameRpcSeq);
+        var timer = setTimeout(function () {
+            if (window.__simoderGameRpcPending[id]) {
+                delete window.__simoderGameRpcPending[id];
+                reject(new Error("game RPC timeout: " + String(op)));
+            }
+        }, 10000);
+        window.__simoderGameRpcPending[id] = { resolve: resolve, reject: reject, timer: timer };
+        try {
+            window.ipc.postMessage(JSON.stringify({
+                windowId: window.__simoderAppWindowId,
+                gameRpc: { requestId: id, op: String(op), args: args || {} }
+            }));
+        } catch (err) {
+            clearTimeout(timer);
+            delete window.__simoderGameRpcPending[id];
+            reject(err);
+        }
+    });
+};
+window.__simoderGameRpcResolve = function (requestId, ok, payload) {
+    var pending = window.__simoderGameRpcPending[requestId];
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    delete window.__simoderGameRpcPending[requestId];
+    if (!ok) {
+        pending.reject(new Error(String(payload || "game RPC failed")));
+        return;
+    }
+    try {
+        pending.resolve(JSON.parse(payload));
+    } catch (err) {
+        pending.reject(err);
+    }
+};
+"#;
 
     format!(
         r#"<!DOCTYPE html>
@@ -94,6 +139,7 @@ window.__simoderWindowHost = {{
     }}
 }};
 
+{game_rpc_js}
 function __simoderFindDragTarget(node) {{
     if (node && node.nodeType === 3) {{
         node = node.parentNode;
@@ -562,5 +608,15 @@ mod tests {
         assert!(html.contains("window.__simoderInvokeDevUi"));
         assert!(html.contains("<\\/script>"));
         assert!(!html.contains("{\"op\":\"sync\",\"text\":\"</script>\"}"));
+    }
+
+    /// The shell exposes the window-to-game RPC bridge to approved `dev_ui` overlays.
+    #[test]
+    fn app_window_shell_exposes_game_rpc_bridge() {
+        let html = render_app_window_html("simoder.ui_inspector.devtools", "DevTools", None);
+        assert!(html.contains("window.__simoderGameRpc = function"));
+        assert!(html.contains("window.__simoderGameRpcResolve = function"));
+        assert!(html.contains("gameRpc: { requestId: id, op: String(op), args: args || {} }"));
+        assert!(html.contains("window.__simoderAppWindowId"));
     }
 }

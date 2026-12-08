@@ -525,3 +525,58 @@ fn converted_legacy_package_mod_loads_and_verifies_all_resources() {
     manager.set_enabled("synthetic.raw-package", true).unwrap();
     assert_eq!(manager.active_raw_resources().len(), 6);
 }
+
+#[test]
+fn authoring_manifest_accepts_scripts_and_dev_ui_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mod_dir = dir.path().join("dual.mod");
+    fs::create_dir_all(mod_dir.join("scripts")).unwrap();
+    fs::create_dir_all(mod_dir.join("dev_ui")).unwrap();
+    fs::write(mod_dir.join("scripts/init.luau"), "return {}\n").unwrap();
+    fs::write(
+        mod_dir.join("dev_ui/overlay.js"),
+        "(function () { return \"{}\"; })\n",
+    )
+    .unwrap();
+
+    fs::write(
+        mod_dir.join("mod.toml"),
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"synthetic.dual.mod\"\nname = \"Dual Mod\"\nversion = \"1.0.0\"\n\n\
+         [scripts]\nlanguage = \"luau\"\nentry = \"scripts/init.luau\"\n\n\
+         [dev_ui]\nentry = \"dev_ui/overlay.js\"\n",
+    )
+    .unwrap();
+
+    let def = load_mod_definition(&mod_dir).expect("dual-language mod should parse");
+    assert_eq!(def.scripts().unwrap().language, "luau");
+    assert_eq!(def.scripts().unwrap().entry, "scripts/init.luau");
+    let dev_ui = def.dev_ui().expect("dev_ui entry should be present");
+    assert_eq!(dev_ui.entry, "dev_ui/overlay.js");
+    assert!(dev_ui.resolved_path.ends_with("overlay.js"));
+
+    // A dev_ui entry outside dev_ui/ must be rejected, not silently accepted.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"synthetic.dual.mod\"\nname = \"Dual Mod\"\nversion = \"1.0.0\"\n\n\
+         [dev_ui]\nentry = \"scripts/init.luau\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+
+    // A dev_ui-only mod is a valid authoring payload.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"synthetic.dual.mod\"\nname = \"Dual Mod\"\nversion = \"1.0.0\"\n\n\
+         [dev_ui]\nentry = \"dev_ui/overlay.js\"\n",
+    )
+    .unwrap();
+    let def = load_mod_definition(&mod_dir).expect("dev_ui-only mod should parse");
+    assert!(def.scripts().is_none());
+    assert!(def.dev_ui().is_some());
+}

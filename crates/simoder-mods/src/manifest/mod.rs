@@ -297,6 +297,10 @@ fn fingerprint_with_manifest_bytes(
         hasher.update(scripts.language.as_bytes());
         hasher.update(scripts.entry.as_bytes());
     }
+    if let Some(dev_ui) = definition.dev_ui() {
+        hasher.update(b"dev_ui\0");
+        hasher.update(dev_ui.entry.as_bytes());
+    }
     if let Some(native) = definition.native() {
         hasher.update(b"native\0");
         hasher.update(native.entry.as_bytes());
@@ -344,6 +348,9 @@ pub fn load_stable_candidate(
         }
         if payloads_stable && let Some(scripts) = definition.scripts() {
             assets::reject_reparse_or_symlink(&scripts.resolved_path)?;
+        }
+        if payloads_stable && let Some(dev_ui) = definition.dev_ui() {
+            assets::reject_reparse_or_symlink(&dev_ui.resolved_path)?;
         }
         if payloads_stable && let Some(native) = definition.native() {
             assets::reject_reparse_or_symlink(&native.resolved_path)?;

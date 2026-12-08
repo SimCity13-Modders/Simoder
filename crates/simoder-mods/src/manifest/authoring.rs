@@ -27,6 +27,8 @@ struct AuthoringManifestDto {
     assets: AssetsDto,
     #[serde(default)]
     scripts: Option<ScriptsDto>,
+    #[serde(default, rename = "dev_ui", alias = "devUi")]
+    dev_ui: Option<DevUiDto>,
     #[serde(default)]
     native: Option<NativeDto>,
     #[allow(dead_code)]
@@ -53,6 +55,12 @@ struct ScriptsDto {
     memory_mib: Option<u32>,
     #[serde(alias = "budgetMs", alias = "budget_ms")]
     budget_ms: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DevUiDto {
+    entry: String,
 }
 
 const fn default_native_abi() -> u32 {
@@ -213,6 +221,10 @@ pub(super) fn parse(
         .scripts
         .map(|s| resolve_scripts(directory, s))
         .transpose()?;
+    let dev_ui = dto
+        .dev_ui
+        .map(|d| resolve_dev_ui(directory, d))
+        .transpose()?;
     let native = dto
         .native
         .map(|n| resolve_native(directory, n))
@@ -222,10 +234,11 @@ pub(super) fn parse(
         && new_assets.is_empty()
         && vanilla_references.is_empty()
         && scripts.is_none()
+        && dev_ui.is_none()
         && native.is_none()
     {
         return Err(ModError::ManifestValidation(
-            "authoring mod must declare at least one [[patches]], [[assets.new]], [[assets.references]], [scripts], or [native] entry".into(),
+            "authoring mod must declare at least one [[patches]], [[assets.new]], [[assets.references]], [scripts], [dev_ui], or [native] entry".into(),
         ));
     }
 
@@ -238,6 +251,7 @@ pub(super) fn parse(
             vanilla_references,
             materials,
             scripts,
+            dev_ui,
             native,
         })),
     })
@@ -268,6 +282,20 @@ fn resolve_scripts(directory: &Path, dto: ScriptsDto) -> Result<ScriptModConfig,
         entry: dto.entry,
         memory_mib: dto.memory_mib,
         budget_ms: dto.budget_ms,
+        resolved_path,
+    })
+}
+
+fn resolve_dev_ui(directory: &Path, dto: DevUiDto) -> Result<DevUiModConfig, ModError> {
+    check_bounded_non_empty(&dto.entry, "dev_ui.entry", config::MAX_SOURCE_LEN)?;
+    if !dto.entry.starts_with("dev_ui/") || !dto.entry.ends_with(".js") {
+        return Err(ModError::ManifestValidation(
+            "dev_ui entry must be an ES5 .js file inside dev_ui/".into(),
+        ));
+    }
+    let resolved_path = assets::resolve_safe_relative_path(directory, &dto.entry, Some("dev_ui/"))?;
+    Ok(DevUiModConfig {
+        entry: dto.entry,
         resolved_path,
     })
 }

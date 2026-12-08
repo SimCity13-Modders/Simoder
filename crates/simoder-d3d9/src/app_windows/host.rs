@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -28,7 +28,18 @@ use crate::dev_ui_mods::build_dev_ui_packet;
 use crate::proxy_ffi::global_simoder_runtime;
 use crate::ui_patch_host::{applicator_body, prepare_native_ui};
 use crate::win32_loader::emit_log;
-use crate::win32_window_dispatch::wake_ui_dispatch;
+use crate::win32_window_dispatch::{eval_dev_ui_on_game_thread, wake_ui_dispatch};
+
+/// Maximum accepted game-RPC request identifier length.
+const MAX_GAME_RPC_REQUEST_ID: usize = 64;
+/// Maximum accepted game-RPC operation name length.
+const MAX_GAME_RPC_OP: usize = 128;
+/// Maximum accepted serialized game-RPC argument payload.
+const MAX_GAME_RPC_ARGS_BYTES: usize = 256 * 1024;
+/// Maximum concurrent game-RPC evaluations requested by one profile.
+const MAX_GAME_RPC_INFLIGHT: usize = 8;
+/// Evaluations currently waiting on the game UI thread.
+static GAME_RPC_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug)]
 enum WinCmd {
@@ -37,6 +48,12 @@ enum WinCmd {
         window_id: String,
         mod_id: String,
         command: String,
+    },
+    /// Result of one window-to-game `dev_ui` operation, delivered back to the WebView.
+    GameRpcReply {
+        window_id: String,
+        request_id: String,
+        result: Result<String, String>,
     },
     FrameReady {
         window_id: WindowId,
@@ -140,6 +157,8 @@ struct IpcEnvelope {
     #[serde(default)]
     events: Vec<UiPatchEvent>,
     #[serde(default)]
+    game_rpc: Option<GameRpcCall>,
+    #[serde(default)]
     clipboard_text: Option<String>,
     #[serde(default)]
     error: Option<String>,
@@ -159,8 +178,62 @@ struct IpcEnvelope {
     renderer: u64,
 }
 
-fn build_dev_ui_bootstrap_js() -> String {
-    let bundles = crate::win32_dev_ui::active_dev_ui_bundles();
+/// One window-to-game request executed against the owning mod's trusted `dev_ui` overlay.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GameRpcCall {
+    request_id: String,
+    op: String,
+    #[serde(default)]
+    args: serde_json::Value,
+}
+
+impl GameRpcCall {
+    /// Validate the bounded request envelope before it reaches the game UI thread.
+    ///
+    /// @return `Ok` for an admissible request; otherwise a stable diagnostic.
+    fn validate(&self) -> Result<(), String> {
+        if self.request_id.is_empty()
+            || self.request_id.len() > MAX_GAME_RPC_REQUEST_ID
+            || !self
+                .request_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err("invalid game RPC request id".to_string());
+        }
+        if self.op.is_empty()
+            || self.op.len() > MAX_GAME_RPC_OP
+            || !self
+                .op
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err("invalid game RPC operation".to_string());
+        }
+        let args_len = serde_json::to_vec(&self.args).map_or(usize::MAX, |bytes| bytes.len());
+        if args_len > MAX_GAME_RPC_ARGS_BYTES {
+            return Err("game RPC arguments exceed the 256 KiB limit".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Deliver a failed game-RPC reply to the requesting WebView.
+fn send_game_rpc_error(
+    proxy: &EventLoopProxy<WinCmd>,
+    window_id: &str,
+    request_id: &str,
+    message: impl Into<String>,
+) {
+    let _ = proxy.send_event(WinCmd::GameRpcReply {
+        window_id: window_id.to_string(),
+        request_id: request_id.to_string(),
+        result: Err(message.into()),
+    });
+}
+
+fn build_dev_ui_bootstrap_js() -> String {    let bundles = crate::win32_dev_ui::active_dev_ui_bundles();
     let mut out =
         String::from("window.__simoderDevUiRunners = window.__simoderDevUiRunners || {};\n");
     for (mod_id, script, keybinds) in bundles {
@@ -538,6 +611,22 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                             ));
                         }
                     }
+                    Event::UserEvent(WinCmd::GameRpcReply { window_id, request_id, result }) => {
+                        if let Some((_, wv, _, _)) = active.get(&window_id)
+                            && let (Ok(id_js), Ok(payload_js)) = (
+                                serde_json::to_string(&request_id),
+                                serde_json::to_string(match &result {
+                                    Ok(text) => text.as_str(),
+                                    Err(err) => err.as_str(),
+                                }),
+                            )
+                        {
+                            let ok = result.is_ok();
+                            let _ = wv.evaluate_script(&format!(
+                                "if (window.__simoderGameRpcResolve) window.__simoderGameRpcResolve({id_js}, {ok}, {payload_js});"
+                            ));
+                        }
+                    }
                     Event::UserEvent(WinCmd::FrameReady { window_id, ready, revision, renderer }) => {
                         if let Some(key) = id_map.get(&window_id)
                             && let Some((win, _, _, _)) = active.get(key)
@@ -627,8 +716,46 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                                         if env.window_id != ipc_window_key {
                                             return;
                                         }
-                                        let Some((generation, frame)) = shared_state().lock().windows.get(&ipc_window_key)
-                                            .map(|spec| (spec.owner_generation, spec.frame.clone())) else { return };
+                                        let Some((generation, frame, owner_mod_id)) = shared_state().lock().windows.get(&ipc_window_key)
+                                            .map(|spec| (spec.owner_generation, spec.frame.clone(), spec.owner_mod_id.clone())) else { return };
+                                        if let Some(call) = env.game_rpc {
+                                            let request_id = call.request_id.clone();
+                                            if let Err(err) = call.validate() {
+                                                send_game_rpc_error(&ipc_proxy, &ipc_window_key, &request_id, err);
+                                                return;
+                                            }
+                                            if GAME_RPC_INFLIGHT.load(Ordering::Acquire) >= MAX_GAME_RPC_INFLIGHT {
+                                                send_game_rpc_error(
+                                                    &ipc_proxy,
+                                                    &ipc_window_key,
+                                                    &request_id,
+                                                    "too many concurrent game RPC requests",
+                                                );
+                                                return;
+                                            }
+                                            GAME_RPC_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+                                            let proxy = ipc_proxy.clone();
+                                            let owner = owner_mod_id.clone();
+                                            let reply_window_key = ipc_window_key.clone();
+                                            let op = call.op;
+                                            let args = call.args;
+                                            std::thread::spawn(move || {
+                                                let result = (|| -> Result<String, String> {
+                                                    let script = crate::win32_dev_ui::active_dev_ui_script(&owner)
+                                                        .ok_or_else(|| "dev_ui overlay is not approved or enabled".to_string())?;
+                                                    let packet = build_dev_ui_packet(&op, &args)
+                                                        .map_err(|err| format!("invalid game RPC arguments: {err}"))?;
+                                                    eval_dev_ui_on_game_thread(&script, &packet, 8_000)
+                                                })();
+                                                GAME_RPC_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+                                                let _ = proxy.send_event(WinCmd::GameRpcReply {
+                                                    window_id: reply_window_key,
+                                                    request_id,
+                                                    result,
+                                                });
+                                            });
+                                            return;
+                                        }
                                         if let Some(ready) = env.frame_ready {
                                             let _ = ipc_proxy.send_event(WinCmd::FrameReady {
                                                 window_id: ipc_window_id,

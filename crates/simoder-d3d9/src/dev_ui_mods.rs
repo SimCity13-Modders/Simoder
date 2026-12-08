@@ -186,14 +186,21 @@ pub fn discover_dev_ui_mods(mods_root: &Path) -> Vec<DevUiModDescriptor> {
         let Ok(def) = load_mod_definition(&mod_dir) else {
             continue;
         };
-        let Some(script_rel) = def
+        // Prefer the explicit `[dev_ui]` entry so one mod can ship both a sandboxed
+        // `[scripts]` runtime and a direct EAWebKit DOM overlay. Legacy mods that
+        // declared a single JS `[scripts]` entry under `dev_ui/` remain supported.
+        let script_rel = if let Some(dev_ui) = def.dev_ui() {
+            dev_ui.entry.trim().to_string()
+        } else if let Some(legacy) = def
             .scripts()
             .map(|s| s.entry.trim())
             .filter(|p| p.ends_with(".js"))
-        else {
+        {
+            legacy.to_string()
+        } else {
             continue;
         };
-        let Ok(script_path) = resolve_safe_relative_path(&mod_dir, script_rel, Some("dev_ui/"))
+        let Ok(script_path) = resolve_safe_relative_path(&mod_dir, &script_rel, Some("dev_ui/"))
         else {
             continue;
         };
