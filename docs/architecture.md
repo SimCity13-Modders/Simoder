@@ -13,6 +13,9 @@ The [native module boundary](architecture/native-module-boundary.md) documents
 the qualified DLL profile, canonical SDK declarations and DevTools fixture scope.
 The [current U3 Base Luau host profile](architecture/u3-host-profile.md) records
 the supported alpha presentation, qualification and remaining acceptance limits.
+The [region engine](architecture/region-engine.md) documents per-`environment`
+city dimension profiles, the installed `10.3.6.0` detours and operand patches, and
+the explicitly deferred `cZoningGrid` inner-consumer stage boundary.
 
 The [manager ownership integration proposal](architecture/manager-owner-integration-contract.md)
 and [immutable candidate contract](architecture/captured-candidate-contract.md)

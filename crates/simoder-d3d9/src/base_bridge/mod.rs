@@ -35,6 +35,26 @@ pub struct ModReloadDraft {
     pub skip_intro: bool,
     /// Composed UI replacement supplied by Base if any pending patches changed.
     pub ui_patches: Option<(u64, Vec<UiPatchDescriptor>)>,
+    /// Region dimension profiles staged during hot-reload and committed only on publish.
+    pub region_environments: Vec<(u64, crate::region_engine::CityDimensionProfile)>,
+}
+
+impl ModReloadDraft {
+    /// Start an empty draft for `owner` at `generation`.
+    ///
+    /// Every staged effect collection begins empty, so a candidate that registers nothing
+    /// publishes an exact replacement that prunes the previous generation's registrations.
+    pub fn new(owner: impl Into<String>, generation: u64) -> Self {
+        Self {
+            owner: owner.into(),
+            generation,
+            windows: BTreeMap::new(),
+            keybinds: Vec::new(),
+            skip_intro: false,
+            ui_patches: None,
+            region_environments: Vec::new(),
+        }
+    }
 }
 
 type ReloadDraftSlot = Arc<Mutex<Option<ModReloadDraft>>>;
@@ -97,11 +117,39 @@ pub trait UiStateHost: Send + Sync {
 }
 
 impl UiStateHost for IntegratedSimoderRuntime {
+    /// Publish every native effect of one Luau generation as a single transaction.
+    ///
+    /// The region-environment replacement is validated and committed first, because it is the
+    /// only effect that can reject a whole draft on its own (cross-owner `environment_id`
+    /// collision, per-owner cap, total cap). If the authoring-effect replacement then fails, the
+    /// previous [`crate::region_engine::OwnerProfileSnapshot`] is restored — profiles *and* the
+    /// selected environment — so a rejected draft never leaves windows, keybinds, game flags, or
+    /// region selection half-applied.
     fn publish_mod_reload(&self, draft: ModReloadDraft) -> Result<(), String> {
-        self.replace_mod_authoring_effects(
-            &draft.owner, draft.generation, draft.windows.into_values().collect(),
-            Some((draft.keybinds, draft.skip_intro)), draft.ui_patches,
-        )
+        let ModReloadDraft {
+            owner,
+            generation,
+            windows,
+            keybinds,
+            skip_intro,
+            ui_patches,
+            region_environments,
+        } = draft;
+        let registry = crate::region_engine::global_region_registry();
+        let previous = registry.snapshot_owner(&owner);
+        registry.replace_owner_profiles(&owner, &region_environments)?;
+        let effects = self.replace_mod_authoring_effects(
+            &owner,
+            generation,
+            windows.into_values().collect(),
+            Some((keybinds, skip_intro)),
+            ui_patches,
+        );
+        if let Err(error) = effects {
+            registry.restore_owner(&owner, &previous);
+            return Err(error);
+        }
+        Ok(())
     }
     fn get_ui_observation(&self) -> UiViewObservation {
         IntegratedSimoderRuntime::get_ui_observation(self)
@@ -813,9 +861,14 @@ impl BaseRuntimeHost {
         api.set("i18n", mod_i18n).map_err(|e| e.to_string())?;
         api.set("game", game_api).map_err(|e| e.to_string())?;
         let engine = build_engine_api(
-            lua, &self.engine_subscriptions, EngineOwner::Mod(mod_id.into(), generation),
+            lua,
+            &self.engine_subscriptions,
+            EngineOwner::Mod(mod_id.into(), generation),
             supports_engine_event,
-        ).map_err(|e| e.to_string())?;
+            !self.staging,
+            self.reload_draft.clone(),
+        )
+        .map_err(|e| e.to_string())?;
         api.set("engine", engine).map_err(|e| e.to_string())?;
         Ok(api)
     }
@@ -837,6 +890,7 @@ impl BaseRuntimeHost {
     pub fn revoke_mod_in_base(&self, mod_id: &str) {
         let lua = self.lua.lock();
         self.engine_subscriptions.revoke(mod_id);
+        let _ = crate::region_engine::global_region_registry().unregister_owner_profiles(mod_id);
         self.runtime.revoke_mod_game_actions(mod_id);
         self.runtime.close_mod_app_windows(mod_id);
         self.catalogs.lock().remove(mod_id);

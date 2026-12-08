@@ -60,9 +60,11 @@ fn reload_patch_publication_rolls_back_invalid_batches() {
     let initial_ui = runtime.composed_ui_snapshot();
     let initial_keys = runtime.list_keybinds();
     let draft = |owner_patch| ModReloadDraft {
-        owner: "owner".into(), generation: 2, windows: [("owner.main".into(), window(2))].into(),
-        keybinds: vec![key("new")], skip_intro: true,
+        windows: [("owner.main".into(), window(2))].into(),
+        keybinds: vec![key("new")],
+        skip_intro: true,
         ui_patches: Some((4, vec![patch("other", 1), owner_patch])),
+        ..ModReloadDraft::new("owner", 2)
     };
     let mut invalid = patch("owner", 2);
     invalid.view.clear();

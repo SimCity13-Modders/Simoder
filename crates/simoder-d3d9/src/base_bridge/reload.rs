@@ -77,14 +77,7 @@ impl BaseRuntimeHost {
             }
         }
         let old_catalog = self.catalogs.lock().insert(mod_id.to_owned(), (root.to_owned(), locale, catalog));
-        *self.reload_draft.lock() = Some(ModReloadDraft {
-            owner: mod_id.to_owned(),
-            generation,
-            windows: BTreeMap::new(),
-            keybinds: Vec::new(),
-            skip_intro: false,
-            ui_patches: None,
-        });
+        *self.reload_draft.lock() = Some(ModReloadDraft::new(mod_id, generation));
         Self::bound_candidate_execution(&lua);
         let initialized = self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, &key, "onEnable");
         let initialized_engine_owner = initialized.is_ok();

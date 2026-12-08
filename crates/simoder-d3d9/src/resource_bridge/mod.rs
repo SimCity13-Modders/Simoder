@@ -45,13 +45,34 @@ pub fn build_in_memory_dbpf_bytes(resources: &[ActiveRawResource]) -> Result<Vec
                 "refusing package-info metadata TGI '{canonical_id}' in in-memory DBPF"
             ));
         }
+        let bytes = if instance == crate::region_engine::TERRAIN_RENDERSCRIPT_INSTANCE_ID
+            && let Some(profile) = crate::region_engine::global_region_registry().active_profile()
+            && profile.control_rt_side() != 1024
+        {
+            // A custom `controlMap*` profile changes the resource contract, so an unreadable or
+            // unpatched RenderScript must surface as an error instead of silently shipping the
+            // stock `1024²` variant (which is what produces terrain spikes under expansion).
+            let text = std::str::from_utf8(&res.bytes).map_err(|error| {
+                format!(
+                    "RenderScript resource '{canonical_id}' is not UTF-8 under a {} px controlMap profile: {error}",
+                    profile.control_rt_side()
+                )
+            })?;
+            crate::region_engine::patch_control_map_renderscript(text, profile.control_rt_side())
+                .map(|(patched, _)| patched.into_bytes())
+                .map_err(|error| {
+                    format!("RenderScript patch failed for '{canonical_id}': {error}")
+                })?
+        } else {
+            res.bytes.clone()
+        };
         entries.push((
             Tgi {
                 type_id,
                 group,
                 instance,
             },
-            res.bytes.clone(),
+            bytes,
         ));
     }
 
@@ -319,6 +340,10 @@ mod native {
 
     fn compute_resources_fingerprint(resources: &[ActiveRawResource]) -> [u8; 32] {
         let mut hasher = Sha256::new();
+        let active_rt_side = crate::region_engine::global_region_registry()
+            .active_profile()
+            .map_or(1024u32, |p| p.control_rt_side());
+        hasher.update(active_rt_side.to_le_bytes());
         hasher.update((resources.len() as u64).to_le_bytes());
         for r in resources {
             hasher.update((r.id.len() as u64).to_le_bytes());

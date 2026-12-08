@@ -19,6 +19,7 @@ pub mod exports;
 pub mod net;
 pub mod pe;
 pub mod proxy_ffi;
+pub mod region_engine;
 pub mod resource_bridge;
 pub mod runtime;
 mod script_assets;
@@ -69,7 +70,8 @@ use std::path::Path;
 pub use {
     app_windows::{AppWindowEvent, AppWindowFrame, AppWindowSpec},
     base_bridge::*, base_hot_reload::*, bootstrap::*, config::*, dev_ui_mods::*, exports::*,
-    pe::*, proxy_ffi::*, resource_bridge::*, runtime::*, ui_patch_host::*, vftable::*,
+    pe::*, proxy_ffi::*, region_engine::*, resource_bridge::*, runtime::*, ui_patch_host::*,
+    vftable::*,
 };
 
 /// Errors returned by `simoder-d3d9` installation path checks, PE32 parsing, and bootstrap orchestration.

@@ -286,6 +286,28 @@ fn run_bootstrap_worker() {
             }
 
             let mods_root = paths.game_root.join(&config.mods_dir);
+            #[cfg(target_arch = "x86")]
+            if config.enabled && build_verified && let Some(build) = &build {
+                match crate::region_engine::hooks::install_region_engine_hooks(&build.file_sha256) {
+                    Ok(hooks) => emit_log(
+                        LogLevel::Info,
+                        LogSourceType::Loader,
+                        "simoder.region_engine",
+                        &format!(
+                            "Installed {} region-engine hooks ({} seams verified on 10.3.6.0, cZoningGrid inner dispatch {})",
+                            hooks.installed,
+                            hooks.verified_seams,
+                            if hooks.inner_zoning_grid_dispatch { "enabled" } else { "deferred" },
+                        ),
+                    ),
+                    Err(error) => emit_log(
+                        LogLevel::Warning,
+                        LogSourceType::Loader,
+                        "simoder.region_engine",
+                        &error,
+                    ),
+                }
+            }
             #[cfg(all(target_arch = "x86", feature = "engine-hook-probe"))]
             if config.enabled && let Some(build) = &build {
                 match crate::win32_engine_hook_probe::install(&build.file_sha256) {

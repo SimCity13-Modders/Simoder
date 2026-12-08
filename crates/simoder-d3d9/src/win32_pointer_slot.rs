@@ -17,6 +17,13 @@ const PAGE_READWRITE: u32 = 0x04;
 // are serialized, including changes to different addresses sharing the same page.
 static SLOT_PROTECTION: Mutex<()> = Mutex::new(());
 
+/// Serialize `VirtualProtect` page-protection transitions across all Simoder slot/hook writers.
+#[cfg(all(target_arch = "x86", not(test)))]
+pub(crate) fn with_slot_protection<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = SLOT_PROTECTION.lock();
+    f()
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn VirtualProtect(
