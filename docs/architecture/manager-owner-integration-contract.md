@@ -12,6 +12,10 @@ concepts, not shipped ABI or manifest fields.
 
 ## MOWN-01 — Source-verified starting point
 
+A `src/...` path in the "Historical source" column is the retired C++ baseline recorded at U3f-j
+discovery. That tree was removed under **Strictly NO Legacy** ([release hygiene](release-hygiene.md)); the
+live implementation is `crates/simoder-mods/src/manager/`, and the offsets are not current.
+
 | Observed fact at U3f-j discovery (not current line offsets after later units) | Historical source |
 | --- | --- |
 | Canonical records contain definition/fingerprint, pending candidate, VM, service supervisor, scope and script patches; no sealed origin/record stamp | `src/mods/mod_manager.hpp:109` |

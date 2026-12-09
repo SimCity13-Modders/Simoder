@@ -1,7 +1,7 @@
 # Native module host boundary
 
-The Core-owned boundary in `src/mods/native/native_module_loader.*` prepares trusted
-native modules using host ABI version 2. It reuses `RuntimeOwner`, `RuntimeScope`,
+The boundary in `crates/simoder-mods/src/native_host/`, with `native_trust.rs` recording the
+`(mod_id, sha256)` consent decisions, prepares trusted native modules using host ABI version 2. It reuses `RuntimeOwner`, `RuntimeScope`,
 the shared `RuntimeCommitDomain` and factual `RuntimeLifecycle`. It is not wired
 into manifest discovery or `ModManager` activation yet. No native callback is added
 under the manager mutex. This stage does not move MCP or implement `base`.

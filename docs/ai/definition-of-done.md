@@ -9,7 +9,7 @@ Extends the base workspace standard ([definition-of-done.md](../../../.dsh/skill
 1. **Edition, Unsafe Policy & Runtime Panic Hygiene**
    - Target Rust `edition = "2024"`.
    - Enforce `#![forbid(unsafe_code)]` at crate root by default; only `simoder-d3d9` (Win32 DLL / COM / IAT/detour FFI boundaries) may isolate `unsafe` to minimal audited submodules with an explicit `// SAFETY:` invariant block immediately above every `unsafe` block/fn.
-   - Zero `.unwrap()` / `.expect()` on untrusted, I/O, FFI, or user/mod-provided inputs inside `src/` (only test code, unreachable verified compile-time constants, or post-checked bounds with clear justification).
+   - Zero `.unwrap()` / `.expect()` on untrusted, I/O, FFI, or user/mod-provided inputs inside `crates/**` (only test code, unreachable verified compile-time constants, or post-checked bounds with clear justification).
 
 2. **Reuse (`Simoder-OpenSCP` + `crates.io` Catalog) & DRY**
    - Never reimplement parsers, path sanitizers, locale tags, synchronization wrappers, or arena keys already covered by `simoder-core`, `simoder-formats`, `Simoder-OpenSCP` (`PropertyFile`, `Rw4File::parse`, `LocaleItem`, `dbpf::MemoryPackage`, `sc_properties::PROPERTY_RESOURCE_TYPE`, `sc_format::probe`, etc.), or [rust-crate-catalog.md](../../../.dsh/skills/simoder-implementation/references/rust-crate-catalog.md).

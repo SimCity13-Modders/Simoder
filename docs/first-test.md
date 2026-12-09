@@ -7,7 +7,8 @@ hashes and results under ignored .analysis/.
 
 ## Prepare and launch
 
-Build the x86 Release target and run CTest. Close the game; preserve an existing
+Build the release DLL with `cargo build --release --target i686-pc-windows-msvc -p simoder-d3d9` and run
+`cargo test --workspace`. Close the game; preserve an existing
 foreign graphics proxy. Copy the built d3d9.dll beside the actual SimCity.exe and
 launch through EA App. No launcher or BAT is required. Read bootstrap/runtime logs
 to confirm successful exact-build hook initialization. Record the game executable

@@ -33,15 +33,13 @@ forwarding available rather than installing unsupported hooks.
 ## Build and checks
 
 ```powershell
-cmake --preset vs2026-x86
-cmake --build --preset vs2026-release --target simoder-runtime
+cargo build -p simoder-d3d9 --target i686-pc-windows-msvc --offline
 ```
 
-Build all tests before running CTest. The integrated bootstrap test starts a
-synthetic host with only the DLL beside it and verifies graphics forwarding,
-safe unsupported-build rejection and absence of extracted DLL/EXE dependencies.
-Desktop Direct3D access is required. These checks do not prove behavior in an
-actual EA-launched city; live-game acceptance must be recorded separately.
+Run the workspace tests with `cargo test --workspace --offline`. The integrated bootstrap test starts a
+synthetic host with only the DLL beside it and verifies graphics forwarding, safe unsupported-build
+rejection and absence of extracted DLL/EXE dependencies. Desktop Direct3D access is required. These checks
+do not prove behavior in an actual EA-launched city; live-game acceptance must be recorded separately.
 
 Example mods and optional developer services are installed from DevTools. Luau
 gameplay requires no external compiler. Optional TypeScript/native-resource

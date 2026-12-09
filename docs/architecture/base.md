@@ -201,9 +201,8 @@ update relevant declarations/examples when behavior changes. Public Beta establi
 the backwards-compatibility baseline under the existing
 [compatibility policy](compatibility.md); this does not introduce alpha migrations.
 
-The game already has a JavaScript execution environment used by the current
-[native script bridge](../../src/dev/session/native_script_bridge.cpp) and
-[session router](../../src/dev/session/session_router.js). Reusing that engine for
+The game already runs JavaScript in its EAWebKit UI layer (`SimCity.exe` ships
+`EAWebKit.dll`, pinned as `RETAIL_EAWEBKIT_DLL_SHA256` in `simoder-crash`). Reusing that engine for
 mod JS/compiled TS is a discovery candidate, not proof of suitable sandboxing.
 Verify language support, isolated contexts, memory/execution limits, API exposure,
 lifetime, reload and cross-mod behavior before choosing a runtime. Do not assume

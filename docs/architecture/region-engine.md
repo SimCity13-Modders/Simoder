@@ -219,6 +219,6 @@ gate for the follow-up stage.
 `crates/simoder-d3d9/tests/region_engine.rs` covers profile validation, registry ownership and
 capacity, `replace_owner_profiles` pruning/atomicity, RAII chunk allocation, seam fail-closed
 resolution, RenderScript/`ps_3_0` validation, and byte-exact stub emission (including the
-`CreatePixelShaderCache` register preservation). `src/base_bridge/bindings.rs` unit tests cover
+`CreatePixelShaderCache` register preservation). `crates/simoder-d3d9/src/base_bridge/bindings.rs` unit tests cover
 the reload-draft owner/generation rejection, staging isolation, and per-owner cap;
 `tests/ui_bridge_and_base_mods.rs` covers the publish/rollback transaction.

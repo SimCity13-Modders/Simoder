@@ -82,6 +82,12 @@ Required negative tests include: game absent; disabled mod or missing base; deni
 
 ## References and current baseline
 
-Current legacy implementation: [service manifest parser](../../src/dev/service_manifest.cpp), [service supervisor](../../src/dev/service_supervisor.cpp), [script runtime](../../src/scripting/script_runtime.cpp). These establish executable service ownership and bounded script callbacks, not the new native-mod or HTTP contracts. Existing architecture descriptions of executable services describe the migration baseline.
+Current implementation: service-mod ownership and the mod-provided tool registry live in
+`crates/simoder-mods/src/native_host/` (`tool_registry`, `native_host`), while executable service
+supervision belongs to `Simoder-DevTools`. The retired `src/dev/service_manifest.cpp`,
+`src/dev/service_supervisor.cpp` and `src/scripting/script_runtime.cpp` baselines established executable
+service ownership and bounded script callbacks, not the new native-mod or HTTP contracts; they were
+removed under the **Strictly NO Legacy** contract ([release hygiene](release-hygiene.md)). Existing
+architecture descriptions of executable services describe that migration baseline.
 
 Primary compatibility references: [MCP transport profile](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports), [MCP authorization profile](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization), [Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli), [Windows kernel object namespaces](https://learn.microsoft.com/en-us/windows/win32/termserv/kernel-object-namespaces). These documents do not establish implementation or runtime compatibility.

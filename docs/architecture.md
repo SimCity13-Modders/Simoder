@@ -67,7 +67,8 @@ lookup, and returns. It does not scan mods, parse manifests, access the filesyst
   publication; stops before hook/service shutdown and performs no hot-path filesystem work.
 - `Simoder overlay`: rendering and input only; callbacks invoke `ModManager`.
 - `AsyncLogger`: the only file/console sinks. Producers emit semantic events.
-- `sc13_core`: game-independent TGI, hash, DBPF, RefPack, PROP, TOON, patch, and state logic.
+- `simoder-core` / `simoder-formats`: game-independent TGI, hash, DBPF/RefPack, PROP, TOON, patch and
+  state logic, plus the external codec facade over `dbpf`, `rw4`, `sc-properties` and `sc-format`.
 - Optional MCP and DevBridge executables belong to explicitly enabled service mods. ModLoader owns their process jobs; they inherit the game process integrity level. DevBridge restricts operations to verified windows and capture-bound input.
 - A client-side MCP stdio adapter is a separate client-owned process; gameplay operations must relay to the game-owned service.
 

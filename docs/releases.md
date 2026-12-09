@@ -1,7 +1,8 @@
 # Runtime builds and releases
 
 The CI workflow builds the integrated Windows x86 runtime and synthetic tests on
-Windows 2022. It runs the full runtime CTest suite, installs into a fresh staging
+Windows 2022. It runs the full `cargo test --workspace` suite (x64 plus the
+`i686-pc-windows-msvc` target), installs into a fresh staging
 directory, verifies exact distribution contents and records the DLL SHA-256.
 It does not install Node.js or ship authoring workers, examples or developer services.
 

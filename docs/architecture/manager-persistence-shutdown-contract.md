@@ -15,12 +15,17 @@ At the accepted m4b baseline:
 
 | Area | Observed implementation | Remaining gate |
 | --- | --- | --- |
-| Requested order | [state store](../../src/mods/mod_state_store.cpp) stores ordered enabled IDs; absent file means empty intent | IDs do not encode content, installation identity, consent or activation success |
+| Requested order | `mod_state_store` stored ordered enabled IDs; absent file means empty intent | IDs do not encode content, installation identity, consent or activation success |
 | Disk replacement | Shared `.tmp`, stream flush, unconditional Win32 replacement, bounded retry policy | No conditional receipt, external-writer exclusion, disk/RAM transaction or guaranteed power-loss durability |
-| Legacy lifecycle | [manager](../../src/mods/mod_manager.cpp) writes candidate order and can unconditionally restore previous order | Canonical coordination cannot inherit this rollback |
-| Canonical lifecycle | [joint publication](../../src/mods/owned_publication.cpp) updates actual order/stamp/registry in memory | Canonical disk intent is not integrated |
-| Commands | [typed consumer](../../src/mods/manager_commands.cpp) returns Indeterminate after committed cache failure | Result is volatile; no retained repair obligation, and later no-op success is not repair |
+| Legacy lifecycle | `mod_manager` wrote candidate order and could unconditionally restore previous order | Canonical coordination cannot inherit this rollback |
+| Canonical lifecycle | `owned_publication` updated actual order/stamp/registry in memory | Canonical disk intent is not integrated |
+| Commands | `manager_commands` returned Indeterminate after committed cache failure | Result is volatile; no retained repair obligation, and later no-op success is not repair |
 | Closure | Manager destructor waits for native users; scope drain observes only scoped running work | No complete bounded manager/lane/control/retirement completion certificate |
+
+The `src/mods/*.cpp` sources this table was observed on were retired under the **Strictly NO Legacy**
+contract ([release hygiene](release-hygiene.md)); the rows are kept as the migration baseline that the
+canonical contract is measured against. The live implementation lives in
+`crates/simoder-mods/src/manager/` and `crates/simoder-mods/src/state_store.rs`.
 
 Report independent dimensions: requested disk intent, actual logical commit,
 cache settlement, live game effects and closure. A diagnostic may be superseded,

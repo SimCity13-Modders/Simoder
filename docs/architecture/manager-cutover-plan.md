@@ -23,11 +23,14 @@ are private conceptual interfaces, not SDK exports or a new manifest schema.
 | Persistence | Enabled-ID file is replaced before registry commit with compensating writes | Explicit disk-intent/compensation policy outside all publication locks; no claim of atomic disk+memory commit |
 | Production | Authenticated decisions, native facts and trusted installed Base binding are not qualified | Keep production issuance/catalog/context ingress closed; fixtures never supply production consent |
 
-Primary implementation sources are `src/mods/mod_manager.hpp/.cpp`,
+Primary implementation sources at the m1 baseline were `src/mods/mod_manager.hpp/.cpp`,
 `src/mods/owned_publication.hpp/.cpp`, `src/mods/captured_candidate.hpp/.cpp`,
 `src/scripting/script_runtime.cpp`, `src/scripting/base_host.cpp`,
 `src/scripting/semantic_lua.cpp`, `src/mods/mod_state_store.cpp` and
-`src/bootstrap/loader.cpp`. Exact line/hash evidence is in the private m1 record.
+`src/bootstrap/loader.cpp`. That C++ tree was retired under **Strictly NO Legacy**
+([release hygiene](release-hygiene.md)), so this document is a migration record; the live
+implementation is `crates/simoder-mods/src/manager/`. Exact line/hash evidence is in the private m1
+record.
 
 ## MCUT-02 — One actual record and resource lifetime
 

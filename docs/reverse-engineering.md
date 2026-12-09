@@ -8,11 +8,11 @@ matching filename, package-editor support or a historical gameplay observation.
 
 ## Maintained boundaries
 
-`src/reverse/game_build` and `build_compatibility` establish build identity;
-`resource_symbols` resolves the supported exact-build resource boundary.
-`hooks/resource_trace` validates resource table shape and property identity before
-applying owned scalar changes. Declarative mod TGI/property IDs identify data;
-they are not process addresses and must remain separate from symbol resolution.
+Build identity is established from retail artifact hashes pinned in
+`simoder-crash/src/config.rs`; resource symbol resolution, resource-table shape checks and owned scalar
+application live in the hook and prop layers described in [the hook API](architecture/hook-api.md) and
+[the PROP adapter contract](architecture/prop-adapter-contract.md). Declarative mod TGI/property IDs
+identify data; they are not process addresses and must remain separate from symbol resolution.
 
 Package extraction, dictionary research and offline binary comparisons belong
 to Simoder-DevTools. A valid exported resource or package does not establish
