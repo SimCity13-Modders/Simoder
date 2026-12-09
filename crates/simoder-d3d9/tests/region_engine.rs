@@ -5,7 +5,7 @@ use simoder_d3d9::{RegionSeam, ResolvedRegionSeams};
 use simoder_d3d9::region_engine::{
     COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, CityDimensionProfile,
     MAX_PROFILES_PER_OWNER, RegionEnvironmentRegistry, RegionProfileError,
-    ZONING_GRID_INNER_DISPATCH, ZoningGridManager,
+    ZONING_GRID_INNER_DISPATCH, ZoningChunkSlot, ZoningGridManager,
     copy_control_map_float32_ps30_bytes, global_region_registry, is_copy_control_map_shader,
     patch_control_map_renderscript,
     stubs::{
@@ -434,4 +434,30 @@ fn reload_region_profiles_publish_and_roll_back_atomically() {
 
     registry.unregister_owner_profiles(OWNER);
     registry.unregister_owner_profiles(OTHER);
+}
+
+#[test]
+fn zoning_chunk_slot_mirrors_the_retail_slot_header() {
+    use std::mem::offset_of;
+
+    // Retail walks 49 slots with `add esi, 24h`, and `clear` (`0x0062_3440`) resets the first
+    // vector and the count while the constructor empties the second one, so every offset below is
+    // part of the ABI the detour has to preserve.
+    assert_eq!(std::mem::size_of::<ZoningChunkSlot>(), 36);
+    assert_eq!(offset_of!(ZoningChunkSlot, aux_begin), 0x00);
+    assert_eq!(offset_of!(ZoningChunkSlot, aux_end), 0x04);
+    assert_eq!(offset_of!(ZoningChunkSlot, aux_capacity), 0x08);
+    assert_eq!(offset_of!(ZoningChunkSlot, reserved_0c), 0x0C);
+    assert_eq!(offset_of!(ZoningChunkSlot, count), 0x10);
+    assert_eq!(offset_of!(ZoningChunkSlot, begin), 0x14);
+    assert_eq!(offset_of!(ZoningChunkSlot, end), 0x18);
+    assert_eq!(offset_of!(ZoningChunkSlot, capacity), 0x1C);
+    assert_eq!(offset_of!(ZoningChunkSlot, reserved_20), 0x20);
+
+    // A default-initialised slot is what the retail constructor produces: both vectors empty and
+    // the shared count zeroed, which is the null-begin/null-capacity sequence `push_back` accepts.
+    let slot = ZoningChunkSlot::default();
+    assert_eq!((slot.aux_begin, slot.aux_end, slot.aux_capacity), (0, 0, 0));
+    assert_eq!(slot.count, 0);
+    assert_eq!((slot.begin, slot.end, slot.capacity), (0, 0, 0));
 }

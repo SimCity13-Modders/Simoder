@@ -3,7 +3,8 @@
 //! Rust-managed RAII external chunk storage for `SC::cZoningGrid`.
 //!
 //! Vanilla `2048 m` cities use the stock inline `7×7 = 49` chunk array (`36` bytes/chunk)
-//! at `[cZoningGrid + 0x14]`. Expanded cities (`4096 m`..`32 768 m`) allocate an external
+//! at `[cZoningGrid + 0x00]` — `49 × 36 = 0x6E4`, the offset the constructor stores its walk
+//! terminator at. Expanded cities (`4096 m`..`32 768 m`) allocate an external
 //! `(side_meters / 256 - 1)²` chunk buffer (`15×15`..`127×127 = 16 129` chunks, ~567 KiB)
 //! owned by [`ZoningGridManager`] and deterministically freed on `cZoningGrid::Shutdown` /
 //! `~cZoningGame`.
@@ -22,12 +23,39 @@ use parking_lot::Mutex;
 
 use super::profile::{CityDimensionProfile, ZONING_CHUNK_WIDTH_METERS};
 
-/// Single `cZoningGrid` chunk slot (`36` bytes matching `83 C6 24` stride in `0x008608C0`).
+/// Single `cZoningGrid` chunk slot (`36` bytes, `83 C6 24` stride in `0x008608C0`).
+///
+/// Retail addresses the slot as a pair of guest vectors plus a count, so the fields mirror that
+/// layout instead of hiding it behind opaque words. `0x0086_0840` initialises every slot by
+/// calling `clear` (`0x0062_3440`: `end = begin`, `count = 0`) and then emptying the second vector,
+/// which pins `aux_*` to `+0x00`/`+0x04`/`+0x08` and [`Self::begin`]/[`Self::end`]/[`Self::capacity`]
+/// to `+0x14`/`+0x18`/`+0x1C`. The element array the consumers walk is the second vector: each
+/// element is `0x28` bytes with the object id at `+0x00` (`-1` when free).
+///
+/// Two words are never written by either initialiser, so their meaning is unproven: `reserved_0c`
+/// at `+0x0C` sits between the two vectors and `reserved_20` at `+0x20` closes the slot. Guest
+/// pointers stay `u32` because the target is `i686` and retail code reads this struct.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ZoningChunkSlot {
-    /// Opaque native intrusive-list / parcel head words preserved as raw 32-bit storage.
-    pub words: [u32; 9],
+    /// First guest vector `begin` at `+0x00`.
+    pub aux_begin: u32,
+    /// First guest vector `end` at `+0x04`; `clear` resets it to [`Self::aux_begin`].
+    pub aux_end: u32,
+    /// First guest vector `capacity` at `+0x08`.
+    pub aux_capacity: u32,
+    /// Word at `+0x0C`, never written by the slot reset or by the constructor.
+    pub reserved_0c: u32,
+    /// Element count at `+0x10`; `clear` zeroes it.
+    pub count: u32,
+    /// Element vector `begin` at `+0x14`.
+    pub begin: u32,
+    /// Element vector `end` at `+0x18`.
+    pub end: u32,
+    /// Element vector `capacity` at `+0x1C`.
+    pub capacity: u32,
+    /// Word at `+0x20`, never written by the slot reset or by the constructor.
+    pub reserved_20: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<ZoningChunkSlot>() == 36);

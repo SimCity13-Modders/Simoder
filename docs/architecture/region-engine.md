@@ -181,11 +181,31 @@ for a custom profile and deterministically releases it, with oversized world-spa
 clamped by `ExternalZoningGrid::query_rect_indices` instead of indexing outside the grid.
 
 Deferred: the five inner consumers still execute their retail bodies over the stock inline
-`7 × 7` chunk array at `[cZoningGrid + 0x14]`. The verified structural facts are that
-`cZoningGrid::Shutdown` walks `0x31 = 49` slots with `add esi, 24h` and that `cLotParcel` stores
-its `mChunkId`/`mSlot` as full 32-bit integers, so a `127 × 127` index space fits; **how**
-out-of-range coordinates are folded into those 49 slots (clamp, mask, or quadrant selection) is
-not traced here, and that is exactly why a faithful redirect cannot be inferred:
+`7 × 7` chunk array at `[cZoningGrid + 0x00]`. The array base is `0x00`, not `0x14`: `49 × 36 =
+1764 = 0x6E4` and the constructor stores the walk terminator at `[esi + 0x6E4]` (`0x0086_0911`),
+while `+0x14` is the `begin` field *inside* each 36-byte slot. `cZoningGrid::Shutdown` walks
+`0x31 = 49` slots with `add esi, 24h` and `cLotParcel` stores its `mChunkId`/`mSlot` as full
+32-bit integers, so a `127 × 127` index space fits.
+
+Recovered for `10.3.6.0` after this section was written:
+
+- Out-of-range coordinates are folded by a **saturating clamp**, not by masking or modulo:
+  `cell = clamp(trunc((c - origin) / step), 0, 6)` for writes (`0x0086_1794`, `cmp eax, 6`) and
+  `0..7` for queries. Negative coordinates land in cell `0` instead of being rejected.
+- Chunk index is `idx = 7 * cellZ + cellX` (`0x0086_17D9`), one bucket per cell of a `7 × 7` grid.
+- Slot layout: `+0x10` element count, `+0x14`/`+0x18`/`+0x1C` begin/end/capacity of an element
+  vector; `+0x00`..`+0x0F` hold other head words.
+- Element is `0x28` bytes: `+0x00` object id (`-1` = free, `0x0086_0551`), `+0x04` flag, and
+  `+0x08 + 8*q` four 64-bit quadrant masks. Occupancy is `1 = taken` (inferred from the query test).
+- Insertion (`0x0086_1650`) never ORs bits: it fills all 32 mask bytes with `0xFF` through a
+  `memset32` (`0x008F_1C70`, `push 8` dwords, `edi = -1`) and then clips them with `and`, so a
+  parcel's shape is produced by subtraction from "fully occupied".
+
+Still not recovered: the six raster tables themselves — the available dump is code-only, so the
+`0xD2BBC0`-family contents are inferred from `__allshl` call sites rather than read — and which
+quadrant slot a given `(cellX & 1, cellZ & 1)` pair maps to.
+
+Consumers that would need to dispatch:
 
 - `ZoningGridRemoveParcel` (`0x0086_0530`)
 - `ZoningGridPointQuery` (`0x0086_05A0`)
@@ -196,11 +216,27 @@ not traced here, and that is exactly why a faithful redirect cannot be inferred:
 Why this is not flipped yet — redirecting them faithfully needs retail facts that are not
 recovered for `10.3.6.0`:
 
-1. Chunk slot and free-list ABI (the `mSlots`/`mFreeSlots` intrusive lists inside each 36-byte
-   chunk) that insertion/removal link through.
-2. The six insert/query raster tables (`insertUp0/Up1/Down0/Down1`, `queryUp/Down`) used to
-   rasterise a parcel's four corners into 64-bit quadrant masks; only development-build copies
-   are known.
+1. Slot free-list ABI: each 36-byte slot holds **two** guest vectors plus a shared count —
+   `begin`/`end`/`capacity` at `+0x00`/`+0x04`/`+0x08`, the count at `+0x10`, and the element
+   vector at `+0x14`/`+0x18`/`+0x1C` — not the intrusive `mSlots`/`mFreeSlots` lists this document
+   previously assumed. `0x0086_0840` initialises every slot through `clear` (`0x0062_3440`:
+   `end = begin`, `count = 0`) and then empties the element vector, and `+0x0C`/`+0x20` are never
+   written by either path. `ZoningChunkSlot` mirrors those offsets field by field; what still
+   blocks dispatch is the meaning of the first vector and of the two unwritten words.
+2. The six insert/query raster tables (`insertUp0/Up1/Down0/Down1`, `queryUp/Down`) are **recovered**
+   for retail `10.3.6.0`: they are four distinct 9-entry tables of 8-byte entries in `.rdata`,
+   referenced from six sites in the two insert/query bodies.
+
+   | VA | Entry `i = 0..8` | Referenced at |
+   | --- | --- | --- |
+   | `0x00D2BBC0` | `(1 << i) - 1` | `0x0086_1242` |
+   | `0x00D2BB70` | `0xFF << i`, the complement of the row above | `0x0086_1341` |
+   | `0x00D2BDA0` | `(1 << i) - 1`, identical to `0x00D2BBC0` | `0x0086_1A50`, `0x0086_1B46` |
+   | `0x00D2BD18` | all zero | `0x0086_1A73`, `0x0086_1B69` |
+
+   Each entry is read as two dword halves (`[ecx*8 + VA]` and `[ecx*8 + VA + 4]`), so a mask is a
+   prefix or suffix of the eight sub-cell bits and the all-zero table clears a quadrant outright.
+   No table content is unknown; which of the six names maps to which site is not confirmed.
 3. The quadrant/mask routing identity (`quadrant = (cellX % 2) | 2 * (cellY % 2)`,
    `bit = 1 << subY << (8 * subX)`) and its `mMaxParcelSize * 0.125` stride, which breaks if the
    chunk span changes while the query constants stay fixed.
@@ -209,7 +245,8 @@ recovered for `10.3.6.0`:
 5. `ParcelQuery`'s hit-limit branch, which also touches `mChunks`/`mUnplacedParcels` directly.
 
 A partial or re-derived implementation would silently corrupt parcel state, so the stage keeps
-the retail bodies and reports the boundary instead. Consequence for mods: a custom-dimension citykeeps every non-zoning seam working, but its zoning parcels are still mapped through the vanilla
+the retail bodies and reports the boundary instead. Consequence for mods: a custom-dimension city
+keeps every non-zoning seam working, but its zoning parcels are still mapped through the vanilla
 `7 × 7` chunk index. Flipping `ZONING_GRID_INNER_DISPATCH` (and updating this document plus
 `tests/region_engine.rs::zoning_grid_inner_dispatch_is_explicitly_deferred`) is the acceptance
 gate for the follow-up stage.

@@ -13,7 +13,8 @@
 //! [`global_zoning_grid_manager`] is provisioned on `Init` and released on `Shutdown`, but the
 //! five inner consumers (`RemoveParcel`, `PointQuery`, `PolyQuery`, `AddOrUpdateParcel`,
 //! `ParcelQuery`) still execute their retail bodies over the stock inline `7 × 7` chunk array at
-//! `[cZoningGrid + 0x14]`. Faithfully redirecting them requires the retail chunk slot /
+//! `[cZoningGrid + 0x00]` (`49 × 36 = 0x6E4`, the constructor's walk terminator; `+0x14` inside a
+//! slot is its element-vector `begin`). Faithfully redirecting them requires the retail chunk slot /
 //! free-list ABI, the six insert/query raster tables, and the `mUnplacedParcels` owner-destructor
 //! lifetime, none of which are recovered for `10.3.6.0` yet; the deferred inventory is tracked in
 //! `docs/architecture/region-engine.md`. Stage coverage is reported to the loader as
@@ -27,6 +28,10 @@ pub mod renderscript;
 pub mod shader_ps30;
 pub mod stubs;
 pub mod zoning_grid;
+// Same gate as `hooks`, which is the only caller: x86 release uses the record, and the test target
+// still compiles it so the format stays covered.
+#[cfg(all(feature = "engine-hook-probe", any(target_arch = "x86", test)))]
+mod zoning_probe;
 
 use std::sync::OnceLock;
 

@@ -337,11 +337,83 @@ unsafe extern "thiscall" fn hook_zoning_grid_init(
     } else {
         let _ = global_zoning_grid_manager().release_grid(this);
     }
+    #[cfg(feature = "engine-hook-probe")]
+    {
+        // Nothing is logged here: the retail body has not filled the layout fields yet, and the first
+        // probe run reported a garbage `origin` for exactly this reason.
+    }
     let Some(orig) = ORIG_ZONING_INIT.get().copied() else {
         return this;
     };
     // SAFETY: Forwards exact `thiscall` arguments to the verified `cZoningGrid::Init` trampoline.
-    unsafe { orig(this, min_x, min_z, max_x, max_z, chunk_size) }
+    let result = unsafe { orig(this, min_x, min_z, max_x, max_z, chunk_size) };
+    #[cfg(feature = "engine-hook-probe")]
+    probe_zoning_layout(this, min_x, min_z, max_x, max_z, chunk_size);
+    result
+}
+
+/// Log the retail `cZoningGrid` layout fields and the arguments `Init` received.
+///
+/// Read-only observation for stage 2 of `MiamiCenter/Simoder#41`: the raster step, the grid origin and
+/// the two float constants the retail body scales with are the three facts the analysis image cannot
+/// supply (it keeps only executable sections). Every read is bounded through `read_bytes_exact`, and a
+/// failed read yields `NaN` rather than a guess.
+#[cfg(feature = "engine-hook-probe")]
+fn probe_zoning_layout(
+    this: usize,
+    min_x: f32,
+    min_z: f32,
+    max_x: f32,
+    max_z: f32,
+    chunk_size: f32,
+) {
+    use crate::region_engine::zoning_probe::ZoningLayoutSample;
+
+    fn f32_at(addr: usize) -> f32 {
+        let mut raw = [0u8; 4];
+        if read_bytes_exact(addr, &mut raw) {
+            f32::from_le_bytes(raw)
+        } else {
+            f32::NAN
+        }
+    }
+
+    let sample = ZoningLayoutSample {
+        this_ptr: this,
+        origin_x: f32_at(this + 0x708),
+        origin_z: f32_at(this + 0x70C),
+        step: f32_at(this + 0x718),
+        scale_numerator: f32_at(0x00D8_4CDC),
+        subcell_scale: f32_at(0x00D0_41F8),
+    };
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &sample.record(),
+    );
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &format!(
+            "REGION_GRID_ARGS this=0x{this:08X} min=({min_x:.3},{min_z:.3}) max=({max_x:.3},{max_z:.3}) chunk_arg={chunk_size:.3}"
+        ),
+    );
+    // First slot of the inline 49 × 36 byte array: its words show how the retail body links a chunk,
+    // which is the ABI stage 2 has to reproduce.
+    let mut slot0 = [0u8; 36];
+    let slot_hex = if read_bytes_exact(this + 0x14, &mut slot0) {
+        slot0.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
+    } else {
+        "unreadable".to_string()
+    };
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &format!("REGION_GRID_SLOT0 this=0x{this:08X} bytes={slot_hex}"),
+    );
 }
 
 /// `cZoningGrid::Shutdown` detour: deterministically release the external chunk buffer for `this`.
