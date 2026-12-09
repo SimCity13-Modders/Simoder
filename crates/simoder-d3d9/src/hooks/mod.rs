@@ -30,8 +30,10 @@
 
 pub mod global;
 pub mod registry;
+pub mod relocate;
 pub mod seams;
 pub mod types;
+pub mod x86_length;
 
 pub use {
     global::{bootstrap_ready, global_hook_registry, mark_bootstrap_ready},
