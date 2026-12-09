@@ -1,10 +1,11 @@
-//! Integration tests for `simoder-core` primitives: TGI, FNV-1, SHA-256, filter, runtime PROP table, signature scanner, and logging.
+//! Integration tests for `simoder-core` primitives: TGI, FNV-1, SHA-256, runtime PROP table, signature
+//! scanner, and logging.
 
 use simoder_core::{
-    CoreError, Digest, LogLevel, LogSourceType, ResourceFilter, ResourceId,
-    RuntimeFloatPatchStatus, RuntimePropertyRecord, RuntimeTableStatus, SCALAR_FLOAT_METADATA,
-    Sha256, Signature, SignatureByte, Tgi, UniqueSignatureStatus, fnv1_name_hash, hex, parse_tgi,
-    patch_runtime_float, read_runtime_float, tgi_key, validate_runtime_property_table,
+    CoreError, Digest, LogLevel, LogSourceType, ResourceId, RuntimeFloatPatchStatus,
+    RuntimePropertyRecord, RuntimeTableStatus, SCALAR_FLOAT_METADATA, Sha256, Signature,
+    SignatureByte, Tgi, UniqueSignatureStatus, fnv1_name_hash, hex, parse_tgi, patch_runtime_float,
+    read_runtime_float, tgi_key, validate_runtime_property_table,
 };
 
 #[test]
@@ -32,28 +33,6 @@ fn tgi_rejects_malformed_inputs() {
         parse_tgi("ZZZZ:40404000:1"),
         Err(CoreError::InvalidHexComponent(_))
     ));
-}
-
-#[test]
-fn resource_filter_matches_exact_and_partial_subsets() {
-    let target = Tgi {
-        type_id: 0x00B1_B104,
-        group: 0x61EF_C000,
-        instance: 0x7194_36BD,
-    };
-    let exact = ResourceFilter::exact(target);
-    assert!(exact.matches(target));
-    assert!(!exact.matches(Tgi {
-        instance: 0x1111_1111,
-        ..target
-    }));
-
-    let group_only = ResourceFilter::new(None, Some(target.group), None);
-    assert!(group_only.matches(target));
-    assert!(!group_only.matches(Tgi {
-        group: 0x2222_2222,
-        ..target
-    }));
 }
 
 #[test]

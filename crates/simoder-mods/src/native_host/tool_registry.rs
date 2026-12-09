@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-pub use sc_properties::debug_tools::{
+pub use simoder_formats::sc_properties::debug_tools::{
     DEBUG_TOOLS, DEFAULT_CATEGORY, DEFAULT_UI_CATEGORY, DebugToolPatch, HASH_PARENT,
     HASH_TOOL_CATEGORY, HASH_UI_TOOL_CATEGORY, LIVE_TOOL_PARENT, TOOL_GROUP,
     build_debug_tools_overlay,

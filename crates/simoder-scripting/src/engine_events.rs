@@ -404,18 +404,18 @@ mod tests {
     fn payloads_serialize_with_stable_semantic_tags() {
         let stage = EngineEventPayload::loading_stage(LoadingStage::Waiting);
         assert_eq!(
-            serde_json::to_value(&stage).unwrap(),
+            serde_json::to_value(stage).unwrap(),
             serde_json::json!({ "event": "loading-stage", "stage": "waiting" })
         );
         let progress = EngineEventPayload::loading_progress(LoadingProgress::Indeterminate);
         assert_eq!(
-            serde_json::to_value(&progress).unwrap(),
+            serde_json::to_value(progress).unwrap(),
             serde_json::json!({ "event": "loading-progress", "progress": { "kind": "indeterminate" } })
         );
         let determinate =
             EngineEventPayload::loading_progress(LoadingProgress::Determinate { completed: 2, total: 5 });
         assert_eq!(
-            serde_json::to_value(&determinate).unwrap(),
+            serde_json::to_value(determinate).unwrap(),
             serde_json::json!({
                 "event": "loading-progress",
                 "progress": { "kind": "determinate", "completed": 2, "total": 5 }
@@ -427,7 +427,7 @@ mod tests {
             Some(7),
         );
         assert_eq!(
-            serde_json::to_value(&with_remaining).unwrap(),
+            serde_json::to_value(with_remaining).unwrap(),
             serde_json::json!({
                 "event": "loading-progress",
                 "progress": { "kind": "indeterminate" },

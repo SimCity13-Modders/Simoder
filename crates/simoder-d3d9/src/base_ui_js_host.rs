@@ -67,6 +67,9 @@ impl BaseUiQuickJsHost {
     }
 
     /// Update active game locale and reload `locs/*.toon` dictionaries if needed.
+    ///
+    /// No production caller today: the host boots with `en-us` and the caller keeps the bundle alive.
+    /// It is also the only reader of `catalog`, so removing it would make the stored state dead.
     pub fn set_locale(&self, base_dir: &Path, game_locale: &str) -> Result<(), String> {
         let updated = load_base_localization(base_dir, game_locale)?;
         *self.catalog.lock() = updated;
@@ -79,6 +82,9 @@ impl BaseUiQuickJsHost {
     }
 
     /// Run QuickJS garbage collection inside the UI context.
+    ///
+    /// No production caller today; it is the only reader of `context`, whose drop would tear the
+    /// QuickJS context down, so the method stays documented rather than deleted.
     pub fn collect_garbage(&self) {
         self.context.with(|_| {});
         self.runtime.run_gc();

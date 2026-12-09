@@ -13,11 +13,34 @@ use crate::{assets, config, types::*};
 
 use super::{HexOrU32, MetadataDto, TgiSpec, check_bounded, check_bounded_non_empty};
 
+/// Root `mod.toml` document for Schema 2 (`simoder.authoring`) and the native DevTool format.
+///
+/// `deny_unknown_fields` is deliberate: this document authorizes native DLL execution and PROP
+/// mutation, so a typo such as `sha_256` must fail loudly instead of loading a mod without its
+/// integrity pin. The DevTools-owned keys are declared only so the guard can stay enabled; the
+/// runtime does not act on them, but their shape is validated in
+/// [`AuthoringManifestDto::validate_tooling_metadata`] so a malformed block still fails at load.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AuthoringManifestDto {
     schema_version: i64,
     format: String,
+    /// Manifest classification owned by `Simoder-DevTools` (`gameplay`, `developer-mod`,
+    /// `developer-services`); see `docs/developer-service-mods.md`.
+    #[serde(default)]
+    kind: Option<String>,
+    /// Host ABI requested by a `simoder.native-devtool` manifest.
+    #[serde(default)]
+    host_abi_version: Option<u32>,
+    /// Service API version declared by a `developer-services` manifest.
+    #[serde(default)]
+    service_api_version: Option<u32>,
+    /// `[tools]` table owned by the DevTools packager; opaque to the runtime.
+    #[serde(default)]
+    tools: Option<toml::Value>,
+    /// `[[services]]` process table owned by the DevTools packager; opaque to the runtime.
+    #[serde(default)]
+    services: Option<toml::Value>,
     metadata: MetadataDto,
     #[serde(default)]
     symbols: SymbolsDto,
@@ -36,9 +59,62 @@ struct AuthoringManifestDto {
     localization: Option<LocalizationDto>,
 }
 
+impl AuthoringManifestDto {
+    /// Validate the DevTools-owned top-level metadata the runtime accepts but does not consume.
+    ///
+    /// Checking the shapes here means a malformed tooling block fails while the error still names the
+    /// manifest, instead of surfacing later in the tool that owns the block.
+    fn validate_tooling_metadata(&self) -> Result<(), ModError> {
+        if let Some(kind) = &self.kind {
+            check_bounded_non_empty(kind, "kind", config::MAX_FIELD_LEN)?;
+            if !kind
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(ModError::ManifestValidation(
+                    "manifest 'kind' must be an ASCII token (letters, digits, '-', '_')".into(),
+                ));
+            }
+        }
+        if let Some(abi) = self.host_abi_version {
+            if self.format != config::NATIVE_DEVTOOL_FORMAT {
+                return Err(ModError::ManifestValidation(format!(
+                    "'hostAbiVersion' is only valid for '{}' manifests",
+                    config::NATIVE_DEVTOOL_FORMAT
+                )));
+            }
+            if abi == 0 {
+                return Err(ModError::ManifestValidation(
+                    "'hostAbiVersion' must be non-zero".into(),
+                ));
+            }
+        }
+        if self.service_api_version.is_some() && self.kind.as_deref() != Some("developer-services") {
+            return Err(ModError::ManifestValidation(
+                "'serviceApiVersion' requires kind = \"developer-services\"".into(),
+            ));
+        }
+        if let Some(tools) = &self.tools
+            && !tools.is_table()
+        {
+            return Err(ModError::ManifestValidation(
+                "'tools' must be a table".into(),
+            ));
+        }
+        if let Some(services) = &self.services
+            && !services.is_array()
+        {
+            return Err(ModError::ManifestValidation(
+                "'services' must be an array of tables ([[services]])".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LocalizationDto {
     #[serde(default)]
     default: Option<String>,
@@ -47,7 +123,7 @@ struct LocalizationDto {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ScriptsDto {
     language: String,
     entry: String,
@@ -58,7 +134,7 @@ struct ScriptsDto {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DevUiDto {
     entry: String,
 }
@@ -68,7 +144,7 @@ const fn default_native_abi() -> u32 {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NativeDto {
     #[serde(alias = "module")]
     entry: String,
@@ -80,6 +156,7 @@ struct NativeDto {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SymbolsDto {
     #[serde(default)]
     properties: Vec<PropertySymbolDto>,
@@ -88,6 +165,7 @@ struct SymbolsDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PropertySymbolDto {
     name: String,
     source: String,
@@ -100,6 +178,7 @@ struct PropertySymbolDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResourceSymbolDto {
     name: String,
     source: String,
@@ -110,6 +189,7 @@ struct ResourceSymbolDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PatchBlockDto {
     target: PatchTargetDto,
     properties: Vec<PropertyPatchDto>,
@@ -129,6 +209,7 @@ enum PatchTargetDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PropertyPatchDto {
     name: Option<String>,
     id: Option<HexOrU32>,
@@ -146,6 +227,7 @@ enum NumberDto {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AssetsDto {
     #[serde(default)]
     references: Vec<VanillaRefDto>,
@@ -167,6 +249,7 @@ struct VanillaRefDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NewAssetDto {
     id: String,
     kind: String,
@@ -177,6 +260,7 @@ struct NewAssetDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MaterialBundleDto {
     id: String,
     params: String,
@@ -212,6 +296,7 @@ pub(super) fn parse(
             config::NATIVE_DEVTOOL_FORMAT
         )));
     }
+    dto.validate_tooling_metadata()?;
 
     let manifest = dto.metadata.into_manifest(allow_reserved_base)?;
     let catalog = build_symbol_catalog(dto.symbols)?;

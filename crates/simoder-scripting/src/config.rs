@@ -4,7 +4,10 @@
 pub const SCRIPT_API_VERSION: u32 = 1;
 
 /// DBPF property-list resource type identifier (`PROP`, `0x00B1B104`) targeted by `simoder.props`.
-pub const PROP_RESOURCE_TYPE_ID: u32 = 0x00B1_B104;
+///
+/// Re-exported from `sc_properties::PROPERTY_RESOURCE_TYPE` through `simoder-formats` so the workspace
+/// keeps one definition.
+pub use simoder_formats::PROPERTY_RESOURCE_TYPE as PROP_RESOURCE_TYPE_ID;
 
 /// Reserved mod identifier exclusively assigned to a bootstrap base script runtime.
 pub const RESERVED_BASE_MOD_ID: &str = "simoder.base";

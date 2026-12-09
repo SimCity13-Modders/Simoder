@@ -2,8 +2,8 @@
 //! full-dump consent enforcement, and bounded report storage with fallback and rotation.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -571,18 +571,15 @@ fn write_atomic_with_fallback(
     try_write_atomic_in_dir(fallback_dir, file_name, bytes)
 }
 
+/// Publish `bytes` as `dir/file_name` through the workspace atomic-write owner.
+///
+/// The fallback chain and retention policy stay here; only the durable write sequence is shared.
 fn try_write_atomic_in_dir(
     dir: &Path,
     file_name: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, std::io::Error> {
-    fs::create_dir_all(dir)?;
-    let mut tmp = NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    let target = dir.join(file_name);
-    tmp.persist(&target).map_err(|e| e.error)?;
-    Ok(target)
+    simoder_formats::write_atomic_in_dir(dir, OsStr::new(file_name), bytes)
 }
 
 fn enforce_report_retention(dir: &Path, max_retained: usize) -> Result<(), std::io::Error> {

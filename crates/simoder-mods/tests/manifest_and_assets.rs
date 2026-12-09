@@ -10,9 +10,9 @@ use std::sync::Arc;
 
 use simoder_core::hex;
 use simoder_mods::{
-    ModError, ModManager, ModState, PatchOperation, PatchRegistry, RuntimeCapability,
+    AssetKind, ModError, ModManager, ModState, PatchOperation, PatchRegistry, RuntimeCapability,
     audit_mod_directory_no_vanilla_copies, load_mod_definition, load_stable_candidate,
-    sha256_bytes, validate_no_vanilla_copies,
+    sha256_bytes, validate_asset_format, validate_no_vanilla_copies,
 };
 
 use common::{minimal_valid_glb, minimal_valid_png, target_tgi, write_authoring_patch_mod};
@@ -579,4 +579,137 @@ fn authoring_manifest_accepts_scripts_and_dev_ui_together() {
     let def = load_mod_definition(&mod_dir).expect("dev_ui-only mod should parse");
     assert!(def.scripts().is_none());
     assert!(def.dev_ui().is_some());
+}
+
+/// The manifest authorizes native DLL execution and PROP mutation, so an unknown key must fail
+/// loudly at every level instead of loading a mod without its integrity pin.
+#[test]
+fn manifest_rejects_unknown_fields_at_every_level_and_keeps_devtools_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mod_dir = dir.path().join("strict_mod");
+    fs::create_dir_all(&mod_dir).unwrap();
+
+    const ROOT: &str = "schemaVersion = 2\nformat = \"simoder.authoring\"\nkind = \"gameplay\"\n\n\
+         [metadata]\nid = \"dawid.strict-mod\"\nname = \"Strict\"\nversion = \"1.0.0\"\n\n\
+         [[patches]]\ntarget = \"00B1B104:61EFC000:719436BD\"\n\
+         [[patches.properties]]\nid = \"0x09AE19D7\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n";
+
+    // Control: the documented manifest shape still loads, and `kind` is accepted.
+    fs::write(mod_dir.join("mod.toml"), ROOT).unwrap();
+    load_mod_definition(&mod_dir).expect("documented manifest shape must keep loading");
+
+    // Unknown key inside `[metadata]`.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        ROOT.replace(
+            "version = \"1.0.0\"\n",
+            "version = \"1.0.0\"\ndescripton = \"typo\"\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(load_mod_definition(&mod_dir), Err(ModError::TomlParse(_))),
+        "a typo in [metadata] must be a parse error"
+    );
+
+    // Unknown key inside `[native]`: the exact failure the audit found, a misspelled integrity pin.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        format!(
+            "{ROOT}\n[native]\nmodule = \"simoder_mcp.dll\"\ncontractVersion = 2\nsha_256 = \"deadbeef\"\n"
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(load_mod_definition(&mod_dir), Err(ModError::TomlParse(_))),
+        "a misspelled sha256 in [native] must be a parse error"
+    );
+
+    // Unknown top-level key.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        ROOT.replace(
+            "kind = \"gameplay\"\n",
+            "kind = \"gameplay\"\nunknownTopLevel = true\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(load_mod_definition(&mod_dir), Err(ModError::TomlParse(_))),
+        "an unknown top-level key must be a parse error"
+    );
+
+    // DevTools-owned keys stay accepted, but their shape is checked.
+    let service_manifest = ROOT.replace(
+        "kind = \"gameplay\"\n",
+        "kind = \"developer-services\"\nserviceApiVersion = 1\n",
+    ) + "\n[[services]]\nid = \"broker\"\nexecutable = \"Broker/Simoder.DevBridge.exe\"\n";
+    fs::write(mod_dir.join("mod.toml"), &service_manifest).unwrap();
+    load_mod_definition(&mod_dir).expect("documented service-mod metadata must stay accepted");
+
+    fs::write(
+        mod_dir.join("mod.toml"),
+        ROOT.replace(
+            "kind = \"gameplay\"\n",
+            "kind = \"developer-services\"\nserviceApiVersion = 1\nservices = \"not-an-array\"\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            load_mod_definition(&mod_dir),
+            Err(ModError::ManifestValidation(_))
+        ),
+        "'services' must be an array of tables"
+    );
+
+    // The ABI key belongs to the native DevTool format only.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        ROOT.replace(
+            "kind = \"gameplay\"\n",
+            "kind = \"gameplay\"\nhostAbiVersion = 2\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            load_mod_definition(&mod_dir),
+            Err(ModError::ManifestValidation(_))
+        ),
+        "hostAbiVersion must be rejected outside the native DevTool format"
+    );
+}
+
+/// `kind = "raw"` is the "not otherwise typed above" bucket: a payload that is actually one of the
+/// typed containers must not be packed under `RAW_ASSET_TYPE_ID`, where the engine cannot use it.
+#[test]
+fn raw_asset_kind_rejects_recognized_containers_and_accepts_opaque_bytes() {
+    let png = minimal_valid_png(2, 2);
+    assert!(
+        matches!(
+            validate_asset_format(AssetKind::Raw, &png, "texture.raw"),
+            Err(ModError::AssetValidation(_))
+        ),
+        "PNG bytes declared as raw must be rejected"
+    );
+    assert!(
+        matches!(
+            validate_asset_format(AssetKind::Raw, b"DBPF\x00\x00\x00\x00", "package.raw"),
+            Err(ModError::AssetValidation(_))
+        ),
+        "a DBPF container declared as raw must be rejected"
+    );
+
+    // Opaque bytes and text payloads stay valid: the probe reports any leading '<' as XML and cannot
+    // tell markup apart from a plain text asset, so rejecting Xml here would reject real payloads.
+    assert!(validate_asset_format(AssetKind::Raw, &[0xDE, 0xAD, 0xBE, 0xEF], "blob.raw").is_ok());
+    assert!(validate_asset_format(AssetKind::Raw, b"<config/>", "text.raw").is_ok());
+    assert!(
+        matches!(
+            validate_asset_format(AssetKind::Raw, b"", "empty.raw"),
+            Err(ModError::AssetValidation(_))
+        ),
+        "an empty raw payload stays rejected"
+    );
 }

@@ -13,7 +13,7 @@ use crate::{assets, config, types::*};
 use super::{MetadataDto, check_bounded_non_empty};
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawResourcesManifestDto {
     schema_version: i64,
     contract: String,
@@ -23,6 +23,7 @@ struct RawResourcesManifestDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawResourceEntryDto {
     id: String,
     operation: String,

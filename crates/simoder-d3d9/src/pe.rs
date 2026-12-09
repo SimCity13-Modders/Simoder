@@ -212,14 +212,6 @@ impl Pe32Image {
         self.sections.iter().find(|sec| sec.name == name)
     }
 
-    /// Find the section owning `rva`, accounting for `max(virtual_size, raw_size)`.
-    pub fn find_section_for_rva(&self, rva: u32) -> Option<&PeSection> {
-        self.sections.iter().find(|sec| {
-            let extent = sec.virtual_size.max(sec.raw_size);
-            rva >= sec.virtual_address && (rva - sec.virtual_address) < extent
-        })
-    }
-
     /// Map a raw file offset inside a section to its runtime Relative Virtual Address.
     pub fn file_offset_to_rva(&self, file_offset: u32) -> Option<u32> {
         self.sections.iter().find_map(|sec| {

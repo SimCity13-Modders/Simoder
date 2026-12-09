@@ -1,14 +1,13 @@
 //! Typed loader and developer-console configuration codecs for `config.toon` and TOML.
 
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use simoder_core::{LogConsoleFilter, LogLevel};
-use tempfile::NamedTempFile;
 
 use crate::FormatError;
+use crate::persist::write_atomic;
 use crate::toon::{load_toon_file_typed, parse_toon_typed, toon_to_string};
 
 /// Canonical bootstrap configuration filename created inside the `simoder/` directory.
@@ -192,13 +191,4 @@ pub fn load_or_create_config(simoder_directory: &Path) -> Result<LoaderConfig, F
     }
     let root: ToonBootstrapConfig = load_toon_file_typed(&path)?;
     LoaderConfig::from_toon_bootstrap(root)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FormatError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut temp = NamedTempFile::new_in(parent)?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|err| err.error)?;
-    Ok(())
 }

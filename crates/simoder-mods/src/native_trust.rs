@@ -4,13 +4,10 @@
 //! execute unrestricted machine code outside the script sandbox. Updates may be approved by an
 //! explicit opt-in policy after an earlier approval for the same mod and DLL entry.
 
-use std::fs;
-use std::io::{self, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use simoder_formats::{load_toon_file_typed, toon_to_string};
-use tempfile::NamedTempFile;
+use simoder_formats::{load_strict_toon, toon_to_string, write_atomic};
 
 use crate::{assets, types::*};
 
@@ -66,17 +63,13 @@ impl NativeTrustStore {
 
     /// Load and validate native `.dll` trust entries from `path`.
     ///
-    /// Returns an empty store if `path` does not exist yet. Rejects symlinks/reparse points,
-    /// malformed TOON syntax, invalid mod IDs, or non-SHA-256 digests.
+    /// Returns an empty store if `path` does not exist yet. Rejects symlinks/reparse points via
+    /// [`simoder_formats::load_strict_toon`], malformed TOON syntax, invalid mod IDs, or non-SHA-256
+    /// digests.
     pub fn load(path: &Path) -> Result<Self, ModError> {
-        match fs::symlink_metadata(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
-            Err(err) => return Err(err.into()),
-            Ok(_) => {
-                assets::reject_reparse_or_symlink(path)?;
-            }
-        }
-        let persisted: PersistedNativeTrust = load_toon_file_typed(path)?;
+        let Some(persisted) = load_strict_toon::<PersistedNativeTrust>(path)? else {
+            return Ok(Self::new());
+        };
         for entry in &persisted.entries {
             validate_trust_entry(entry)?;
         }
@@ -85,7 +78,7 @@ impl NativeTrustStore {
         })
     }
 
-    /// Atomically serialize and flush this store to `path` using [`tempfile::NamedTempFile::persist`].
+    /// Atomically serialize and flush this store to `path` through [`simoder_formats::write_atomic`].
     pub fn save(&self, path: &Path) -> Result<(), ModError> {
         for entry in &self.entries {
             validate_trust_entry(entry)?;
@@ -95,18 +88,7 @@ impl NativeTrustStore {
         })
         .map_err(|err| ModError::Format(err.into()))?;
         encoded.push('\n');
-
-        let parent = match path.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => {
-                fs::create_dir_all(dir)?;
-                dir
-            }
-            _ => Path::new("."),
-        };
-        let mut temp = NamedTempFile::new_in(parent)?;
-        temp.write_all(encoded.as_bytes())?;
-        temp.as_file().sync_all()?;
-        temp.persist(path).map_err(|err| ModError::Io(err.error))?;
+        write_atomic(path, encoded.as_bytes())?;
         Ok(())
     }
 

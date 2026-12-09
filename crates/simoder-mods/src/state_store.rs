@@ -1,15 +1,12 @@
 //! Atomic persistent storage for ordered enabled mod IDs in `state.toon`.
 
 use std::collections::HashSet;
-use std::fs;
-use std::io::{self, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use simoder_formats::{load_toon_file_typed, toon_to_string};
-use tempfile::NamedTempFile;
+use simoder_formats::{load_strict_toon, toon_to_string, write_atomic};
 
-use crate::{assets, config, types::*};
+use crate::{config, types::*};
 
 /// Strict TOON schema for `state.toon`, recording active mod IDs in activation order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,25 +18,21 @@ pub struct PersistedEnabledState {
 
 /// Load and validate ordered enabled mod IDs from `state.toon`.
 ///
-/// Returns an empty vector when `path` does not exist. Rejects malformed TOON syntax,
-/// unknown keys, invalid mod IDs via [`is_valid_mod_id`], and duplicate entries.
+/// Returns an empty vector when `path` does not exist. Rejects symbolic links and reparse points via
+/// [`simoder_formats::load_strict_toon`], malformed TOON syntax, unknown keys, invalid mod IDs via
+/// [`is_valid_mod_id`], and duplicate entries.
 pub fn load_enabled_state(path: &Path) -> Result<Vec<String>, ModError> {
-    match fs::symlink_metadata(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-        Ok(_) => {
-            assets::reject_reparse_or_symlink(path)?;
-        }
-    }
-    let state: PersistedEnabledState = load_toon_file_typed(path)?;
+    let Some(state) = load_strict_toon::<PersistedEnabledState>(path)? else {
+        return Ok(Vec::new());
+    };
     validate_enabled_list(&state.enabled)?;
     Ok(state.enabled)
 }
 
 /// Validate and atomically persist `enabled` mod IDs to `state.toon`.
 ///
-/// Enforces [`config::MAX_ENABLED_STATE_IDS`], rejects invalid or duplicate IDs, creates missing parent
-/// directories, and publishes via [`tempfile::NamedTempFile::persist`].
+/// Enforces [`config::MAX_ENABLED_STATE_IDS`], rejects invalid or duplicate IDs, and publishes through
+/// [`simoder_formats::write_atomic`] (parent directories created, temp file fsynced, then persisted).
 pub fn save_enabled_state(path: &Path, enabled: &[String]) -> Result<(), ModError> {
     if enabled.len() > config::MAX_ENABLED_STATE_IDS {
         return Err(ModError::ManifestValidation(format!(
@@ -53,18 +46,7 @@ pub fn save_enabled_state(path: &Path, enabled: &[String]) -> Result<(), ModErro
     })
     .map_err(|err| ModError::Format(err.into()))?;
     encoded.push('\n');
-
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => {
-            fs::create_dir_all(dir)?;
-            dir
-        }
-        _ => Path::new("."),
-    };
-    let mut temp = NamedTempFile::new_in(parent)?;
-    temp.write_all(encoded.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|err| ModError::Io(err.error))?;
+    write_atomic(path, encoded.as_bytes())?;
     Ok(())
 }
 

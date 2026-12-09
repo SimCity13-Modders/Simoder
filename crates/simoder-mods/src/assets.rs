@@ -7,34 +7,18 @@ use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 
 use simoder_core::{Digest, Sha256, fnv1_name_hash, hex};
-use simoder_formats::{PropertyFile, Rw4File};
+use simoder_formats::{Format, PropertyFile, Rw4File, probe};
 use walkdir::WalkDir;
 
 use crate::{config, types::*};
 
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-
-/// Inspect `path` using `symlink_metadata` and reject symbolic links or Windows reparse points.
+/// Inspect `path` and reject symbolic links or Windows reparse points, returning its metadata.
+///
+/// The check itself lives in [`simoder_formats::reject_reparse_or_symlink`] so the whole workspace has
+/// one implementation; this wrapper keeps the crate's [`ModError::UnsafePath`] taxonomy for callers.
 pub fn reject_reparse_or_symlink(path: &Path) -> Result<fs::Metadata, ModError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(ModError::UnsafePath(format!(
-            "symbolic link is not allowed: {}",
-            path.display()
-        )));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(ModError::UnsafePath(format!(
-                "reparse point / junction is not allowed: {}",
-                path.display()
-            )));
-        }
-    }
-    Ok(meta)
+    simoder_formats::reject_reparse_or_symlink(path)
+        .map_err(|err| ModError::UnsafePath(err.to_string()))
 }
 
 /// Safely resolve a portable POSIX `relative` asset path inside `mod_dir`.
@@ -152,11 +136,22 @@ pub fn validate_asset_format(
         }),
         AssetKind::Raw => {
             if bytes.is_empty() {
-                Err(ModError::AssetValidation(format!(
+                return Err(ModError::AssetValidation(format!(
                     "{path_hint}: raw asset payload must not be empty"
-                )))
-            } else {
-                Ok(())
+                )));
+            }
+            // `Raw` is the "not otherwise typed above" bucket, so a payload the signature probe
+            // recognizes as a binary container contradicts the declaration: it would be packed under
+            // `RAW_ASSET_TYPE_ID` where the engine cannot use it. Text payloads stay valid because
+            // the probe reports any leading `<` as XML and cannot tell markup from a text asset.
+            match probe(bytes) {
+                Ok(Format::Unknown | Format::Xml) => Ok(()),
+                Ok(detected) => Err(ModError::AssetValidation(format!(
+                    "{path_hint}: raw asset payload is a recognized {detected:?} container; declare the matching asset kind"
+                ))),
+                Err(err) => Err(ModError::AssetValidation(format!(
+                    "{path_hint}: raw asset payload could not be probed: {err:?}"
+                ))),
             }
         }
     }

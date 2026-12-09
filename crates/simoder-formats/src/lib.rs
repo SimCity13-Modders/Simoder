@@ -3,6 +3,7 @@
 //! Unified SimCity asset and configuration format layer built atop `Simoder-OpenSCP` and `crates.io` codecs.
 
 pub mod config;
+pub mod persist;
 pub mod toon;
 
 use simoder_core::{Tgi, fnv1_name_hash};
@@ -11,11 +12,15 @@ pub use config::{
     CONFIG_TOON_FILE_NAME, DEFAULT_LOCALE_TAG, DEFAULT_MODS_DIR, DeveloperConsoleConfig,
     LoaderConfig, default_config_text, load_or_create_config,
 };
+pub use persist::{
+    load_strict_toon, reject_reparse_or_symlink, write_atomic, write_atomic_in_dir,
+};
 pub use dbpf;
 pub use dbpf::{
     CachedPackage, ERZ_BINARY_RULE_TYPE, ERZ_TEXT_RULE_TYPE, ErzError, ErzSummary, IndexEntry,
-    OverlayEntry, Package, ResourceId, erz_parse_summary, refpack_decompress,
-    refpack_stream_header, write_uncompressed_overlay,
+    MemoryPackage, MemoryParseError, MemoryParseLimits, MemoryReadError, OverlayEntry, Package,
+    ResourceId, erz_parse_summary, refpack_decompress, refpack_stream_header,
+    write_uncompressed_overlay,
 };
 pub use rw4;
 pub use rw4::{FileType as Rw4FileType, Rw4File};
@@ -23,7 +28,7 @@ pub use sc_format;
 pub use sc_format::{Format, probe};
 pub use sc_properties;
 pub use sc_properties::{
-    Key, Kind, PropType, Property, PropertyFile, Text, Value,
+    Key, Kind, PROPERTY_RESOURCE_TYPE, PropType, Property, PropertyFile, Text, Value,
     debug_tools::{DebugToolPatch, build_debug_tools_overlay},
     inherit::flatten_parent_inheritance,
     locale::{
@@ -43,6 +48,9 @@ pub enum FormatError {
     /// Failure reading a DBPF container or decoding RefPack streams.
     #[error("dbpf read error: {0}")]
     Dbpf(#[from] dbpf::Error),
+    /// Failure admitting a caller-owned in-memory DBPF container (input size or index budget).
+    #[error("dbpf memory parse error: {0}")]
+    DbpfMemory(#[from] dbpf::MemoryParseError),
     /// Failure writing a DBPF overlay package.
     #[error("dbpf write error: {0}")]
     DbpfWriter(#[from] dbpf::WriterError),

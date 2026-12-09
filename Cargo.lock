@@ -3413,7 +3413,6 @@ dependencies = [
 name = "simoder-crash"
 version = "0.2.0"
 dependencies = [
- "parking_lot",
  "serde",
  "serde_json",
  "serde_with",
@@ -3475,7 +3474,6 @@ dependencies = [
  "gltf",
  "parking_lot",
  "png",
- "sc-properties",
  "serde",
  "serde_json",
  "serde_with",

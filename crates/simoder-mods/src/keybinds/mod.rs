@@ -6,15 +6,12 @@
 pub mod chord;
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 
 pub use chord::{KeyChord, KeybindContext, VANILLA_RESERVED_KEYBINDS, VanillaReservedKeybind};
 use chord::MAX_CONTEXT_LEN;
 use serde::{Deserialize, Serialize};
-use simoder_formats::toon::{load_toon_file_typed, toon_to_string};
-use tempfile::NamedTempFile;
+use simoder_formats::{load_strict_toon, toon_to_string, write_atomic};
 
 use crate::types::is_valid_mod_id;
 
@@ -321,12 +318,14 @@ impl KeybindRegistry {
     }
 
     /// Load user overrides from `path` (`keybinds.toon`), ignoring a missing file and failing on invalid chords.
+    ///
+    /// Symbolic links and reparse points are rejected through [`simoder_formats::load_strict_toon`].
     pub fn load_overrides(&mut self, path: &Path) -> Result<(), String> {
-        if !path.try_exists().map_err(|e| format!("Failed checking '{}': {e}", path.display()))? {
+        let Some(file) = load_strict_toon::<KeybindsFile>(path)
+            .map_err(|e| format!("Failed loading '{}': {e}", path.display()))?
+        else {
             return Ok(());
-        }
-        let file: KeybindsFile = load_toon_file_typed(path)
-            .map_err(|e| format!("Failed loading '{}': {e}", path.display()))?;
+        };
         let mut parsed = BTreeMap::new();
         for (id, raw_chord) in file.bindings {
             let trimmed = raw_chord.trim();
@@ -349,10 +348,6 @@ impl KeybindRegistry {
 
     /// Atomically persist current user overrides to `path` (`keybinds.toon`).
     pub fn save_overrides(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating '{}': {e}", parent.display()))?;
-        }
         let mut bindings = BTreeMap::new();
         for (id, chord_opt) in &self.overrides {
             bindings.insert(
@@ -363,17 +358,8 @@ impl KeybindRegistry {
         let mut text = toon_to_string(&KeybindsFile { bindings })
             .map_err(|e| format!("Failed serializing keybinds.toon: {e}"))?;
         text.push('\n');
-
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temp = NamedTempFile::new_in(parent)
-            .map_err(|e| format!("Failed creating temp keybinds file: {e}"))?;
-        temp.write_all(text.as_bytes())
-            .map_err(|e| format!("Failed writing keybinds temp file: {e}"))?;
-        temp.as_file()
-            .sync_all()
-            .map_err(|e| format!("Failed syncing keybinds temp file: {e}"))?;
-        temp.persist(path)
-            .map_err(|e| format!("Failed persisting '{}': {}", path.display(), e.error))?;
+        write_atomic(path, text.as_bytes())
+            .map_err(|e| format!("Failed persisting '{}': {e}", path.display()))?;
         Ok(())
     }
 }

@@ -73,11 +73,6 @@ pub const D3D9_ORDINAL_BASE: u16 = D3d9Export::VARIANTS[0].ordinal();
 pub const D3D9_ORDINAL_LAST: u16 = D3d9Export::VARIANTS[D3D9_EXPORT_COUNT - 1].ordinal();
 
 impl D3d9Export {
-    /// Resolve a [`D3d9Export`] variant from its numeric PE ordinal (`16..=38`).
-    pub const fn from_ordinal(ordinal: u16) -> Option<Self> {
-        Self::from_repr(ordinal)
-    }
-
     /// Return the numeric PE export ordinal (`16..=38`).
     pub const fn ordinal(self) -> u16 {
         self as u16

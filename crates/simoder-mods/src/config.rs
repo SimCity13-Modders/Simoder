@@ -70,9 +70,9 @@ pub const RAW_RESOURCES_CONTRACT: &str = "simoder.raw-resources";
 
 /// SimCity DBPF resource type ID for binary `0x00B1B104` property files (`PROP`).
 ///
-/// Verified against OpenSCP (`sc_properties::PROPERTY_RESOURCE_TYPE`) and retail `SP::AddPackageIfValid`
-/// (retail `SimCity.exe` VA `0x45EC40`).
-pub const PROP_TYPE_ID: u32 = 0x00B1_B104;
+/// Re-exported from `sc_properties::PROPERTY_RESOURCE_TYPE` through `simoder-formats` so the workspace
+/// keeps one definition; retail `SP::AddPackageIfValid` (VA `0x45EC40`) is the behavioural reference.
+pub use simoder_formats::PROPERTY_RESOURCE_TYPE as PROP_TYPE_ID;
 
 /// DBPF group ID reserved for package metadata headers inspected by retail `SP::AddPackageIfValid` (VA `0x45EC40`).
 ///
@@ -111,14 +111,6 @@ pub const MENU_MARQUEE_IMAGE_PROP_HASH: u32 = 0x0DDE_EE56;
 
 /// Property hash `0x0975695F` identifying `menuUnit` TGI [`simoder_formats::Key`] references.
 pub const MENU_UNIT_PROP_HASH: u32 = 0x0975_695F;
-
-/// Ordered array of all four property hashes rewritten when cloning retail building/unit menu PROPs.
-pub const MENU_CLONE_REFERENCE_HASHES: [u32; 4] = [
-    MENU_PARENT_PROP_HASH,
-    MENU_ICON_PROP_HASH,
-    MENU_MARQUEE_IMAGE_PROP_HASH,
-    MENU_UNIT_PROP_HASH,
-];
 
 /// Fixed number of texture slots required for custom GlassBox building/unit material bundles.
 ///

@@ -86,7 +86,7 @@ impl TgiSpec {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct MetadataDto {
     id: String,
     name: String,
