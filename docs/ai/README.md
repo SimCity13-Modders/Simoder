@@ -2,7 +2,7 @@
 
 Version: 1.1. Scope: Simoder ecosystem. This documentation package is authorized independently of the proposed product architecture. Explicit human acceptance records govern the approved architecture and task scope. A proposal alone does not authorize implementation or activation of changed instructions. English is canonical; communicate with this user in Polish.
 
-Start with [policy](policy.md), then load only the relevant skill. Skills are in [the project skill directory](../../.agents/skills/). Canonical Codex roles are in [the role payload](codex-agents/); consumer .codex/agents copies are projections. These files do not grant OS permissions, register external services or implement the future CI acceptance verifier.
+Start with [policy](policy.md), then load only the relevant skill. Skills are in [the canonical project skill directory](../../../.dsh/skills/); repository-local `.agents/` and `.codex/` trees are consumer projections and must not be edited as source. Canonical Codex roles are in [the role payload](codex-agents/); consumer .codex/agents copies are projections. These files do not grant OS permissions, register external services or implement the future CI acceptance verifier.
 
 | Task | Skill | Role |
 | --- | --- | --- |
