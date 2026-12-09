@@ -238,3 +238,63 @@ fn creates_loads_and_validates_config_toon_and_toml() {
         Err(FormatError::ConfigParse(_))
     ));
 }
+
+/// `config.toon` is hand-edited while the rest of the workspace spells keys in snake_case, so both
+/// spellings must parse. A single rejected line used to abort the whole loader, which meant no console
+/// and no Base — the exact symptom reported in simoder#34.
+#[test]
+fn config_toon_accepts_snake_case_keys_for_dev_mode_and_hot_reload() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // `developerConsole` is a mandatory table; `devMode` is its root-level sibling, not a child.
+    std::fs::write(
+        dir.path().join("config.toon"),
+        "developerConsole:\n  enabled: false\ndev_mode: true\n",
+    )
+    .unwrap();
+    let cfg = load_or_create_config(dir.path()).unwrap();
+    assert!(cfg.dev_mode, "snake_case dev_mode must enable dev mode");
+    // Documented behaviour: an absent `hotReload.enabled` follows `dev_mode`.
+    assert!(cfg.hot_reload_enabled());
+
+    std::fs::write(
+        dir.path().join("config.toon"),
+        "developerConsole:\n  enabled: false\ndevMode: true\n",
+    )
+    .unwrap();
+    assert!(load_or_create_config(dir.path()).unwrap().dev_mode);
+}
+
+/// Nesting `devMode` under `developerConsole` is the reported mistake: it must load, and it must be
+/// reported, because the setting silently does nothing otherwise.
+#[test]
+fn config_toon_reports_dev_mode_nested_under_developer_console_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toon"),
+        "developerConsole:\n  enabled: false\n  devMode: true\n",
+    )
+    .unwrap();
+    let cfg = load_or_create_config(dir.path()).expect("unknown keys must not fail the load");
+    assert!(!cfg.dev_mode, "a nested devMode does not enable dev mode");
+    assert!(
+        cfg.unknown_config_keys
+            .contains(&"developerConsole.devMode".to_string()),
+        "expected the nested key to be reported, got {:?}",
+        cfg.unknown_config_keys
+    );
+}
+
+/// A root-level typo loads with defaults and is reported, instead of aborting the loader before the
+/// console exists.
+#[test]
+fn config_toon_reports_unknown_root_keys_without_failing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.toon"),
+        "developerConsole:\n  enabled: false\ndevModeTypo: true\n",
+    )
+    .unwrap();
+    let cfg = load_or_create_config(dir.path()).unwrap();
+    assert_eq!(cfg.unknown_config_keys, vec!["devModeTypo".to_string()]);
+}

@@ -802,6 +802,19 @@ impl IntegratedSimoderRuntime {
                 ),
             );
 
+            for key in &config.unknown_config_keys {
+                let _ = self.logs.push(
+                    timestamp_ms,
+                    LogSourceType::Loader,
+                    "simoder-d3d9",
+                    LogLevel::Warning,
+                    1,
+                    &format!(
+                        "Unknown 'config.toon' key '{key}' ignored; accepted keys are documented in docs/logging.md"
+                    ),
+                );
+            }
+
             let crashes_dir = paths.data_root.join("crashes");
             let fallback_crashes_dir = paths.data_root.join("crashes-fallback");
             let logs_dir = paths.data_root.join("logs");

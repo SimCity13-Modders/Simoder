@@ -42,7 +42,22 @@ developerConsole:
   captureLoaderLogs: true
   captureModLogs: true
   level: info
+
+devMode: false
+hotReload:
+  enabled: false
 ```
+
+`devMode` and `hotReload` are **root-level siblings** of `developerConsole`, never children of it.
+`developerConsole` itself is mandatory — a `config.toon` without that table fails to parse. An absent
+`hotReload.enabled` follows `devMode`, so turning `devMode` on enables script hot reload unless
+`hotReload.enabled` says otherwise. Both keys accept snake_case spellings (`dev_mode`, `hot_reload`) as
+aliases.
+
+Unknown keys never fail the load: the loader records them and emits a `WARN` naming each dotted path once
+the console exists, for example `Unknown 'config.toon' key 'developerConsole.devMode' ignored`. That covers
+the common mistake of nesting `devMode` under `developerConsole`: the setting does nothing, and the log says
+so instead of the loader refusing to start with no console to explain it.
 
 Supported levels are `trace`, `debug`, `info`, `warn`, and `error`. Source filters and the minimum
 level affect the console sink; the diagnostic file remains complete. Console allocation or
