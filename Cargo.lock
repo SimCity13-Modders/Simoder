@@ -3397,7 +3397,7 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simoder-core"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anstyle",
  "dbpf",
@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "simoder-crash"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3426,7 +3426,7 @@ dependencies = [
 
 [[package]]
 name = "simoder-d3d9"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "dbpf",
@@ -3454,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "simoder-formats"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "dbpf",
  "rw4",
@@ -3470,7 +3470,7 @@ dependencies = [
 
 [[package]]
 name = "simoder-mods"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "gltf",
  "parking_lot",
@@ -3489,7 +3489,7 @@ dependencies = [
 
 [[package]]
 name = "simoder-scripting"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "mlua",
  "oxilangtag",
@@ -3510,7 +3510,7 @@ dependencies = [
 
 [[package]]
 name = "simoder-typescript"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "blake3",
