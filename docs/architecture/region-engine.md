@@ -26,6 +26,33 @@ mod concerns (`Simoder-OpenSCP`, `Simoder-Mod-Examples`).
   duplicate `environment_id` entries to the last value, and restores vanilla scalars when the
   active profile is pruned.
 
+### Where `environment_id` comes from
+
+`environment_id` is a city's `environment` group — a **32-bit value that already exists in install data**,
+not an argument the engine hands to a constructor. Verified sources:
+
+| Source | Evidence |
+| --- | --- |
+| city save header | `Simoder-OpenSCP/sc-save/src/lib.rs:129-140` (`Header::environment`, `u32`) |
+| region state resource | `sc-properties/src/region_state.rs:184-192` (`RegionState::environment`, keyed by its TGI group) |
+| editor region catalog | `sc-properties/src/region_bootstrap.rs:102` (`catalog(ep1)`) |
+
+`region_bootstrap::catalog` against a retail `SimCityDataEP1.package` enumerates **15 regions**, each with
+its group and site list; `0xB12DE348` matches the value asserted by `region_bootstrap.rs:300`, so the
+catalog reads the same identity the rest of the ecosystem uses. A region's site `0` satisfies
+`state.environment == group`, while the other sites carry their own city groups — so a declaration's
+per-city `environment` compares against the **city** group, never the region group.
+
+Registry keys stay `u64` so the scripted ABI does not change, but the domain is 32-bit: a declaration
+cannot legally name an environment outside the game's group space.
+
+One join is still missing, and it is why selection remains manual: `Simoder` learns the active region as
+the game's `RegionID` **string** (`win32_ui_sync.rs:985-990`, fed by
+`Simoder-Base/ui/src/applicator/anchors/region-view.ts:87`), while every data source above is keyed by
+environment group. `RegionState` carries no id or name of its own, so the mapping cannot be derived from
+the resource, and no local city save exists on every installation to read `Header::environment` from.
+Until that join exists, `activateRegionEnvironment` is the only actuator and it is driven by a mod.
+
 ### Selection contract
 
 `activateRegionEnvironment` and `clearRegionEnvironment` are owner-scoped: live `Simoder-Base` may
@@ -227,16 +254,28 @@ recovered for `10.3.6.0`:
    for retail `10.3.6.0`: they are four distinct 9-entry tables of 8-byte entries in `.rdata`,
    referenced from six sites in the two insert/query bodies.
 
-   | VA | Entry `i = 0..8` | Referenced at |
+   | VA | Entries | Referenced at |
    | --- | --- | --- |
-   | `0x00D2BBC0` | `(1 << i) - 1` | `0x0086_1242` |
-   | `0x00D2BB70` | `0xFF << i`, the complement of the row above | `0x0086_1341` |
-   | `0x00D2BDA0` | `(1 << i) - 1`, identical to `0x00D2BBC0` | `0x0086_1A50`, `0x0086_1B46` |
-   | `0x00D2BD18` | all zero | `0x0086_1A73`, `0x0086_1B69` |
+   | `0x00D2BBC0` | `i = 0..8`: `(1 << i) - 1` | `0x0086_1242` (query) |
+   | `0x00D2BB70` | `i = 0..8`: `0xFF << i`, the complement of the row above | `0x0086_1341` (query) |
+   | `0x00D2BDA0` | `i = 0..16`: `min((1 << i) - 1, 0xFF)` | `0x0086_1A50`, `0x0086_1B46` (insert) |
+   | `0x00D2BD18` | `i = 0..8`: `0`; `i = 9..16`: `(1 << (i - 8)) - 1` | `0x0086_1A73`, `0x0086_1B69` (insert) |
 
-   Each entry is read as two dword halves (`[ecx*8 + VA]` and `[ecx*8 + VA + 4]`), so a mask is a
-   prefix or suffix of the eight sub-cell bits and the all-zero table clears a quadrant outright.
-   No table content is unknown; which of the six names maps to which site is not confirmed.
+   The two paths run at **different resolutions**, which is why the tables are not the same size: the
+   query clamps its sub-cell coordinate to `0..8` (`cmp eax, 8`) and indexes nine entries, while
+   insertion clamps to `0..16` (`cmp eax, 0x10`) and indexes seventeen — half-sub-cell steps.
+
+   Each entry is read as two dword halves (`[ecx*8 + VA]` and `[ecx*8 + VA + 4]`) and the loop ORs the
+   shifted halves into two 64-bit accumulators (`0x0086_11F2`…`0x0086_1267` on the query side,
+   `0x0086_19F0`…`0x0086_1AA4` on the insert side) before AND-ing them into a record mask
+   (`0x0086_1AAE`…`0x0086_1AC6`). A pair is therefore a span: one table supplies the lower bound, its
+   companion the upper one, and their intersection is the rasterised footprint.
+
+   The insert pair is not a "clear mask": `0xD2BD18` is zero only for `i = 0..8` and grows afterwards. Its
+   role is the second half of the half-sub-cell resolution, not an outright quadrant clear.
+
+   All table content is now read, not inferred. Which retail name (`insertUp0/Up1/Down0/Down1`,
+   `queryUp/Down`) belongs to which of the two pairs is still unconfirmed.
 3. The quadrant/mask routing identity (`quadrant = (cellX % 2) | 2 * (cellY % 2)`,
    `bit = 1 << subY << (8 * subX)`) and its `mMaxParcelSize * 0.125` stride, which breaks if the
    chunk span changes while the query constants stay fixed.

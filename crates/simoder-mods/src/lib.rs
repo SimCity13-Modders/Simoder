@@ -12,11 +12,12 @@ pub mod native_host;
 pub mod native_trust;
 pub mod overlay;
 pub mod patch_registry;
+pub mod region_manifest;
 pub mod state_store;
 pub mod types;
 pub mod ui_patch;
 
 pub use {
     assets::*, config::*, keybinds::*, manager::*, manifest::*, native_host::*, native_trust::*,
-    overlay::*, patch_registry::*, state_store::*, types::*, ui_patch::*,
+    overlay::*, patch_registry::*, region_manifest::*, state_store::*, types::*, ui_patch::*,
 };

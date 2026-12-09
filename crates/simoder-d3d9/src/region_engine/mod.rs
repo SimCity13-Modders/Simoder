@@ -24,6 +24,8 @@
 #[allow(unsafe_code)]
 pub mod hooks;
 pub mod profile;
+pub mod region_apply;
+pub mod region_slots;
 pub mod renderscript;
 pub mod shader_ps30;
 pub mod stubs;
@@ -47,6 +49,8 @@ pub use {
     renderscript::{
         RenderScriptPatchResult, TERRAIN_RENDERSCRIPT_INSTANCE_ID, patch_control_map_renderscript,
     },
+    region_apply::{AppliedCity, AppliedRegion, RegionApplyError, apply_region},
+    region_slots::{RegionSlotError, RegionSlotMap},
     shader_ps30::{
         COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME,
         copy_control_map_float32_ps30_bytes, is_copy_control_map_shader, validate_ps30_token_stream,

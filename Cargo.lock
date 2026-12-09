@@ -3461,6 +3461,7 @@ dependencies = [
  "sc-format",
  "sc-properties",
  "serde",
+ "serde_json",
  "serde_toon",
  "simoder-core",
  "tempfile",

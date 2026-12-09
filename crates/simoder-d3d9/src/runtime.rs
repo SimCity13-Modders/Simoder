@@ -555,7 +555,8 @@ impl IntegratedSimoderRuntime {
             } else {
                 format!("{}\n", lines.join("\n"))
             };
-            fs::write(path, body).map_err(|e| format!("Failed saving region_mods.toon: {e}"))?;
+            simoder_formats::write_atomic(path, body.as_bytes())
+                .map_err(|e| format!("Failed saving region_mods.toon: {e}"))?;
         }
         Ok(())
     }

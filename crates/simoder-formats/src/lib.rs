@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod persist;
+pub mod region_profile;
 pub mod toon;
 
 use simoder_core::{Tgi, fnv1_name_hash};
@@ -11,6 +12,10 @@ use simoder_core::{Tgi, fnv1_name_hash};
 pub use config::{
     CONFIG_TOON_FILE_NAME, DEFAULT_LOCALE_TAG, DEFAULT_MODS_DIR, DeveloperConsoleConfig,
     LoaderConfig, default_config_text, load_or_create_config,
+};
+pub use region_profile::{
+    CityDimensionProfile, MAX_CUSTOM_CITY_SIDE_METERS, RegionProfileError,
+    VANILLA_CITY_SIDE_METERS, ZONING_CHUNK_WIDTH_METERS,
 };
 pub use persist::{
     load_strict_toon, reject_reparse_or_symlink, write_atomic, write_atomic_in_dir,
