@@ -590,6 +590,29 @@ fn validate_class_name(cls: &str) -> Result<(), ModError> {
     Ok(())
 }
 
+/// Accept only the value shapes the UI needs: literals, lengths, percentages, colours, and
+/// comma-separated font stacks.
+///
+/// This is the security boundary, and it is an allowlist of characters rather than a denylist of tokens:
+/// CSS escapes make token blacklists bypassable (`u\72l(` is `url(`), so `\` itself is rejected, together
+/// with `(`, `)`, `@`, `:`, `/`, `;`, `{`, `}`, `!` and control bytes. No functional notation or at-rule
+/// can reach the game UI regardless of how it is spelled.
+///
+/// Property *names* stay constrained by shape (ASCII token starting with a letter) rather than by an
+/// allowlist: `Simoder-Base` and the UI Gallery author styles in camelCase (`marginLeft`, `maxHeight`), so
+/// a kebab-case allowlist silently dropped legitimate nodes. A name cannot load a resource on its own.
+fn is_allowed_style_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_UI_STYLE_VALUE_LEN
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b' ' | b'#' | b'%' | b'.' | b',' | b'-' | b'+' | b'\'' | b'"' | b'_'
+                )
+        })
+}
+
 fn validate_style_overrides(style: &Map<String, Value>) -> Result<(), ModError> {
     if style.len() > MAX_UI_STYLE_ENTRIES {
         return Err(ModError::ManifestValidation(format!(
@@ -621,17 +644,9 @@ fn validate_style_overrides(style: &Map<String, Value>) -> Result<(), ModError> 
                 "UI style value must be 1..={MAX_UI_STYLE_VALUE_LEN} bytes"
             )));
         }
-        let lower = value_str.to_ascii_lowercase();
-        if value_str
-            .bytes()
-            .any(|b| matches!(b, b';' | b'{' | b'}' | b'<' | b'>') || b.is_ascii_control())
-            || lower.contains("url(")
-            || lower.contains("expression(")
-            || lower.contains("javascript:")
-            || lower.contains("@import")
-        {
+        if !is_allowed_style_value(&value_str) {
             return Err(ModError::ManifestValidation(
-                "UI style value contains disallowed token".into(),
+                "UI style value contains a disallowed character".into(),
             ));
         }
     }
@@ -676,5 +691,36 @@ mod transport_tests {
         ] {
             assert!(UiNode::from_value(bad).is_err());
         }
+    }
+
+    /// A CSS escape spells `url(` as `u\72l(`, so the escape itself has to be rejected rather than the
+    /// token it produces.
+    #[test]
+    fn style_values_reject_escapes_functions_and_at_rules() {
+        for bad in [
+            serde_json::json!({ "kind": "panel", "style": { "color": "u\\72l(javascript:alert(1))" } }),
+            serde_json::json!({ "kind": "panel", "style": { "background-color": "url(x)" } }),
+            serde_json::json!({ "kind": "panel", "style": { "font-family": "@import 'x'" } }),
+            serde_json::json!({ "kind": "panel", "style": { "width": "expression(1)" } }),
+            serde_json::json!({ "kind": "panel", "style": { "color": "red !important" } }),
+            serde_json::json!({ "kind": "panel", "style": { "background-color": "javascript:alert(1)" } }),
+            serde_json::json!({ "kind": "panel", "style": { "color": "red;display:none" } }),
+        ] {
+            assert!(UiNode::from_value(bad).is_err());
+        }
+
+        // Legitimate overrides keep working, including Base's camelCase property names and a quoted
+        // font stack with a comma.
+        let good = serde_json::json!({
+            "kind": "panel",
+            "style": {
+                "color": "#ffffff",
+                "height": 28,
+                "marginLeft": 8,
+                "position": "absolute",
+                "font-family": "\"Segoe UI\", sans-serif",
+            }
+        });
+        assert!(UiNode::from_value(good).is_ok());
     }
 }

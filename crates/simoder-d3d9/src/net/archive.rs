@@ -16,10 +16,24 @@ struct CentralDirectoryEntry {
     file_name: String,
 }
 
+/// Report a Zip64 marker that makes a field unsupported instead of silently truncated.
+///
+/// The end-of-central-directory and per-entry fields use `0xFFFF`/`0xFFFF_FFFF` as "read the Zip64
+/// record" markers. This extractor does not read Zip64 records, so a marker has to fail loudly: before
+/// this check the archive was read as if it had at most 65 535 entries and 32-bit offsets, which truncated
+/// larger archives without any diagnostic.
+fn zip64_marker(value: u64, marker: u64, field: &'static str) -> Option<String> {
+    (value == marker).then(|| {
+        format!("{field} requires the Zip64 record, which this extractor does not read")
+    })
+}
+
 /// Extract all entries from a ZIP archive at `zip_path` into `target_dir`.
 /// Validates against directory traversal (Zip Slip vulnerability).
-pub fn extract_zip_archive(zip_path: &Path, target_dir: &Path) -> Result<usize, String> {
-    let mut file = File::open(zip_path)
+///
+/// Supports Store (0) and Deflate (8) entries. Zip64 archives are refused with a diagnostic rather than
+/// read as a truncated 32-bit archive.
+pub fn extract_zip_archive(zip_path: &Path, target_dir: &Path) -> Result<usize, String> {    let mut file = File::open(zip_path)
         .map_err(|e| format!("Failed opening zip file '{}': {e}", zip_path.display()))?;
 
     let file_len = file
@@ -68,11 +82,18 @@ pub fn extract_zip_archive(zip_path: &Path, target_dir: &Path) -> Result<usize, 
 
     let mut cd_size_bytes = [0u8; 4];
     cursor.read_exact(&mut cd_size_bytes).map_err(|e| e.to_string())?;
-    let _cd_size = u32::from_le_bytes(cd_size_bytes) as u64;
+    let cd_size = u32::from_le_bytes(cd_size_bytes) as u64;
 
     let mut cd_offset_bytes = [0u8; 4];
     cursor.read_exact(&mut cd_offset_bytes).map_err(|e| e.to_string())?;
     let cd_offset = u32::from_le_bytes(cd_offset_bytes) as u64;
+
+    if let Some(reason) = zip64_marker(total_entries as u64, u16::MAX as u64, "entry count")
+        .or_else(|| zip64_marker(cd_size, u32::MAX as u64, "central directory size"))
+        .or_else(|| zip64_marker(cd_offset, u32::MAX as u64, "central directory offset"))
+    {
+        return Err(format!("Unsupported ZIP archive: {reason}"));
+    }
 
     // Read Central Directory entries.
     file.seek(SeekFrom::Start(cd_offset))
@@ -116,6 +137,29 @@ pub fn extract_zip_archive(zip_path: &Path, target_dir: &Path) -> Result<usize, 
             local_header_offset: local_hdr_offset,
             file_name,
         });
+    }
+
+    for entry in &entries {
+        if let Some(reason) = zip64_marker(
+            entry.compressed_size,
+            u32::MAX as u64,
+            "compressed size",
+        )
+        .or_else(|| {
+            zip64_marker(entry.uncompressed_size, u32::MAX as u64, "uncompressed size")
+        })
+        .or_else(|| {
+            zip64_marker(
+                entry.local_header_offset,
+                u32::MAX as u64,
+                "local header offset",
+            )
+        }) {
+            return Err(format!(
+                "Unsupported ZIP entry '{}': {reason}",
+                entry.file_name
+            ));
+        }
     }
 
     // Determine if the archive has a single common root folder (e.g. `Simoder-Base-main/` from GitHub ZIP export).
@@ -269,6 +313,19 @@ mod tests {
         assert_eq!(
             sanitize_relative_path("scripts/init.luau").unwrap(),
             PathBuf::from("scripts/init.luau")
+        );
+    }
+
+    /// A Zip64 marker used to be read as a plain 16/32-bit value, so a larger archive was silently
+    /// truncated instead of rejected.
+    #[test]
+    fn zip64_markers_are_refused_instead_of_truncating() {
+        assert!(zip64_marker(u16::MAX as u64, u16::MAX as u64, "entry count").is_some());
+        assert!(zip64_marker(u32::MAX as u64, u32::MAX as u64, "central directory offset").is_some());
+        assert!(zip64_marker(u64::MAX, u32::MAX as u64, "size").is_none());
+        assert!(zip64_marker(65_534, u16::MAX as u64, "entry count").is_none());
+        assert!(
+            zip64_marker(4_294_967_294, u32::MAX as u64, "central directory offset").is_none()
         );
     }
 }

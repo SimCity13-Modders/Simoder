@@ -32,6 +32,8 @@ pub mod vftable;
 pub(crate) mod eawebkit_bridge;
 #[cfg(all(windows, not(test)))]
 pub(crate) mod win32_console;
+#[cfg(windows)]
+pub(crate) mod win32_cstr;
 #[cfg(all(windows, not(test)))]
 pub(crate) mod win32_crash;
 #[cfg(all(windows, not(test)))]

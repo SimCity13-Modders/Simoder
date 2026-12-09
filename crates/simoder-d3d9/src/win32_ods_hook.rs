@@ -24,6 +24,8 @@ type Handle = *mut c_void;
 const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 const MAX_ODS_BYTES: usize = 4096;
 const MAX_ODS_WCHARS: usize = MAX_ODS_BYTES / 2;
+/// Upper bound for an imported DLL or function name read from the IAT (`IMPORT_NAME_MAX`-scale).
+const MAX_IAT_NAME_BYTES: usize = 256;
 
 #[cfg(target_pointer_width = "32")]
 const ORDINAL_FLAG: usize = 0x8000_0000;
@@ -176,21 +178,17 @@ fn read_remote_wide_cstr(ptr: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-unsafe fn read_cstr_at(base: usize, rva: u32) -> Option<String> {
+/// Read a NUL-terminated IAT name at `base + rva` through the checked process reader.
+///
+/// The previous version walked a raw pointer byte by byte, so a malformed IAT entry produced an
+/// unvalidated read instead of a rejected one. Bounds, page validity and termination are now the same
+/// checks every other process read uses.
+fn read_cstr_at(base: usize, rva: u32) -> Option<String> {
     if rva == 0 {
         return None;
     }
-    let ptr = (base + rva as usize) as *const u8;
-    let mut bytes = Vec::with_capacity(64);
-    for i in 0..256 {
-        // SAFETY: Caller verified `rva` lies within a loaded PE module image.
-        let b = unsafe { *ptr.add(i) };
-        if b == 0 {
-            break;
-        }
-        bytes.push(b);
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let addr = base.checked_add(rva as usize)?;
+    crate::win32_hook_util::read_remote_cstr(addr, MAX_IAT_NAME_BYTES)
 }
 
 fn is_debug_import_dll(name: &str) -> bool {

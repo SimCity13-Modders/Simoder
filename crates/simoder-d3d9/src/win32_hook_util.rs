@@ -177,34 +177,31 @@ pub(crate) fn read_struct<T: Copy>(addr: usize) -> Option<T> {
 }
 
 /// Safely read a bounded NUL-terminated ANSI/UTF-8 C string from `addr` via `ReadProcessMemory`.
-#[cfg(target_arch = "x86")]
+///
+/// Reads the whole window in one call and truncates at the first NUL, instead of issuing one
+/// `ReadProcessMemory` per byte the way the previous implementation did.
 pub(crate) fn read_remote_cstr(addr: usize, max_bytes: usize) -> Option<String> {
     if addr < MIN_VALID_USER_ADDRESS as usize || max_bytes == 0 {
         return None;
     }
-    let mut buf = Vec::with_capacity(128);
-    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle.
-    let proc_handle = unsafe { GetCurrentProcess() };
-    for offset in 0..max_bytes {
-        let mut byte = 0u8;
-        let mut read_len = 0usize;
-        // SAFETY: Reads one byte at a time from `addr + offset` via `ReadProcessMemory`.
-        let ok = unsafe {
-            ReadProcessMemory(
-                proc_handle,
-                addr.checked_add(offset)? as *const c_void,
-                (&mut byte as *mut u8) as *mut c_void,
-                1,
-                &mut read_len,
-            )
-        };
-        if ok == 0 || read_len != 1 {
-            return None;
-        }
-        if byte == 0 {
-            break;
-        }
-        buf.push(byte);
+    let mut buf = vec![0u8; max_bytes];
+    let mut read_len = 0usize;
+    // SAFETY: `buf` has `max_bytes` writable bytes and `ReadProcessMemory` writes at most that many;
+    // `GetCurrentProcess()` is a pseudo-handle and needs no cleanup.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const c_void,
+            buf.as_mut_ptr() as *mut c_void,
+            max_bytes,
+            &mut read_len,
+        )
+    };
+    if read_len == 0 {
+        return None;
+    }
+    if !crate::win32_cstr::terminate_cstr(&mut buf, read_len, ok != 0) {
+        return None;
     }
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
