@@ -18,6 +18,7 @@ use simoder_scripting::engine_events::{
 };
 use simoder_scripting::localization::{
     ModLocalizationCatalog, ModLocalizationConfig, ResolvedText, StagedLocaleFile,
+    missing_translation_marker,
 };
 
 use super::{ModsActionBackend, ReloadDraftSlot, UiStateHost};
@@ -450,8 +451,8 @@ pub(super) fn load_mod_catalog(
     let config = ModLocalizationConfig {
         mod_id: mod_id.to_string(),
         game_locale: game_locale.to_string(),
-        author_fallbacks: Vec::new(),
-        mod_default: "en".to_string(),
+        default_fallback: simoder_mods::read_localization_fallback(mod_dir)
+            .unwrap_or_else(|| simoder_formats::DEFAULT_LOCALE_TAG.to_string()),
     };
     ModLocalizationCatalog::load(&config, &staged, 1).map_err(|e| e.to_string())
 }
@@ -1094,7 +1095,7 @@ fn install_i18n_bindings(
                 let loc = rt_res.get_ui_observation().locale;
                 let mut guard = catalogs.lock();
                 let Some((dir, cached_loc, cat)) = guard.get_mut(&mod_id) else {
-                    return Ok(key);
+                    return Ok(missing_translation_marker(&key));
                 };
                 if *cached_loc != loc
                     && let Ok(updated) = load_mod_catalog(&mod_id, dir, &loc)
@@ -1104,7 +1105,9 @@ fn install_i18n_bindings(
                 }
                 Ok(match cat.resolve(&key) {
                     ResolvedText::Found { text, .. } => text.to_string(),
-                    ResolvedText::MissingDiagnostic(_) => key,
+                    ResolvedText::MissingDiagnostic(missing) => {
+                        missing_translation_marker(&missing)
+                    }
                 })
             })
             .map_err(|e| e.to_string())?,

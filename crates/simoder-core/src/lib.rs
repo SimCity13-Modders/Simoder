@@ -5,6 +5,7 @@
 
 pub mod binary_resolver;
 pub mod hash;
+pub mod locale;
 pub mod logging;
 pub mod redaction;
 pub mod runtime_table;
@@ -13,7 +14,8 @@ pub mod signature;
 pub use dbpf::ResourceId;
 pub use dbpf::ResourceId as Tgi;
 pub use {
-    binary_resolver::*, hash::*, logging::*, redaction::*, runtime_table::*, signature::*,
+    binary_resolver::*, hash::*, locale::*, logging::*, redaction::*, runtime_table::*,
+    signature::*,
 };
 pub use hex;
 pub use sha2::{Digest, Sha256};

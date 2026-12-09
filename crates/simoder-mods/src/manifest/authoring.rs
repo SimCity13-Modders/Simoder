@@ -54,7 +54,6 @@ struct AuthoringManifestDto {
     dev_ui: Option<DevUiDto>,
     #[serde(default)]
     native: Option<NativeDto>,
-    #[allow(dead_code)]
     #[serde(default)]
     localization: Option<LocalizationDto>,
 }
@@ -112,14 +111,12 @@ impl AuthoringManifestDto {
     }
 }
 
-#[allow(dead_code)]
+/// `[localization]` block: the locale whose dictionary serves keys the player's language lacks.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LocalizationDto {
     #[serde(default)]
-    default: Option<String>,
-    #[serde(default)]
-    fallbacks: Vec<String>,
+    default_fallback: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +294,7 @@ pub(super) fn parse(
         )));
     }
     dto.validate_tooling_metadata()?;
+    let localization = resolve_localization(directory, dto.localization)?;
 
     let manifest = dto.metadata.into_manifest(allow_reserved_base)?;
     let catalog = build_symbol_catalog(dto.symbols)?;
@@ -330,6 +328,7 @@ pub(super) fn parse(
     Ok(ModDefinition {
         directory: directory.to_path_buf(),
         manifest,
+        localization,
         payload: ModPayload::Authoring(Box::new(AuthoringModData {
             patches,
             new_assets,
@@ -342,8 +341,64 @@ pub(super) fn parse(
     })
 }
 
-fn resolve_scripts(directory: &Path, dto: ScriptsDto) -> Result<ScriptModConfig, ModError> {
-    check_bounded_non_empty(&dto.language, "scripts.language", config::MAX_FIELD_LEN)?;
+/// Resolve and validate the optional `[localization]` block against the mod's `locs/` directory.
+///
+/// A declared fallback must be servable by a dictionary file (exact tag or its primary language).
+/// A fallback with no file is a broken manifest rather than a preference: every key of that mod would
+/// render the `MISSING_TRANSLATION` marker, and the author would only find out in game.
+fn resolve_localization(
+    directory: &Path,
+    dto: Option<LocalizationDto>,
+) -> Result<Option<ModLocalization>, ModError> {
+    let Some(dto) = dto else {
+        return Ok(None);
+    };
+    let Some(default_fallback) = dto.default_fallback else {
+        return Err(ModError::ManifestValidation(
+            "'[localization]' must declare 'defaultFallback'".into(),
+        ));
+    };
+    if !simoder_core::is_valid_locale_tag(&default_fallback) {
+        return Err(ModError::ManifestValidation(format!(
+            "'[localization]' defaultFallback '{default_fallback}' is not a BCP-47 locale tag"
+        )));
+    }
+    if !localization_file_exists(directory, &default_fallback)? {
+        return Err(ModError::ManifestValidation(format!(
+            "'[localization]' defaultFallback '{default_fallback}' has no dictionary in 'locs/' \
+             (expected locs/{default_fallback}.toon, or a file named for its primary language)"
+        )));
+    }
+    Ok(Some(ModLocalization { default_fallback }))
+}
+
+/// Report whether `locs/` holds a dictionary for `locale`, either by exact tag or primary language.
+fn localization_file_exists(directory: &Path, locale: &str) -> Result<bool, ModError> {
+    let locs_dir = directory.join("locs");
+    if !locs_dir.is_dir() {
+        return Ok(false);
+    }
+    let primary = simoder_core::primary_language(locale);
+    for entry in std::fs::read_dir(&locs_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toon") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem.eq_ignore_ascii_case(locale)
+            || primary
+                .as_deref()
+                .is_some_and(|tag| stem.eq_ignore_ascii_case(tag))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn resolve_scripts(directory: &Path, dto: ScriptsDto) -> Result<ScriptModConfig, ModError> {    check_bounded_non_empty(&dto.language, "scripts.language", config::MAX_FIELD_LEN)?;
     let language = dto.language.trim().to_ascii_lowercase();
     if !matches!(language.as_str(), "luau" | "js" | "typescript") {
         return Err(ModError::ManifestValidation(format!(

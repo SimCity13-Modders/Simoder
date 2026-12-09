@@ -22,7 +22,7 @@ use simoder_scripting::{
     PropCommandAction, PropHostAccess, ResolvedText, ScriptError, ScriptOverrideEntry,
     ScriptPatchCommand, ScriptScheduler, SimulationClockSample, StagedLocaleFile, UiClientEvent,
     UiCommand, VmGeneration, decode_mod_locale_resource, export_mod_locale_resource,
-    reduce_script_patches,
+    missing_translation_marker, reduce_script_patches,
 };
 
 use common::{MockPropHost, RecordingTickSink, js_def, luau_def, mod_id, sample_tgi};
@@ -561,7 +561,11 @@ fn bridge_city_state_ecogame_cache_and_ui_protocol() {
 
 #[test]
 fn locale_fallback_chain_does_not_guess_unconfigured_variants() {
-    let mut chain = LocaleFallbackChain::new("en-US", &["en-GB"], "pl-PL");
+    let mut chain = LocaleFallbackChain::new("en-US", "pl-PL");
+    chain.insert_dictionary(
+        "en".to_string(),
+        HashMap::from([("road.title".into(), "Road".into())]),
+    );
     chain.insert_dictionary(
         "en-GB".to_string(),
         HashMap::from([("road.title".into(), "Avenue".into())]),
@@ -571,13 +575,18 @@ fn locale_fallback_chain_does_not_guess_unconfigured_variants() {
         HashMap::from([("road.only_pl".into(), "Droga".into())]),
     );
 
+    let order: Vec<&str> = chain.order().iter().map(String::as_str).collect();
+    assert_eq!(order, ["en-US", "en", "pl-PL", "pl"]);
+
+    // Step 2 serves the game locale through its primary language, never through an undeclared variant.
     assert_eq!(
         chain.resolve("road.title"),
         ResolvedText::Found {
-            locale: "en-GB",
-            text: "Avenue"
+            locale: "en",
+            text: "Road"
         }
     );
+    // Step 3 serves keys the game locale does not define.
     assert_eq!(
         chain.resolve("road.only_pl"),
         ResolvedText::Found {
@@ -589,15 +598,18 @@ fn locale_fallback_chain_does_not_guess_unconfigured_variants() {
         chain.resolve("missing.key"),
         ResolvedText::MissingDiagnostic("missing.key".into())
     );
+    assert_eq!(
+        missing_translation_marker("missing.key"),
+        "MISSING_TRANSLATION: missing.key"
+    );
 }
 
 #[test]
-fn localization_validates_duplicates_cycles_atomic_reload_and_0x0a98eaf0_export() {
+fn localization_validates_tags_atomic_reload_and_0x0a98eaf0_export() {
     let cfg = ModLocalizationConfig {
         mod_id: "author.loc".into(),
         game_locale: "de-DE".into(),
-        author_fallbacks: vec!["en-GB".into()],
-        mod_default: "pl-PL".into(),
+        default_fallback: "pl-PL".into(),
     };
     let mut catalog = ModLocalizationCatalog::load(
         &cfg,
@@ -616,13 +628,13 @@ fn localization_validates_duplicates_cycles_atomic_reload_and_0x0a98eaf0_export(
         1,
     )
     .unwrap();
+    // `en-GB` is staged but not declared, so it must not serve `only.gb`: only the declared fallback
+    // is consulted after the game locale and its primary language.
     assert_eq!(
         catalog.resolve("only.gb"),
-        ResolvedText::Found {
-            locale: "en-GB",
-            text: "Colour"
-        }
+        ResolvedText::MissingDiagnostic("only.gb".into())
     );
+    // The declared fallback serves keys the game locale does not define.
     assert_eq!(
         catalog.resolve("menu.default"),
         ResolvedText::Found {
@@ -643,18 +655,18 @@ fn localization_validates_duplicates_cycles_atomic_reload_and_0x0a98eaf0_export(
     assert!(matches!(bad_reload, Err(ScriptError::LocalizationError(_))));
     assert_eq!(catalog.generation(), 1);
     assert_eq!(
-        catalog.resolve("only.gb"),
+        catalog.resolve("menu.default"),
         ResolvedText::Found {
-            locale: "en-GB",
-            text: "Colour"
+            locale: "pl-PL",
+            text: "Domyslny"
         }
     );
 
+    // A tag that is not BCP-47 fails validation before any dictionary is read.
     let bad_cfg = ModLocalizationConfig {
         mod_id: "author.loc".into(),
         game_locale: "en-US".into(),
-        author_fallbacks: vec!["pl-PL".into()],
-        mod_default: "pl-PL".into(),
+        default_fallback: "not a tag".into(),
     };
     assert!(matches!(
         bad_cfg.validate(),

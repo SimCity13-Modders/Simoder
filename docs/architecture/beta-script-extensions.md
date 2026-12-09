@@ -24,7 +24,7 @@ Method names below specify requested functionality, not shipped declarations.
 | H-006 | A failed override fails the invocation; never automatically execute the original as fallback. Existing DEV/REGULAR fault policy remains. |
 | H-007 | Ordinary PostHook runs only after success. Error/finally handling has a separate contract and cannot silently hide failure through a normal PostHook. |
 | H-008 | DelayedCalls supports real time by default and simulation time stopped by simulation pause. Deliver through the scheduler, allow cancellation and retire pending calls with their mod generation. |
-| H-009 | Localization fallback is exact game locale, author-declared fallback, then mod default. Resolve missing keys the same way; finally display the key and emit diagnostics. No automatic variant guessing. |
+| H-009 | Localization fallback is the exact game locale, its primary language, the mod's `defaultFallback`, then that fallback's primary language. Resolve missing keys the same way; finally display `MISSING_TRANSLATION: <key>` and emit diagnostics. No regional variant guessing. |
 | H-010 | Guaranteed Beta targets are functions reachable through named objects/modules. Private local functions hidden inside closures are excluded. |
 | H-011 | RegisterHook creates a public namespaced event with an argument/result contract. Its owner emits by default; other mods may subscribe under their own permissions. Retire generation-owned registrations/subscriptions. |
 | H-012 | Function hooks are synchronous, bounded and cannot await. They may schedule later work, which cannot change an already completed invocation. Asynchronous notifications have a separate contract. |

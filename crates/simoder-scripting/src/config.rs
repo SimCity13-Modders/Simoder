@@ -96,9 +96,6 @@ pub const MAX_LOCALE_FILE_BYTES: usize = 512 * 1024;
 /// Maximum key-value entries (`8192`) accepted within a single mod translation dictionary.
 pub const MAX_LOCALE_ENTRIES_PER_FILE: usize = 8_192;
 
-/// Maximum explicit fallback chain length (`16`) evaluated during localization lookup.
-pub const MAX_LOCALE_FALLBACK_DEPTH: usize = 16;
-
 /// Maximum translation dictionary files (`32`) mounted per mod localization catalog.
 pub const MAX_LOCALE_FILES_PER_MOD: usize = 32;
 

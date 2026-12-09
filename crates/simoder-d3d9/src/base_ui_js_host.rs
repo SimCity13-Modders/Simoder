@@ -145,8 +145,8 @@ fn load_base_localization(
     let config = ModLocalizationConfig {
         mod_id: "simoder.base".to_string(),
         game_locale: game_locale.to_string(),
-        author_fallbacks: Vec::new(),
-        mod_default: "en".to_string(),
+        default_fallback: simoder_mods::read_localization_fallback(base_dir)
+            .unwrap_or_else(|| simoder_formats::DEFAULT_LOCALE_TAG.to_string()),
     };
     ModLocalizationCatalog::load(&config, &staged, 1).map_err(|e| e.to_string())
 }

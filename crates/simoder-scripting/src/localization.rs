@@ -1,19 +1,31 @@
-//! Bounded mod localization dictionaries, explicit author fallback chains, atomic reload, and `0x0A98EAF0` integration.
+//! Bounded mod localization dictionaries, the explicit `H-009` fallback chain, atomic reload, and `0x0A98EAF0` integration.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use oxilangtag::LanguageTag;
 use serde::Deserialize;
 use simoder_formats::{
     LocaleItem, ToonValue, mod_locale_table_id, parse_locale_items, parse_toon,
     serialize_locale_items,
 };
 
+pub use simoder_core::is_valid_locale_tag;
+
 use crate::config::{
-    MAX_LOCALE_ENTRIES_PER_FILE, MAX_LOCALE_FALLBACK_DEPTH, MAX_LOCALE_FILES_PER_MOD,
-    MAX_LOCALE_FILE_BYTES, VANILLA_LOCALE_TABLE_IDS,
+    MAX_LOCALE_ENTRIES_PER_FILE, MAX_LOCALE_FILES_PER_MOD, MAX_LOCALE_FILE_BYTES,
+    VANILLA_LOCALE_TABLE_IDS,
 };
 use crate::types::{ScriptError, normalize_contained_posix_path};
+
+/// Prefix of the player-visible marker rendered when no dictionary in the chain defines a key.
+///
+/// Stable and greppable on purpose: the marker is diagnostic output a player can report verbatim, the
+/// same convention `PAYDAY 2` uses for a missing `localization.txt` entry.
+pub const MISSING_TRANSLATION_PREFIX: &str = "MISSING_TRANSLATION: ";
+
+/// Render the marker displayed in place of a key that no dictionary in the chain defines.
+pub fn missing_translation_marker(key: &str) -> String {
+    format!("{MISSING_TRANSLATION_PREFIX}{key}")
+}
 
 /// Outcome of resolving a localization key along the explicit Beta fallback chain (H-009).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +41,8 @@ pub enum ResolvedText<'a> {
     MissingDiagnostic(String),
 }
 
-/// Explicit dictionary lookup implementing `game locale -> author fallbacks -> mod default -> key`.
+/// Explicit dictionary lookup implementing the `H-009` chain:
+/// `game locale -> primary(game locale) -> mod defaultFallback -> primary(defaultFallback)`.
 #[derive(Debug, Default, Clone)]
 pub struct LocaleFallbackChain {
     dictionaries: HashMap<String, HashMap<String, String>>,
@@ -37,27 +50,22 @@ pub struct LocaleFallbackChain {
 }
 
 impl LocaleFallbackChain {
-    /// Build a deterministic lookup chain with explicit ordered locale tags:
-    /// `game_locale -> primary_language(game_locale) -> author_fallbacks -> mod_default`.
-    /// Never guesses unrelated regional variants (e.g. `en-US` never guesses `en-GB`).
-    pub fn new(game_locale: &str, author_fallbacks: &[&str], mod_default: &str) -> Self {
-        let mut fallback_order = Vec::new();
-        let primary_lang = LanguageTag::parse(game_locale)
-            .ok()
-            .map(|tag| tag.primary_language().to_ascii_lowercase());
-        for tag in std::iter::once(game_locale)
-            .chain(primary_lang.as_deref())
-            .chain(author_fallbacks.iter().copied())
-            .chain(std::iter::once(mod_default))
-        {
-            if !tag.is_empty() && !fallback_order.iter().any(|seen: &String| seen.eq_ignore_ascii_case(tag)) {
-                fallback_order.push(tag.to_string());
-            }
-        }
+    /// Build a deterministic lookup chain from the exact game locale and the mod's declared fallback.
+    ///
+    /// Each stage is followed by its primary language (`pl-PL` then `pl`), which is a language
+    /// reduction, not regional variant guessing: `en-US` still never implies `en-GB` (Beta rule H-009).
+    /// The rule itself lives in [`simoder_core::locale_fallback_chain`] so manifest validation and the
+    /// VM cannot disagree; duplicates drop case-insensitively.
+    pub fn new(game_locale: &str, default_fallback: &str) -> Self {
         Self {
             dictionaries: HashMap::new(),
-            fallback_order,
+            fallback_order: simoder_core::locale_fallback_chain(game_locale, default_fallback),
         }
+    }
+
+    /// Locale tags in lookup order, for diagnostics and log lines.
+    pub fn order(&self) -> &[String] {
+        &self.fallback_order
     }
 
     /// Insert a bounded key-value translation dictionary for one exact `locale` tag.
@@ -128,11 +136,6 @@ pub fn interpolate_template(template: &str, params: &HashMap<String, String>) ->
 struct BoundedLocaleMapDto(
     #[serde(with = "serde_with::rust::maps_duplicate_key_is_error")] BTreeMap<String, String>,
 );
-
-/// Authoritative RFC 5646 / BCP-47 locale identifier validation via [`oxilangtag::LanguageTag`].
-pub fn is_valid_locale_tag(tag: &str) -> bool {
-    (2..=35).contains(&tag.len()) && LanguageTag::parse(tag).is_ok()
-}
 
 /// Validate a normalized POSIX translation file path under `"locales/"` or `"locs/"`.
 pub fn validate_locale_file_path(relative: &str) -> Result<(), ScriptError> {
@@ -248,52 +251,39 @@ pub fn parse_bounded_locale_json(raw: &[u8]) -> Result<BTreeMap<String, String>,
     Ok(entries)
 }
 
-/// Configuration specifying one mod's explicit locale chain (`game_locale -> author_fallbacks -> mod_default`).
+/// Configuration specifying one mod's locale chain (`game locale -> primary -> defaultFallback -> primary`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModLocalizationConfig {
     /// Verified mod identifier used to namespace keys cleanly.
     pub mod_id: String,
     /// Exact game locale tag requested for lookup.
     pub game_locale: String,
-    /// Author-declared fallback locale tags without duplicates or cycles.
-    pub author_fallbacks: Vec<String>,
-    /// Mandatory final mod default locale tag.
-    pub mod_default: String,
+    /// Mod's declared fallback locale, used when the game locale has no dictionary of its own.
+    ///
+    /// Absent manifests inherit the loader's `config.toon defaultLocale`, so this is always concrete by
+    /// the time a catalog is built.
+    pub default_fallback: String,
 }
 
 impl ModLocalizationConfig {
-    /// Validate locale identifiers, bounded fallback depth, and explicit acyclic fallback graph.
+    /// Validate the mod identifier and both locale tags.
     pub fn validate(&self) -> Result<(), ScriptError> {
         if self.mod_id.is_empty() {
             return Err(ScriptError::LocalizationError(
                 "localization mod_id must not be empty".into(),
             ));
         }
-        if !is_valid_locale_tag(&self.game_locale) || !is_valid_locale_tag(&self.mod_default) {
+        if !is_valid_locale_tag(&self.game_locale) {
             return Err(ScriptError::LocalizationError(format!(
-                "invalid game ('{}') or mod default ('{}') locale tag",
-                self.game_locale, self.mod_default
+                "invalid game locale tag '{}'",
+                self.game_locale
             )));
         }
-        if self.author_fallbacks.len() > MAX_LOCALE_FALLBACK_DEPTH {
+        if !is_valid_locale_tag(&self.default_fallback) {
             return Err(ScriptError::LocalizationError(format!(
-                "author fallback chain length {} exceeds max {}",
-                self.author_fallbacks.len(),
-                MAX_LOCALE_FALLBACK_DEPTH
+                "invalid defaultFallback locale tag '{}'",
+                self.default_fallback
             )));
-        }
-        let mut seen = BTreeSet::new();
-        for tag in &self.author_fallbacks {
-            if !is_valid_locale_tag(tag) {
-                return Err(ScriptError::LocalizationError(format!(
-                    "invalid fallback locale tag '{tag}'"
-                )));
-            }
-            if tag == &self.mod_default || !seen.insert(tag.clone()) {
-                return Err(ScriptError::LocalizationError(format!(
-                    "cyclic or duplicate locale fallback tag '{tag}'"
-                )));
-            }
         }
         Ok(())
     }
@@ -335,9 +325,7 @@ impl ModLocalizationCatalog {
             )));
         }
 
-        let fallback_refs: Vec<&str> = config.author_fallbacks.iter().map(String::as_str).collect();
-        let mut chain =
-            LocaleFallbackChain::new(&config.game_locale, &fallback_refs, &config.mod_default);
+        let mut chain = LocaleFallbackChain::new(&config.game_locale, &config.default_fallback);
         let mut seen_locales = BTreeSet::new();
 
         for file in files {

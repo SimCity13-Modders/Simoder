@@ -135,6 +135,7 @@ pub(super) fn parse(directory: &Path, raw_toml: &str) -> Result<ModDefinition, M
     Ok(ModDefinition {
         directory: directory.to_path_buf(),
         manifest,
+        localization: None,
         payload: ModPayload::RawResources(RawResourcesModData {
             resources,
             required_capabilities: capabilities,

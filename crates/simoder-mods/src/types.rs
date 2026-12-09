@@ -610,6 +610,13 @@ pub enum ModPayload {
     RawResources(RawResourcesModData),
 }
 
+/// Validated `[localization]` block declaring the mod's fallback dictionary locale (`H-009`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModLocalization {
+    /// Locale tag consulted when the player's game locale has no dictionary of its own.
+    pub default_fallback: String,
+}
+
 /// Complete validated in-memory representation of a single mod loaded from `mod.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModDefinition {
@@ -617,11 +624,18 @@ pub struct ModDefinition {
     pub directory: PathBuf,
     /// Validated `[metadata]` block.
     pub manifest: ModManifest,
+    /// Validated `[localization]` block, absent when the mod does not declare one.
+    pub localization: Option<ModLocalization>,
     /// Discriminated Schema 2 or Schema 3 payload data.
     pub payload: ModPayload,
 }
 
 impl ModDefinition {
+    /// Borrow the declared `[localization]` fallback, if the mod ships one.
+    pub const fn localization(&self) -> Option<&ModLocalization> {
+        self.localization.as_ref()
+    }
+
     /// Return the Schema 2 authoring payload when this mod uses `simoder.authoring`.
     pub fn authoring(&self) -> Option<&AuthoringModData> {
         match &self.payload {

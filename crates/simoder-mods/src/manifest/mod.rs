@@ -156,6 +156,39 @@ pub(super) fn check_bounded(value: &str, field: &str, max_len: usize) -> Result<
     Ok(())
 }
 
+/// Read the declared `[localization] defaultFallback` for `directory` without validating the manifest.
+///
+/// The runtime rebuilds a mod's translation catalog on every locale change, so this deliberately parses
+/// only the localization block: full [`load_mod_definition`] validation would re-hash every asset for one
+/// string. A `None` result means "no usable declaration", and the caller applies the loader default;
+/// [`load_mod_definition`] stays authoritative and rejects an unreachable fallback at load time.
+pub fn read_localization_fallback(directory: &Path) -> Option<String> {
+    let manifest_path = directory.join("mod.toml");
+    let metadata = fs::metadata(&manifest_path).ok()?;
+    if metadata.len() > config::MAX_MANIFEST_BYTES as u64 {
+        return None;
+    }
+    let raw = fs::read_to_string(&manifest_path).ok()?;
+    let probe: LocalizationProbe = toml::from_str(&raw).ok()?;
+    let tag = probe.localization?.default_fallback?;
+    simoder_core::is_valid_locale_tag(&tag).then_some(tag)
+}
+
+/// Projection that reads only the `[localization]` block of `mod.toml`.
+#[derive(Deserialize)]
+struct LocalizationProbe {
+    #[serde(default)]
+    localization: Option<LocalizationProbeBlock>,
+}
+
+/// `[localization]` block as read by [`read_localization_fallback`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalizationProbeBlock {
+    #[serde(default)]
+    default_fallback: Option<String>,
+}
+
 /// Load and strictly validate a mod directory's `mod.toml` (Schema 2 authoring or Schema 3 raw-resources).
 ///
 /// Rejects retired manifest coexistence (`mod.toon`, `project.toml`), reserved `simoder.base` IDs,

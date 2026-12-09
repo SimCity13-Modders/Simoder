@@ -713,3 +713,64 @@ fn raw_asset_kind_rejects_recognized_containers_and_accepts_opaque_bytes() {
         "an empty raw payload stays rejected"
     );
 }
+
+/// `[localization]` declares the fallback dictionary; a declared fallback must be servable by `locs/`.
+#[test]
+fn localization_block_requires_valid_and_reachable_default_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mod_dir = dir.path().join("loc_mod");
+    fs::create_dir_all(mod_dir.join("locs")).unwrap();
+    fs::write(mod_dir.join("locs/en.toon"), "title: Road\n").unwrap();
+
+    const ROOT: &str = "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"dawid.loc-mod\"\nname = \"Loc\"\nversion = \"1.0.0\"\n\n\
+         [localization]\ndefaultFallback = \"en-US\"\n\n\
+         [[patches]]\ntarget = \"00B1B104:61EFC000:719436BD\"\n\
+         [[patches.properties]]\nid = \"0x09AE19D7\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n";
+
+    // `en-US` is served by `locs/en.toon` through the primary-language rule.
+    fs::write(mod_dir.join("mod.toml"), ROOT).unwrap();
+    let def = load_mod_definition(&mod_dir).expect("primary-language dictionary must satisfy en-US");
+    assert_eq!(
+        def.localization().map(|l| l.default_fallback.as_str()),
+        Some("en-US")
+    );
+    // The cheap runtime reader used on every locale change sees the same declaration.
+    assert_eq!(
+        simoder_mods::read_localization_fallback(&mod_dir).as_deref(),
+        Some("en-US")
+    );
+
+    // Without the block there is no constraint and no localization metadata.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        ROOT.replace("[localization]\ndefaultFallback = \"en-US\"\n\n", ""),
+    )
+    .unwrap();
+    assert!(load_mod_definition(&mod_dir).unwrap().localization().is_none());
+
+    // A declared fallback with no dictionary is a manifest error, not a silent marker at runtime.
+    fs::write(mod_dir.join("mod.toml"), ROOT.replace("en-US", "de-DE")).unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+
+    // A malformed tag is rejected before the file check.
+    fs::write(mod_dir.join("mod.toml"), ROOT.replace("en-US", "pl_PL")).unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+
+    // Declaring the block without `defaultFallback` is rejected rather than defaulted silently.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        ROOT.replace("defaultFallback = \"en-US\"\n", ""),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+}
