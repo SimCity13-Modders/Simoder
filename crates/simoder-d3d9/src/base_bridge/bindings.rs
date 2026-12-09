@@ -207,6 +207,47 @@ fn install_engine_bindings(
     host.set("engine", engine).map_err(|e| e.to_string())
 }
 
+/// Record a region-environment selection change in the shared diagnostic log.
+///
+/// Selection is the only input that switches native seams between the stock `2048 m` path and a
+/// custom profile, so it must be auditable from `simoder/logs` alone; without this line an
+/// activation is invisible unless the selecting mod happens to log on its own channel.
+#[cfg(all(windows, not(test)))]
+fn log_region_selection(message: &str) {
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region_engine",
+        message,
+    );
+}
+
+/// Record a region-environment selection change in the shared diagnostic log.
+#[cfg(any(not(windows), test))]
+fn log_region_selection(_message: &str) {}
+
+/// Registry owner key for one engine capability (`"__base"` for Base, the mod id otherwise).
+///
+/// The region registry keys profiles by owner string, so capability identity and registry
+/// ownership must use the same mapping for selection checks to be meaningful.
+fn region_owner_key(owner: &EngineOwner) -> &str {
+    match owner {
+        EngineOwner::Base => crate::hooks::BASE_OWNER_ID,
+        EngineOwner::Mod(mod_id, _) => mod_id.as_str(),
+    }
+}
+
+/// Whether `owner` may select `environment_id`: Base may select any, a mod only what it owns.
+fn owns_region_environment(owner: &EngineOwner, environment_id: u64) -> bool {
+    if matches!(owner, EngineOwner::Base) {
+        return true;
+    }
+    crate::region_engine::global_region_registry()
+        .owner_profiles(region_owner_key(owner))
+        .iter()
+        .any(|(registered_id, _)| *registered_id == environment_id)
+}
+
 /// Create a frozen engine capability bound to one owner and a host availability check.
 pub(super) fn build_engine_api(
     lua: &Lua,
@@ -290,10 +331,7 @@ pub(super) fn build_engine_api(
                     // above and the caller's `onEnable` sees the same `true` a live host returns.
                     return Ok(true);
                 }
-                let owner_key = match &region_owner {
-                    EngineOwner::Base => "__base",
-                    EngineOwner::Mod(mod_id, _) => mod_id.as_str(),
-                };
+                let owner_key = region_owner_key(&region_owner);
                 crate::region_engine::global_region_registry()
                     .register_profile(owner_key, env_id, profile)
                     .map_err(mlua::Error::runtime)?;
@@ -306,17 +344,29 @@ pub(super) fn build_engine_api(
     engine.set(
         "activateRegionEnvironment",
         lua.create_function(move |lua, env_id: u64| {
-            if !allow_external_effects
-                || act_owner != EngineOwner::Base
-                || draft_for_activate.lock().is_some()
-            {
+            if !allow_external_effects {
                 return Err(mlua::Error::runtime(
-                    "only live Simoder-Base may activate global region environments",
+                    "staging host cannot activate region environments",
                 ));
+            }
+            if draft_for_activate.lock().is_some() {
+                return Err(mlua::Error::runtime(
+                    "region environment selection is frozen during a reload draft",
+                ));
+            }
+            if !owns_region_environment(&act_owner, env_id) {
+                return Err(mlua::Error::runtime(format!(
+                    "only the owner of region environment {env_id} or live Simoder-Base may activate it",
+                )));
             }
             let profile = crate::region_engine::global_region_registry()
                 .activate_environment(env_id)
                 .ok_or_else(|| mlua::Error::runtime(format!("unknown region environment {env_id}")))?;
+            log_region_selection(&format!(
+                "Selected region environment {env_id} (side={} m, controlRt={} px); native seams use the custom path",
+                profile.side_meters(),
+                profile.control_rt_side(),
+            ));
             lua.to_value_with(&profile, SERDE_NIL_OPTIONS)
         })?,
     )?;
@@ -324,15 +374,26 @@ pub(super) fn build_engine_api(
     engine.set(
         "clearRegionEnvironment",
         lua.create_function(move |_, ()| {
-            if !allow_external_effects
-                || clr_owner != EngineOwner::Base
-                || reload_draft.lock().is_some()
-            {
+            if !allow_external_effects {
                 return Err(mlua::Error::runtime(
-                    "only live Simoder-Base may clear global region environments",
+                    "staging host cannot clear region environments",
+                ));
+            }
+            if reload_draft.lock().is_some() {
+                return Err(mlua::Error::runtime(
+                    "region environment selection is frozen during a reload draft",
+                ));
+            }
+            let active = crate::region_engine::global_region_registry().active_environment_id();
+            let allowed = active
+                .is_none_or(|environment_id| owns_region_environment(&clr_owner, environment_id));
+            if !allowed {
+                return Err(mlua::Error::runtime(
+                    "only the owner of the selected region environment or live Simoder-Base may clear it",
                 ));
             }
             crate::region_engine::global_region_registry().clear_active_environment();
+            log_region_selection("Cleared the region environment selection; the stock 2048 m fast path is restored");
             Ok(())
         })?,
     )?;
@@ -1092,6 +1153,9 @@ mod region_environment_tests {
     use super::*;
     use crate::base_bridge::ModReloadDraft;
 
+    /// Serializes tests that mutate the process-wide region registry selection.
+    static GLOBAL_REGION_STATE: Mutex<()> = Mutex::new(());
+
     /// Expose one `engine` capability bound to `owner` against a shared reload-draft slot.
     fn expose(
         lua: &Lua,
@@ -1188,9 +1252,77 @@ mod region_environment_tests {
         );
     }
 
+    /// A live owner may select only the region environments it registered itself.
+    #[test]
+    fn live_owner_selects_only_its_own_region_environment() {
+        let _guard = GLOBAL_REGION_STATE.lock();
+        const OWN_ENV: u64 = 4_000_000_000_000_201;
+        const FOREIGN_ENV: u64 = 4_000_000_000_000_202;
+        let lua = Lua::new();
+        let registry = Arc::new(EngineEventLuauRegistry::new());
+        registry.begin("test.owner", 1).unwrap();
+        registry.begin("test.foreign", 1).unwrap();
+        let drafts = Arc::new(Mutex::new(None));
+        expose(&lua, &registry, "own", EngineOwner::Mod("test.owner".into(), 1), true, drafts.clone());
+        expose(&lua, &registry, "other", EngineOwner::Mod("test.foreign".into(), 1), true, drafts.clone());
+        expose(&lua, &registry, "base", EngineOwner::Base, true, drafts);
+
+        lua.load(format!(r#"
+            assert(own.registerRegionEnvironment({OWN_ENV}, 4096, 256, 512, 512, 2048) == true)
+            assert(other.registerRegionEnvironment({FOREIGN_ENV}, 4096, 256, 512, 512, 2048) == true)
+        "#))
+        .exec()
+        .unwrap();
+        let global = crate::region_engine::global_region_registry();
+
+        // The owning mod selects its own environment.
+        lua.load(format!(
+            "local p = own.activateRegionEnvironment({OWN_ENV}); assert(p.sideMeters == 4096)"
+        ))
+        .exec()
+        .unwrap();
+        assert_eq!(global.active_environment_id(), Some(OWN_ENV));
+
+        // A foreign environment is rejected and the live selection is untouched.
+        let error = lua
+            .load(format!("own.activateRegionEnvironment({FOREIGN_ENV})"))
+            .exec()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("only the owner of region environment"),
+            "{error}"
+        );
+        assert_eq!(global.active_environment_id(), Some(OWN_ENV));
+
+        // Base may select anything, and only Base (or the owner) may clear that selection.
+        lua.load(format!(
+            "local p = base.activateRegionEnvironment({FOREIGN_ENV}); assert(p.sideMeters == 4096)"
+        ))
+        .exec()
+        .unwrap();
+        assert_eq!(global.active_environment_id(), Some(FOREIGN_ENV));
+        let error = lua.load("own.clearRegionEnvironment()").exec().unwrap_err();
+        assert!(
+            error.to_string().contains("only the owner of the selected region environment"),
+            "{error}"
+        );
+        assert_eq!(global.active_environment_id(), Some(FOREIGN_ENV));
+        lua.load("base.clearRegionEnvironment()").exec().unwrap();
+        assert_eq!(global.active_environment_id(), None);
+
+        // The owning mod clears its own selection again.
+        lua.load(format!("own.activateRegionEnvironment({OWN_ENV})")).exec().unwrap();
+        lua.load("own.clearRegionEnvironment()").exec().unwrap();
+        assert_eq!(global.active_environment_id(), None);
+
+        global.unregister_owner_profiles("test.owner");
+        global.unregister_owner_profiles("test.foreign");
+    }
+
     /// Staging validates profiles but never touches the process-wide registry.
     #[test]
     fn staging_validates_region_profiles_without_mutating_global_state() {
+        let _guard = GLOBAL_REGION_STATE.lock();
         // `environment_id` must stay exactly representable as a Luau number.
         const ENV_ID: u64 = 4_000_000_000_000_001;
         let lua = Lua::new();

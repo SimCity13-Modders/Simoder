@@ -26,6 +26,17 @@ mod concerns (`Simoder-OpenSCP`, `Simoder-Mod-Examples`).
   duplicate `environment_id` entries to the last value, and restores vanilla scalars when the
   active profile is pruned.
 
+### Selection contract
+
+`activateRegionEnvironment` and `clearRegionEnvironment` are owner-scoped: live `Simoder-Base` may
+select or clear any registered environment, while a mod may only select an environment it
+registered itself and may only clear a selection it owns. Both calls are refused inside a reload
+draft (publication is a transaction) and in a staging host.
+
+This keeps per-environment isolation meaningful — no mod can switch another mod's dimensions — and
+it supplies the actuator the runtime path needs: before this rule, selection was reachable only
+from `Simoder-Base`, and nothing selected an environment at all.
+
 ### Hot-reload publication
 
 `UiStateHost::publish_mod_reload` commits one Luau generation as a single transaction:

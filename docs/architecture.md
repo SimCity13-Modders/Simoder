@@ -16,6 +16,9 @@ the supported alpha presentation, qualification and remaining acceptance limits.
 The [region engine](architecture/region-engine.md) documents per-`environment`
 city dimension profiles, the installed `10.3.6.0` detours and operand patches, and
 the explicitly deferred `cZoningGrid` inner-consumer stage boundary.
+The [engine hook API](architecture/hook-api.md) documents the mod-facing
+`api.hooks` capability: hookable seam shapes, `pre`/`post`/`override` kinds,
+ownership, limits, lifecycle states, and the staging boundary.
 
 The [manager ownership integration proposal](architecture/manager-owner-integration-contract.md)
 and [immutable candidate contract](architecture/captured-candidate-contract.md)

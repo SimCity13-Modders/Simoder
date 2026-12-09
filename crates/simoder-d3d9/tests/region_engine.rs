@@ -1,10 +1,11 @@
 //! Integration tests for `simoder_d3d9::region_engine` (`MiamiCenter/Simoder#32`).
 
 use simoder_core::LoadedModuleView;
+use simoder_d3d9::{RegionSeam, ResolvedRegionSeams};
 use simoder_d3d9::region_engine::{
     COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, CityDimensionProfile,
-    MAX_PROFILES_PER_OWNER, RegionEnvironmentRegistry, RegionProfileError, RegionSeam,
-    ResolvedRegionSeams, ZONING_GRID_INNER_DISPATCH, ZoningGridManager,
+    MAX_PROFILES_PER_OWNER, RegionEnvironmentRegistry, RegionProfileError,
+    ZONING_GRID_INNER_DISPATCH, ZoningGridManager,
     copy_control_map_float32_ps30_bytes, global_region_registry, is_copy_control_map_shader,
     patch_control_map_renderscript,
     stubs::{

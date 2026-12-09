@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use super::seams::{RegionSeam, ResolvedRegionSeams};
+use crate::hooks::seams::{RegionSeam, ResolvedRegionSeams};
 use super::shader_ps30::{
     COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, is_copy_control_map_shader,
 };
@@ -621,6 +621,22 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         apply_hook(&mut installed, write_detour_jump(ps_cache_va, 5, ps_stub))?;
     }
 
+    // The guard is count-based: it catches an added or removed patch, and
+    // `hooks::tests::the_bootstrap_catalogue_matches_the_installed_batch` pins the list itself, so
+    // a substitution that keeps the count would need both to drift at once.
+    if installed != crate::hooks::PATCHED_SEAMS.len() {
+        return Err(format!(
+            "bootstrap seam catalogue out of sync: {} patches installed, {} listed",
+            installed,
+            crate::hooks::PATCHED_SEAMS.len()
+        ));
+    }
+    // One source of truth: the loader's own batch is recorded in the same registry mods use, so
+    // `api.hooks.list()` and the ownership rules see it. Bootstrap records are never detachable.
+    let _ = crate::hooks::global_hook_registry().register_bootstrap(crate::hooks::PATCHED_SEAMS);
+    // The registry is authoritative only once the batch is recorded; the mod-facing capability
+    // refuses hook operations until then.
+    crate::hooks::mark_bootstrap_ready();
     let _ = RESOLVED_SEAMS.set(seams);
     HOOKS_INSTALLED.store(true, Ordering::Release);
     Ok(RegionEngineHooks {

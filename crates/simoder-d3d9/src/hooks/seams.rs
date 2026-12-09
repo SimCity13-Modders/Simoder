@@ -83,6 +83,28 @@ pub enum RegionSeam {
 }
 
 impl RegionSeam {
+    /// Whether this seam is a procedure entry, the only shape a `Pre`/`Post` hook can wrap.
+    ///
+    /// A detour needs a call boundary to return to. Call-site seams (`CreatePixelShaderCache`,
+    /// `ZoningGameInitCall`), immediate-operand seams and data seams are patched internally
+    /// because they carry dimension scalars; a mod changes those through a region profile instead
+    /// of a hook, so they are deliberately not hookable.
+    pub const fn is_procedure_entry(self) -> bool {
+        matches!(
+            self,
+            Self::UpdatePhysicsMap
+                | Self::TerrainScaleSetter
+                | Self::TerrainMaxScaleSetter
+                | Self::ZoningGridRemoveParcel
+                | Self::ZoningGridPointQuery
+                | Self::ZoningGridInit
+                | Self::ZoningGridShutdown
+                | Self::ZoningGridPolyQuery
+                | Self::ZoningGridAddOrUpdateParcel
+                | Self::ZoningGridParcelQuery
+        )
+    }
+
     /// Expected `SimCity.exe 10.3.6.0` `(rva, expected_prefix)` pair.
     pub const fn retail_spec(self) -> (u32, &'static [u8]) {
         match self {
@@ -121,6 +143,30 @@ impl RegionSeam {
         }
     }
 }
+
+/// Seams the loader installs as one build-qualified bootstrap batch.
+///
+/// This is the single list both sides read: `region_engine::hooks` asserts that the number of
+/// patches it installed matches this length (fail-closed on drift) and records the batch in the
+/// hook registry, so `api.hooks.list()` reports the loader's own patches instead of hiding them.
+/// A listed seam may be an operand or call-site patch, which is why it is not necessarily
+/// [`RegionSeam::is_procedure_entry`] and why a mod cannot request it.
+pub const PATCHED_SEAMS: &[RegionSeam] = &[
+    RegionSeam::ZoningGridInit,
+    RegionSeam::ZoningGridShutdown,
+    RegionSeam::TerrainScaleSetter,
+    RegionSeam::TerrainMaxScaleSetter,
+    RegionSeam::StampHalf,
+    RegionSeam::ControlExtentX,
+    RegionSeam::ControlExtentY,
+    RegionSeam::FlatteningSlot730,
+    RegionSeam::CameraConstrainTarget,
+    RegionSeam::EcoGameGrid,
+    RegionSeam::TerrainPhysicsFace,
+    RegionSeam::BuildMapBlockingF0Reader,
+    RegionSeam::StampWidth,
+    RegionSeam::CreatePixelShaderCache,
+];
 
 /// Fail-closed resolved virtual addresses for all [`RegionSeam`] entries on `10.3.6.0`.
 #[derive(Debug, Clone)]

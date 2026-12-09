@@ -24,7 +24,6 @@
 pub mod hooks;
 pub mod profile;
 pub mod renderscript;
-pub mod seams;
 pub mod shader_ps30;
 pub mod stubs;
 pub mod zoning_grid;
@@ -32,6 +31,9 @@ pub mod zoning_grid;
 use std::sync::OnceLock;
 
 pub use {
+    // Compatibility alias: the catalogue lives in `crate::hooks::seams`, and region-engine docs and
+    // tests address it through this module. Canonical paths are `crate::hooks::*`.
+    crate::hooks::seams::{RegionSeam, ResolvedRegionSeams},
     profile::{
         ActiveRegionScalars, CityDimensionProfile, MAX_CUSTOM_CITY_SIDE_METERS,
         MAX_PROFILES_PER_OWNER, MAX_TOTAL_PROFILES, OwnerProfileSnapshot, RegionEnvironmentRegistry,
@@ -40,7 +42,6 @@ pub use {
     renderscript::{
         RenderScriptPatchResult, TERRAIN_RENDERSCRIPT_INSTANCE_ID, patch_control_map_renderscript,
     },
-    seams::{RegionSeam, ResolvedRegionSeams},
     shader_ps30::{
         COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME,
         copy_control_map_float32_ps30_bytes, is_copy_control_map_shader, validate_ps30_token_stream,

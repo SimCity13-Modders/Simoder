@@ -4,6 +4,7 @@
 //! `services/mods-ui.luau`) and binding private `__simoder_base.{ui, mods, keybinds}` capabilities.
 
 mod bindings;
+mod hook_bindings;
 mod reload;
 
 use std::collections::{BTreeMap, HashSet};
@@ -23,6 +24,7 @@ use self::bindings::{
     EngineEventLuauRegistry, EngineOwner, ModCatalogMap, build_engine_api,
     install_private_host_table, load_mod_catalog,
 };
+use self::hook_bindings::{HookHost, build_hooks_api};
 use crate::app_windows::{AppWindowEvent, AppWindowSpec};
 use crate::runtime::{IntegratedSimoderRuntime, ModsUiSnapshot};
 
@@ -709,6 +711,9 @@ impl BaseRuntimeHost {
         }
         if result.is_err() {
             self.engine_subscriptions.finish(mod_id, generation, false);
+            // A failed initializer must not leave live detours owned by a generation that never
+            // became active.
+            let _ = crate::hooks::global_hook_registry().uninstall_generation(mod_id, generation);
         }
         result
     }
@@ -870,6 +875,16 @@ impl BaseRuntimeHost {
         )
         .map_err(|e| e.to_string())?;
         api.set("engine", engine).map_err(|e| e.to_string())?;
+        let hook_host = if self.staging {
+            HookHost::Staging
+        } else {
+            HookHost::Live {
+                draft: self.reload_draft.clone(),
+            }
+        };
+        let hooks = build_hooks_api(lua, EngineOwner::Mod(mod_id.into(), generation), hook_host)
+            .map_err(|e| e.to_string())?;
+        api.set("hooks", hooks).map_err(|e| e.to_string())?;
         Ok(api)
     }
 
@@ -891,6 +906,9 @@ impl BaseRuntimeHost {
         let lua = self.lua.lock();
         self.engine_subscriptions.revoke(mod_id);
         let _ = crate::region_engine::global_region_registry().unregister_owner_profiles(mod_id);
+        // Unloading a mod must remove every detour it installed; the registry owns the teardown so
+        // no trampoline survives a disable.
+        let _ = crate::hooks::global_hook_registry().uninstall_owner(mod_id);
         self.runtime.revoke_mod_game_actions(mod_id);
         self.runtime.close_mod_app_windows(mod_id);
         self.catalogs.lock().remove(mod_id);
