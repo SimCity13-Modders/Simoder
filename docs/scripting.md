@@ -35,19 +35,41 @@ developer service is needed to load TypeScript script mods.
 
 ## Lifecycle and host API
 
-An entry returns a table with optional `onEnable()`, `onTick(deltaSeconds)` and
-`onDisable()` functions. TypeScript entry modules export those functions.
-Initialization and `onEnable` run in a candidate VM. Their messages are buffered
-until the mod is committed. Syntax errors, initialization errors, budget exhaustion,
-stale previews and changed inputs preserve the existing active generation.
-Successful reload creates a fresh VM: local variables and module state reset.
-There is no automatic persistent-state migration.
+`[scripts] language` selects the host that runs a source mod:
 
-Each mod owns a separate Luau VM. Local Luau modules use `require("./helper")`,
-relative to the requiring file. They are compiled together, loaded from memory,
-cached per VM and checked for cyclic imports. Traversal outside `scripts/` and
-filesystem/package/native-library loading are rejected. TypeScript modules are
-bundled into JavaScript and executed in a separate QuickJS VM.
+| Language | Host | Lifecycle |
+| --- | --- | --- |
+| `luau` | `Simoder-Base`'s sandboxed `mlua` VM, one module table and module cache per mod | `onEnable(api)` once, `onTick(deltaSeconds)` once per `Simoder-Base` UI tick, `onDisable()` on disable and clean shutdown |
+| `typescript`, `js` | the shared script scheduler | `onEnable`, `onTick`, `onDisable` on the scheduler's 20 Hz turns |
+
+An entry returns a table with optional `onEnable(api)`, `onTick(deltaSeconds)` and
+`onDisable()` functions. TypeScript entry modules export those functions.
+
+A Luau mod's `onEnable(api)` runs once per enable, and once per `Simoder-Base` Lua
+generation after a Base reload. It runs on the live host, not in a candidate: a syntax or
+initialization error rejects that mod alone, is logged as a warning, and the other enabled
+mods still load. Enablement is the manager's `state.toon` order, so a script-only mod
+without UI patches is enabled through the same path as a mod that declares them.
+`onTick` receives wall-clock seconds since that host's previous mod tick and is
+interrupted after the per-callback budget (`2 ms` by default). A callback that raises is
+logged and keeps its generation loaded; the remaining mods still tick. `onDisable()` runs
+before the mod's capabilities are revoked, so it can clear an engine selection it made.
+A hot-reload publishes a fresh generation atomically and does not call the old
+generation's `onDisable`.
+
+A hot-reload candidate is staged in a detached host and published only after it validates;
+its registration messages are buffered until then. Syntax errors, initialization errors,
+budget exhaustion, stale previews and changed inputs preserve the existing active
+generation. A successful reload creates a fresh module table: local variables and module
+state reset. There is no automatic persistent-state migration.
+
+Each mod has its own module table and module cache inside its host VM. Local modules use
+`require("./helper")`, relative to the requiring file. They are compiled together, loaded
+from memory, cached per mod and checked for cyclic imports. Traversal outside `scripts/`
+and filesystem/package/native-library loading are rejected. A sandboxed Luau mod's `print`
+is forwarded to the attributed mod log (at most 2 048 bytes per call) because it has no
+Developer Console of its own. TypeScript modules are bundled into JavaScript and executed
+in a separate QuickJS VM.
 
 | API | Meaning |
 | --- | --- |
@@ -60,6 +82,12 @@ bundled into JavaScript and executed in a separate QuickJS VM.
 | `simoder.props.setFloat(resource, property, value)` | Queued owner-scoped absolute float override |
 | `simoder.props.clearFloat(resource, property)` | Queued removal of this mod's scripted override |
 
+The table describes the isolated script VM used by `simoder-build --check` and the
+`simoder` global that JavaScript and TypeScript mirror. A `Simoder-Base`-hosted Luau mod
+does not receive that global: its entry receives the frozen `api` table (`api.engine`,
+`api.hooks`, `api.windows`, `api.keybinds`, `api.interfaces`, `api.assets`, `api.game`,
+`api.i18n`, `api.devTools`, `api.ui`), and `print` is its log channel.
+
 The current JavaScript/TypeScript host supports lifecycle callbacks, logs and
 the generation asset snapshot. Its PROP commands and delayed game actions are
 not available yet; the PROP entries above describe the Luau host.
@@ -69,11 +97,13 @@ not available yet; the PROP entries above describe the Luau host.
 Luau is a new Simoder scripting layer; vanilla JavaScript remains an ordinary
 native game resource and is not translated into Luau.
 
-The background scheduler targets 20 Hz. `onTick` receives time elapsed since that
-mod's previous callback. A round-robin cycle has a five-millisecond soft aggregate
-budget; one callback can exceed that aggregate by its individually configured
-limit. Default callback limit is 2 ms (configurable 1–20 ms), enforced by Luau's
-interrupt hook. It does not preempt a currently running native library function.
+The background scheduler targets 20 Hz for JavaScript and TypeScript mods. `onTick`
+receives time elapsed since that mod's previous callback. A round-robin cycle has a
+five-millisecond soft aggregate budget; one callback can exceed that aggregate by its
+individually configured limit. Default callback limit is 2 ms (configurable 1–20 ms),
+enforced by Luau's interrupt hook; the same per-callback budget bounds a Base-hosted
+Luau mod's `onTick` and `onDisable`. It does not preempt a currently running native
+library function.
 VM allocations are capped at 8 MiB by default (2–64 MiB), and the sum of declared
 budgets, including staged reload VMs, cannot exceed 128 MiB. Host messages and
 module inventories have separate bounds. A failed tick stops that script and

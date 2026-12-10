@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use mlua::{Function, Lua, Table, Value};
 use parking_lot::Mutex;
@@ -25,6 +26,7 @@ use self::bindings::{
     install_private_host_table, load_mod_catalog,
 };
 use self::hook_bindings::{HookHost, build_hooks_api};
+use self::reload::{LuauModLifecycle, log_printed_line};
 use crate::app_windows::{AppWindowEvent, AppWindowSpec};
 use crate::runtime::{IntegratedSimoderRuntime, ModsUiSnapshot};
 
@@ -411,6 +413,8 @@ impl ModsActionBackend for RuntimeOnlyModsBackend {
 struct ModuleLoaderState {
     assets: Arc<simoder_scripting::ScriptAssets>,
     trusted_base: bool,
+    /// Mod that owns this table, when `trusted_base` is `false`; used to attribute `print`.
+    log_owner: Option<String>,
     scripts: BTreeMap<String, String>,
     loaded: BTreeMap<String, Value>,
     loading: HashSet<String>,
@@ -424,6 +428,10 @@ pub struct BaseRuntimeHost {
     catalogs: ModCatalogMap,
     _base_loader: Arc<Mutex<ModuleLoaderState>>,
     mod_loaders: Mutex<BTreeMap<String, Arc<Mutex<ModuleLoaderState>>>>,
+    /// `onTick`/`onDisable` retained per admitted sandboxed Luau mod generation.
+    mod_lifecycles: Mutex<BTreeMap<String, LuauModLifecycle>>,
+    /// Start of the previous lifecycle tick, used for one `onTick(deltaSeconds)` per host tick.
+    last_mod_tick: Mutex<Option<Instant>>,
     reload_draft: ReloadDraftSlot,
     /// Engine event subscriptions owned by this Base VM generation.
     engine_subscriptions: Arc<EngineEventLuauRegistry>,
@@ -540,6 +548,7 @@ impl BaseRuntimeHost {
         let loader = Arc::new(Mutex::new(ModuleLoaderState {
             assets: Default::default(),
             trusted_base: true,
+            log_owner: None,
             scripts,
             loaded: BTreeMap::new(),
             loading: HashSet::new(),
@@ -565,15 +574,24 @@ impl BaseRuntimeHost {
             catalogs,
             _base_loader: loader,
             mod_loaders: Mutex::new(BTreeMap::new()),
+            mod_lifecycles: Mutex::new(BTreeMap::new()),
+            last_mod_tick: Mutex::new(None),
             reload_draft,
             engine_subscriptions,
             staging,
         })
     }
 
-    /// Execute one UI sync tick (`mods-ui.tick()`) and update composed patches inside `IntegratedSimoderRuntime`.
+    /// Execute one UI sync tick (`mods-ui.tick()`) followed by every sandboxed Luau mod's `onTick`.
+    ///
+    /// The two halves are isolated: a failing `Simoder-Base` UI tick is returned to the caller while
+    /// mod lifecycle callbacks still run, and a failing mod callback is logged and never stops the
+    /// remaining mods.
     pub fn tick_ui(&self) -> Result<(), String> {
-        self.call_mods_ui_method("tick")
+        let lua = self.lua.lock();
+        let ui = Self::call_mods_ui_method(&lua, "tick");
+        self.tick_luau_mods(&lua);
+        ui
     }
 
     /// Deliver queued host observations to the active Base VM on its serialized lane.
@@ -603,11 +621,11 @@ impl BaseRuntimeHost {
 
     /// Force `mods-ui.refresh()` so all active composed patches are re-committed to `IntegratedSimoderRuntime`.
     pub fn refresh_ui(&self) -> Result<(), String> {
-        self.call_mods_ui_method("refresh")
+        let lua = self.lua.lock();
+        Self::call_mods_ui_method(&lua, "refresh")
     }
 
-    fn call_mods_ui_method(&self, method: &str) -> Result<(), String> {
-        let lua = self.lua.lock();
+    fn call_mods_ui_method(lua: &Lua, method: &str) -> Result<(), String> {
         let exports: Table = lua
             .globals()
             .get("__simoder_base_exports")
@@ -636,9 +654,10 @@ impl BaseRuntimeHost {
         entry_fn_name: &str,
     ) -> Result<(), String> {
         let lua = self.lua.lock();
-        let loader = ModuleLoaderState::for_mod(BTreeMap::from([("init".into(), source.into())]));
-        self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, "init", entry_fn_name)?;
+        let loader = ModuleLoaderState::for_mod(BTreeMap::from([("init".into(), source.into())]), mod_id);
+        let lifecycle = self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, "init", entry_fn_name)?;
         self.engine_subscriptions.finish(mod_id, generation, true);
+        self.install_mod_lifecycle(&lua, mod_id, lifecycle);
         self.mod_loaders.lock().insert(mod_id.to_owned(), loader);
         Ok(())
     }
@@ -663,20 +682,26 @@ impl BaseRuntimeHost {
                 .insert(mod_id.to_string(), (mod_dir.to_path_buf(), loc, cat));
         }
 
-        let mod_loader = ModuleLoaderState::for_mod(scripts);
+        let mod_loader = ModuleLoaderState::for_mod(scripts, mod_id);
         mod_loader.lock().assets = crate::script_assets::load(mod_dir)?;
-        self.initialize_mod(&lua, mod_id, mod_name, generation, &mod_loader, entry_key, entry_fn_name)?;
+        let lifecycle = self.initialize_mod(
+            &lua, mod_id, mod_name, generation, &mod_loader, entry_key, entry_fn_name,
+        )?;
         self.engine_subscriptions.finish(mod_id, generation, true);
+        self.install_mod_lifecycle(&lua, mod_id, lifecycle);
         self.mod_loaders.lock().insert(mod_id.to_owned(), mod_loader);
         Ok(())
     }
 
     /// Bind the same scoped API and module resolver at startup and on replacement.
+    ///
+    /// Returns the lifecycle callbacks captured from the entry table. The caller publishes them
+    /// only after the generation is admitted, so a rejected candidate never keeps live hooks.
     #[allow(clippy::too_many_arguments)]
     fn initialize_mod(
         &self, lua: &Lua, mod_id: &str, mod_name: &str, generation: u64,
         loader: &Arc<Mutex<ModuleLoaderState>>, entry_key: &str, entry_fn_name: &str,
-    ) -> Result<(), String> {
+    ) -> Result<LuauModLifecycle, String> {
         let api = self.build_mod_api_table(lua, mod_id, mod_name, generation)?;
         let assets = loader.lock().assets.clone();
         let facade = lua.create_table().map_err(|error| error.to_string())?;
@@ -704,7 +729,8 @@ impl BaseRuntimeHost {
                 .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' missing: {e}"))?;
             entry
                 .call::<()>(api)
-                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))
+                .map_err(|e| format!("mod '{mod_id}.{entry_fn_name}' error: {e}"))?;
+            LuauModLifecycle::capture(lua, mod_id, generation, &mod_table)
         })();
         if self.staging {
             lua.remove_interrupt();
@@ -902,8 +928,14 @@ impl BaseRuntimeHost {
     }
 
     /// Revoke all UI patches, windows, devTools, interfaces, keybinds, and game flags owned by `mod_id`.
+    ///
+    /// The mod's `onDisable()` runs first, while its capabilities are still live: a mod that owns a
+    /// region environment can only clear its selection through the same frozen `api.engine` table.
     pub fn revoke_mod_in_base(&self, mod_id: &str) {
         let lua = self.lua.lock();
+        if let Some(lifecycle) = self.mod_lifecycles.lock().remove(mod_id) {
+            lifecycle.run_on_disable(&lua, mod_id);
+        }
         self.engine_subscriptions.revoke(mod_id);
         let _ = crate::region_engine::global_region_registry().unregister_owner_profiles(mod_id);
         // Unloading a mod must remove every detour it installed; the registry owns the teardown so
@@ -932,9 +964,13 @@ impl BaseRuntimeHost {
         self.mod_loaders.lock().remove(mod_id);
     }
 
-    /// Invoke `exports.onDisable()` during clean shutdown.
+    /// Invoke every mod's `onDisable()` and then `exports.onDisable()` during clean shutdown.
     pub fn shutdown(&self) {
         let lua = self.lua.lock();
+        let lifecycles = std::mem::take(&mut *self.mod_lifecycles.lock());
+        for (mod_id, lifecycle) in lifecycles {
+            lifecycle.run_on_disable(&lua, &mod_id);
+        }
         if let Ok(exports) = lua.globals().get::<Table>("__simoder_base_exports")
             && let Ok(on_disable) = exports.get::<Function>("onDisable")
         {
@@ -1141,11 +1177,28 @@ fn resolve_require_path(caller_key: Option<&str>, request: &str) -> Result<Strin
     Ok(parts.join("/"))
 }
 
+/// Render one Luau value for `print` without invoking a `__tostring` metatable.
+///
+/// The value arrives from an untrusted module, so only primitives are rendered exactly; any other
+/// type falls back to its debug representation.
+fn lua_printable(value: &Value) -> String {
+    match value {
+        Value::Nil => "nil".to_owned(),
+        Value::Boolean(flag) => flag.to_string(),
+        Value::Integer(number) => number.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text
+            .to_str()
+            .map_or_else(|_| String::new(), |text| text.to_string()),
+        other => format!("{other:?}"),
+    }
+}
+
 fn load_module(lua: &Lua, state: &Arc<Mutex<ModuleLoaderState>>, key: &str) -> Result<Value, String> {
     if let Some(cached) = state.lock().loaded.get(key) {
         return Ok(cached.clone());
     }
-    let (source, trusted_base) = {
+    let (source, trusted_base, log_owner) = {
         let mut st = state.lock();
         if st.loading.contains(key) {
             return Err(format!("cyclic require detected for '{key}'"));
@@ -1154,7 +1207,7 @@ fn load_module(lua: &Lua, state: &Arc<Mutex<ModuleLoaderState>>, key: &str) -> R
             return Err(format!("module '{key}' not found in Simoder-Base scripts"));
         };
         st.loading.insert(key.to_string());
-        (src, st.trusted_base)
+        (src, st.trusted_base, st.log_owner.clone())
     };
 
     let result = (|| {
@@ -1177,6 +1230,24 @@ fn load_module(lua: &Lua, state: &Arc<Mutex<ModuleLoaderState>>, key: &str) -> R
                 environment.raw_set(name, globals.get::<Value>(name)?)?;
             }
             environment.raw_set("_G", environment.clone())?;
+            // A sandboxed mod has no console and cannot write `simoder/logs`; the isolated script
+            // VM already forwards `print` to the attributed mod log, so both Luau hosts agree.
+            if let Some(owner) = log_owner {
+                environment.raw_set(
+                    "print",
+                    lua.create_function(move |_, args: mlua::MultiValue| {
+                        let mut message = String::new();
+                        for value in args {
+                            if !message.is_empty() {
+                                message.push('\t');
+                            }
+                            message.push_str(&lua_printable(&value));
+                        }
+                        log_printed_line(&owner, &message);
+                        Ok(())
+                    })?,
+                )?;
+            }
         }
         let caller = key.to_owned();
         let resolver = Arc::downgrade(state);
@@ -1265,6 +1336,7 @@ end }
             Arc::new(Mutex::new(ModuleLoaderState {
                 assets: Default::default(),
                 trusted_base: false,
+                log_owner: Some("test.generation".into()),
                 scripts: BTreeMap::from([
                     ("ui/init".into(), "return function() return require('./value') end".into()),
                     ("ui/value".into(), format!("return '{value}'")),

@@ -60,6 +60,29 @@ never overwritten, and future deserialization uses the same registry generation.
 copied a PROP value into another game-owned object may still require its panel or object to be
 recreated; Simoder does not guess unverified consumer layouts.
 
+## Sandboxed Luau lifecycle
+
+A `[scripts] language = "luau"` mod runs on `Simoder-Base`'s sandboxed `mlua` host, not in
+the script scheduler. Enablement is the persisted activation order alone: a mod is loaded
+because it is effectively enabled for the active region, never because it declares UI
+patches, keybinds or windows. A script-only mod therefore takes exactly the same enable
+path as a mod with declarative patches, and its `onEnable` runs once per enable.
+
+The host drives the hooks of the mod's entry table:
+
+| Hook | When | Isolation |
+| --- | --- | --- |
+| `onEnable(api)` | once per enable, and once per new `Simoder-Base` Lua generation | a throwing mod is logged as `WARN`; only that mod fails to load |
+| `onTick(deltaSeconds)` | once per `Simoder-Base` UI sync tick, with wall-clock seconds since the previous mod tick | a throwing callback is logged, its generation stays loaded, other mods still tick |
+| `onDisable()` | on disable and on clean shutdown, before the mod's capabilities are revoked | a throwing callback is logged; teardown still completes |
+
+`onTick` and `onDisable` are captured from the same entry table as `onEnable` when the
+generation is admitted, so a mod that reports through a callback needs no second script
+load. A hot-reload publishes a replacement generation and discards the previous hooks
+without calling the previous `onDisable`. A sandboxed Luau mod has no console: `print` is
+forwarded to the attributed mod log, and a hook that raises is the only other channel it
+has for reporting a failure.
+
 ## UI HotReload boundary
 
 The optional startup setting `hotReload.enabled` in `config.toon`

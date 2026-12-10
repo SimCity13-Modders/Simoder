@@ -17,6 +17,8 @@ pub mod dev_ui_mods;
 mod engine_observations;
 pub mod exports;
 pub mod hooks;
+#[cfg(any(all(windows, not(test)), test))]
+mod luau_mod_enable;
 pub mod net;
 pub mod pe;
 pub mod proxy_ffi;

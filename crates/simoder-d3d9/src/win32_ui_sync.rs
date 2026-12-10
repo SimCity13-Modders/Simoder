@@ -27,6 +27,7 @@ use crate::base_ui_js_host::BaseUiQuickJsHost;
 use crate::eawebkit_bridge::{
     eval_active_view_script, execute_eawebkit_packet, is_eawebkit_bridge_ready,
 };
+use crate::luau_mod_enable;
 use crate::proxy_ffi::global_simoder_runtime;
 use crate::region_engine::{
     EnvironmentAdoption, adopt_city_environment, global_region_registry,
@@ -517,6 +518,12 @@ fn log_javascript_activation(id: &str, outcome: Result<u64, String>) {
     emit_log(level, LogSourceType::Mod, id, &message);
 }
 
+/// Reconcile the enabled sandboxed Luau authoring mods with the loaded generations.
+///
+/// The set difference is [`luau_mod_enable::plan_actions`]; this function only performs the
+/// filesystem validation and the `Simoder-Base` calls. Enablement is decided by
+/// [`IntegratedSimoderRuntime::enabled_luau_authoring_mods`], so a script-only mod without UI
+/// patches is loaded like any other. One failing mod is logged and does not stop the pass.
 fn sync_luau_authoring_mods(base: &BaseRuntimeHost, reload_gen: u64) {
     if !LUAU_MODS_DIRTY.swap(false, Ordering::AcqRel) {
         return;
@@ -531,26 +538,21 @@ fn sync_luau_authoring_mods(base: &BaseRuntimeHost, reload_gen: u64) {
         .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock();
 
-    let to_revoke: Vec<String> = active
-        .keys()
-        .filter(|id| !desired.contains_key(id.as_str()))
-        .cloned()
-        .collect();
-    for mod_id in to_revoke {
-        active.remove(&mod_id);
-        base.revoke_mod_in_base(&mod_id);
-        emit_log(
-            LogLevel::Info,
-            LogSourceType::Mod,
-            &mod_id,
-            "Unloaded sandboxed Luau mod",
-        );
-    }
-
-    for (mod_id, entry_path) in desired {
-        if active.get(&mod_id).copied() == Some(reload_gen) {
-            continue;
-        }
+    for action in luau_mod_enable::plan_actions(&desired, &active, reload_gen) {
+        let (mod_id, entry_path) = match action {
+            luau_mod_enable::LuauModAction::Revoke { mod_id } => {
+                active.remove(&mod_id);
+                base.revoke_mod_in_base(&mod_id);
+                emit_log(
+                    LogLevel::Info,
+                    LogSourceType::Mod,
+                    &mod_id,
+                    "Unloaded sandboxed Luau mod",
+                );
+                continue;
+            }
+            luau_mod_enable::LuauModAction::Enable { mod_id, entry } => (mod_id, entry),
+        };
         let Ok(meta) = fs::symlink_metadata(&entry_path) else {
             emit_log(
                 LogLevel::Warning,
@@ -620,7 +622,10 @@ fn sync_luau_authoring_mods(base: &BaseRuntimeHost, reload_gen: u64) {
                     LogLevel::Info,
                     LogSourceType::Mod,
                     &mod_id,
-                    "Loaded sandboxed Luau mod",
+                    &format!(
+                        "Loaded sandboxed Luau mod (entry='{}', generation={generation})",
+                        entry_path.display()
+                    ),
                 );
             }
             Err(err) => {
