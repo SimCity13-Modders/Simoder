@@ -11,6 +11,13 @@
 //! The supported surface is the legacy prefix set, the one-byte map, ModRM/SIB/displacement, and
 //! the immediates of the documented opcode groups. VEX/EVEX, three-byte maps, and any opcode outside
 //! the table return [`DecodeError::UnsupportedOpcode`] instead of a guess.
+//!
+//! # Escalation threshold
+//!
+//! This table exists to cover function *prologues* — the seam entries a `Pre`/`Post` detour
+//! relocates. If a hook must relocate an arbitrary method *body*, stop extending this table and
+//! switch the decoder to an audited disassembler (`iced-x86`): hand-extending it past the prologue
+//! surface trades proven coverage for guessed coverage (`MiamiCenter/Simoder#48`, audit R-05).
 
 /// Why an instruction could not be measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

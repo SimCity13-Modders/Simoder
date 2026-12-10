@@ -22,6 +22,7 @@ use simoder_core::LoadedModuleView;
 use simoder_scripting::RETAIL_SIMCITY_EXE_SHA256;
 use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 
+use crate::hooks::handlers::SeamAbi;
 use crate::hooks::spec::{InstallKind, TargetProfile, TargetSpec, resolve_target};
 
 /// Qualified native seams in `SimCity.exe 10.3.6.0` for region expansion.
@@ -163,6 +164,32 @@ impl RegionSeam {
             self.install_kind(),
             vec![TargetProfile::pinned_hint(rva, prefix)],
         )
+    }
+
+    /// The verified entry calling convention, or [`SeamAbi::Unknown`] when it is not yet verified.
+    ///
+    /// The four `region_engine` conventions come from its `thiscall` hook signatures
+    /// (`ZoningGridInitFn`, `ZoningGridShutdownFn`, `TerrainScaleSetterFn`), which already detour
+    /// the retail build. The other six were verified from the live `SimCity.exe 10.3.6.0` image:
+    /// the `ret imm16` fixes the stack arguments, and each epilogue either sets `EAX` with a value
+    /// (`ZoningGridPointQuery`, `ZoningGridPolyQuery`, `ZoningGridParcelQuery`) or is pure stack
+    /// teardown with no value materialised (`UpdatePhysicsMap`, `ZoningGridRemoveParcel`,
+    /// `ZoningGridAddOrUpdateParcel`), so those return void. Every non-entry seam stays
+    /// [`SeamAbi::Unknown`] and a `Pre`/`Post` hook fails closed on it (`MiamiCenter/Simoder#48`).
+    pub const fn abi(self) -> SeamAbi {
+        match self {
+            Self::ZoningGridInit => SeamAbi::ThiscallEax { stack_args: 20 },
+            Self::ZoningGridShutdown => SeamAbi::ThiscallVoid { stack_args: 0 },
+            Self::TerrainScaleSetter => SeamAbi::ThiscallVoid { stack_args: 4 },
+            Self::TerrainMaxScaleSetter => SeamAbi::ThiscallVoid { stack_args: 4 },
+            Self::ZoningGridPointQuery => SeamAbi::ThiscallEax { stack_args: 12 },
+            Self::ZoningGridPolyQuery => SeamAbi::ThiscallEax { stack_args: 16 },
+            Self::ZoningGridParcelQuery => SeamAbi::ThiscallEax { stack_args: 12 },
+            Self::ZoningGridRemoveParcel => SeamAbi::ThiscallVoid { stack_args: 4 },
+            Self::ZoningGridAddOrUpdateParcel => SeamAbi::ThiscallVoid { stack_args: 4 },
+            Self::UpdatePhysicsMap => SeamAbi::ThiscallVoid { stack_args: 0 },
+            _ => SeamAbi::Unknown,
+        }
     }
 }
 

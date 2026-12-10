@@ -20,11 +20,11 @@ use super::types::{
 /// the process unchanged when they return an error. The registry never records a hook whose
 /// install failed, so a refusal cannot leave a half-patched seam.
 pub trait HookInstaller: Send + Sync {
-    /// Install the detour for `seam`, or explain why the seam cannot be installed.
-    fn install(&self, seam: RegionSeam) -> Result<(), String>;
+    /// Install the detour for `seam` as `kind`, or explain why it cannot be installed.
+    fn install(&self, seam: RegionSeam, kind: HookKind) -> Result<(), String>;
 
-    /// Remove the detour for `seam`, or explain why it could not be removed.
-    fn uninstall(&self, seam: RegionSeam) -> Result<(), String>;
+    /// Remove the detour for `seam` that was installed as `kind`.
+    fn uninstall(&self, seam: RegionSeam, kind: HookKind) -> Result<(), String>;
 }
 
 /// Receives lifecycle events so installs and refusals reach the diagnostic log.
@@ -218,7 +218,7 @@ impl HookRegistry {
         let Some(installer) = self.installer.clone() else {
             return Ok(reserved);
         };
-        if let Err(reason) = installer.install(seam) {
+        if let Err(reason) = installer.install(seam, kind) {
             let mut state = self.state.lock();
             state.by_id.remove(&reserved.id);
             if state.by_seam.get(&seam) == Some(&reserved.id) {
@@ -235,7 +235,7 @@ impl HookRegistry {
         drop(state);
         // The record vanished under us; never leave an unowned detour behind.
         if let Some(installer) = self.installer.clone() {
-            let _ = installer.uninstall(seam);
+            let _ = installer.uninstall(seam, kind);
         }
         Err(HookError::UnknownHook { id: reserved.id })
     }
@@ -338,7 +338,7 @@ impl HookRegistry {
         };
         if record.state == HookState::Installed
             && let Some(installer) = self.installer.clone()
-            && let Err(reason) = installer.uninstall(record.seam)
+            && let Err(reason) = installer.uninstall(record.seam, record.kind)
         {
             return Err(HookError::InstallerFailed {
                 seam: record.seam,
@@ -430,7 +430,7 @@ impl HookRegistry {
             }
             if record.state == HookState::Installed
                 && let Some(installer) = installer.as_ref()
-                && let Err(reason) = installer.uninstall(record.seam)
+                && let Err(reason) = installer.uninstall(record.seam, record.kind)
             {
                 if let Some(observer) = &self.observer {
                     observer.refused(&HookError::InstallerFailed {

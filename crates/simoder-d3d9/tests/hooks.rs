@@ -32,7 +32,7 @@ impl Recorder {
 }
 
 impl HookInstaller for Recorder {
-    fn install(&self, seam: RegionSeam) -> Result<(), String> {
+    fn install(&self, seam: RegionSeam, _kind: HookKind) -> Result<(), String> {
         let mut remaining = self.fail_remaining.lock();
         if *remaining > 0 {
             *remaining -= 1;
@@ -43,7 +43,7 @@ impl HookInstaller for Recorder {
         Ok(())
     }
 
-    fn uninstall(&self, seam: RegionSeam) -> Result<(), String> {
+    fn uninstall(&self, seam: RegionSeam, _kind: HookKind) -> Result<(), String> {
         self.uninstalls.lock().push(seam);
         Ok(())
     }

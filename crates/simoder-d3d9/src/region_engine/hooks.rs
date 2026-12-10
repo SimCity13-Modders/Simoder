@@ -47,10 +47,7 @@ use super::stubs::{
 };
 use super::{ZONING_GRID_INNER_DISPATCH, global_region_registry, global_zoning_grid_manager};
 use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
-use crate::win32_memory::{
-    FlushInstructionCache, GetCurrentProcess, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, PageProtectGuard, VirtualAlloc, VirtualProtect,
-};
+use crate::win32_memory::{PAGE_EXECUTE_READWRITE, PageProtectGuard};
 use crate::win32_pointer_slot::with_slot_protection;
 
 static INSTALL_MUTEX: Mutex<()> = Mutex::new(());
@@ -60,71 +57,9 @@ static INSTALLED_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RESOLVED_SEAMS: OnceLock<ResolvedRegionSeams> = OnceLock::new();
 
 /// Process-lifetime W^X trampoline batch builder (`PAGE_READWRITE` -> `PAGE_EXECUTE_READ`).
-struct TrampolinePage {
-    base: *mut u8,
-    capacity: usize,
-    offset: usize,
-}
-
-impl TrampolinePage {
-    fn allocate(capacity: usize) -> Result<Self, String> {
-        let page_size = capacity.max(4096);
-        // SAFETY: Allocates committed RW page (never freed) before sealing to RX.
-        let ptr = unsafe {
-            VirtualAlloc(
-                std::ptr::null_mut(),
-                page_size,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        };
-        if ptr.is_null() {
-            return Err("VirtualAlloc failed for region-engine trampoline page".into());
-        }
-        Ok(Self {
-            base: ptr.cast::<u8>(),
-            capacity: page_size,
-            offset: 0,
-        })
-    }
-
-    fn alloc_slice(&mut self, size: usize) -> Result<*mut u8, String> {
-        let next = self
-            .offset
-            .checked_add(size)
-            .ok_or_else(|| "trampoline page offset overflow".to_string())?;
-        if next > self.capacity {
-            return Err("trampoline page capacity exceeded".into());
-        }
-        // SAFETY: `offset + size <= capacity` verified above.
-        let out = unsafe { self.base.add(self.offset) };
-        self.offset = next;
-        Ok(out)
-    }
-
-    /// Seal the page to `PAGE_EXECUTE_READ` (W^X) and flush the instruction cache.
-    fn seal_executable(self) -> Result<(), String> {
-        let mut old: u32 = 0;
-        // SAFETY: `base..base+capacity` was allocated via `VirtualAlloc` and all writes completed.
-        unsafe {
-            if VirtualProtect(
-                self.base.cast::<c_void>(),
-                self.capacity,
-                PAGE_EXECUTE_READ,
-                &mut old,
-            ) == 0
-            {
-                return Err("failed to seal trampoline page PAGE_EXECUTE_READ".into());
-            }
-            let _ = FlushInstructionCache(
-                GetCurrentProcess(),
-                self.base.cast::<c_void>(),
-                self.capacity,
-            );
-        }
-        Ok(())
-    }
-}
+///
+/// Shares the single owner in [`crate::win32_trampoline`] with the generic detour installer.
+pub(crate) use crate::win32_trampoline::TrampolinePage;
 
 /// Compute 32-bit x86 relative jump offset `dest - (site + 5)` using wrapping arithmetic.
 #[inline]
@@ -545,7 +480,7 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         // `0x00548EBB` is `E8 rel32` calling `0x004224E0` (`(ps_cache_va + 5) + rel32`).
         let orig_rel = std::ptr::read_unaligned((ps_cache_va + 1) as *const i32);
         let orig_create_ps_va = ps_cache_va.wrapping_add(5).wrapping_add(orig_rel as u32);
-        let ps_stub_va = page.base as usize + page.offset;
+        let ps_stub_va = page.cursor_va();
         let ps_stub = prepare_mid_stub(&mut page, ps_cache_va, 5, |code| {
             emit_create_pixel_shader_stub(
                 code,

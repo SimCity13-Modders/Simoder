@@ -42,7 +42,7 @@ impl Recorder {
 }
 
 impl HookInstaller for Recorder {
-    fn install(&self, seam: RegionSeam) -> Result<(), String> {
+    fn install(&self, seam: RegionSeam, _kind: HookKind) -> Result<(), String> {
         if self.fail_install {
             return Err("layout mismatch".into());
         }
@@ -50,7 +50,7 @@ impl HookInstaller for Recorder {
         Ok(())
     }
 
-    fn uninstall(&self, seam: RegionSeam) -> Result<(), String> {
+    fn uninstall(&self, seam: RegionSeam, _kind: HookKind) -> Result<(), String> {
         if self.fail_uninstall {
             return Err("seam busy".into());
         }

@@ -42,6 +42,7 @@ serde_toon = "0.3"
 sha2 = "0.10"
 tao = "0.37"
 hex = "0.4"
+iced-x86 = "1"
 toml = "0.8"
 walkdir = "2"
 wry = { version = "0.57", default-features = false }

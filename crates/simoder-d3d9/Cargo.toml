@@ -16,6 +16,7 @@ base64.workspace = true
 dbpf.workspace = true
 flate2.workspace = true
 goblin.workspace = true
+iced-x86.workspace = true
 mlua.workspace = true
 parking_lot.workspace = true
 rquickjs.workspace = true

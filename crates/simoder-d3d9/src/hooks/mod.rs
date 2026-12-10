@@ -1,20 +1,24 @@
 #![forbid(unsafe_code)]
 
-//! Engine hooks layer: seam catalogue, mod-facing registry, and the installer boundary.
+//! Engine hooks layer: seam catalogues, target resolution, the mod-facing registry, and the
+//! detour/relocation primitives an installer builds on.
 //!
 //! One namespace owns the whole hook lifecycle:
 //!
-//! * [`seams`] — the qualified `10.3.6.0` seam catalogue and its fail-closed resolution.
+//! * [`domains`] — per-domain seam catalogues (the qualified `10.3.6.0` region seams live in
+//!   [`domains::region`]); [`seams`] is the legacy re-export alias.
+//! * [`spec`] — build-pinned target resolution and the `pinned`/`shifted`/`unknown` policy.
+//! * [`relocate`] — prologue relocation into a trampoline; [`detour`] — the exact entry and
+//!   trampoline byte images a `Pre`/`Post` installer writes.
 //! * [`registry`] — ownership, conflict, limit and lifecycle policy for every hook, including the
 //!   loader's own bootstrap patches.
 //! * [`global`] — the process-wide registry and its diagnostic observer.
 //! * [`types`] — value types and the closed error set.
 //!
-//! Mechanism stays in the existing primitives: `win32_pointer_slot` (`VirtualProtect` slot
-//! exchange), `win32_hook_util` (module snapshot and bounded reads), and the region-expansion
-//! detour table in `region_engine::hooks` (Windows x86 only, so intentionally not a doc link here).
-//! A mod cannot reach any of them directly; it registers a descriptor through `api.hooks` and the
-//! registry decides.
+//! Mechanism stays in the existing primitives: `win32_memory` (the single `VirtualProtect`/W^X
+//! owner), `win32_pointer_slot` (slot exchange), and the region-expansion detour table behind
+//! [`domains::region`]. A mod cannot reach any of them directly; it registers a descriptor through
+//! `api.hooks` and the registry decides.
 //!
 //! # Fail-closed policy
 //!
@@ -28,20 +32,31 @@
 //!
 //! [#48]: https://gitea.local/MiamiCenter/Simoder/issues/48
 
+pub mod detour;
+pub mod domains;
 pub mod global;
+pub mod handlers;
 pub mod registry;
 pub mod relocate;
+pub mod relocate_body;
 pub mod seams;
 pub mod spec;
+pub mod stub_emit;
 pub mod types;
 pub mod x86_length;
-pub mod domains;
 
 pub use {
+    detour::{DetourPlan, emit_entry_jump, plan_detour},
     global::{bootstrap_ready, global_hook_registry, mark_bootstrap_ready},
+    handlers::{
+        NativeReturn, PostVerdict, PrePostInstaller, PreVerdict, SeamAbi, SeamHandler,
+        SeamHandlerRegistry,
+    },
     registry::{HookInstaller, HookObserver, HookRegistry},
+    relocate_body::{BodyRelocError, RelocOp, RelocOpKind, RelocatedBody, relocate_body},
     seams::{PATCHED_SEAMS, RegionSeam, ResolvedRegionSeams},
     spec::{BuildMatcher, InstallKind, ResolvedLocation, ResolvedTarget, TargetError, TargetProfile, TargetSpec, resolve_target},
+    stub_emit::{DenyReturn, StubError, emit_override_route_stub, emit_post_stub, emit_pre_stub},
     types::{
         BASE_OWNER_ID, HookDescriptor, HookError, HookId, HookKind, HookOwner, HookRecord,
         HookState, MAX_HOOKS_PER_OWNER,
