@@ -1,5 +1,10 @@
 # Private semantic participants
 
+Status: **design contract, not implemented.** `SemanticParticipantKey`,
+`SemanticParticipant`, `ProviderParticipant` and `RuntimeAuthoritySource` do not
+exist under `crates/**`. The live engine-event subscription and cross-VM host
+boundary are `simoder-scripting::engine_events` and `simoder-scripting::vm::host_bridge`.
+
 The semantic transport distinguishes an actual script VM from an original retained native module. Both use the existing Base bridge, copied-value pool and task path. Participant identity describes a lifetime; it does not grant permission to execute an operation.
 
 `SemanticParticipantKey` is a copied tagged identity. Its script projection comes only from the real scheduler-issued VM generation. Its native projection comes from the loader's successfully prepared, retained State, including the original image, owner, scope and incarnation. Neither type has a public scalar identity constructor. A native module does not receive a fabricated VM generation.
@@ -34,7 +39,11 @@ burned identities and cannot replay a consumed review.
 
 ## Verification
 
-The ordinary `simoder-semantic-participant-tests` target uses actual Base and script VMs. It checks identity substitution, aliased binding outputs, original task delivery, off-lock final scope disposal, endpoint exhaustion and owner-pool rollback. Configure the usual explicit Base and SDK profile to include it with the existing Core regressions.
+The `simoder-semantic-participant-tests` target named in the original design is not
+part of this workspace. The coverage that does exist for the live engine-event and
+cross-VM boundary is `crates/simoder-scripting/tests/{engine_events,cross_vm_hooks}.rs`
+and the `simoder-scripting` unit tests; none of it exercises the participant design
+above.
 
 The same private test source contains separately compiled native scenarios using a successfully prepared synthetic DLL and the original TESTHOST loader. Their isolated qualification covers original and successor identity, wrong owner/session/lifecycle substitution, unchanged closed-path counters and original stop sources. That fixture graph is distinct from production. Its private observation helpers must be absent from the production objects, archives and DLL.
 

@@ -32,8 +32,11 @@ are the same line; component repositories version themselves (see [releases.md](
 
 ### City environment resolution
 
-- `simoder-formats::region_state` reads a city's environment from the tail of its saved state
-  (gzip header, addon count, last four bytes) instead of guessing from the region.
+- `simoder-formats::region_state` reads a region state resource's `environment`
+  group from its bounded decompressed prefix instead of guessing from the region
+  name, and `simoder-formats::region_city_state` reads the same framing from a
+  city's saved `state_file_*.egb` so the loader can adopt the environment a city
+  actually uses.
 - `simoder-formats::region_environment` resolves the environment a *stock* city uses from the
   installed region package by template name and city slot. The city slot (`1026`, `1027`, …) is a
   position inside a template, not an identity: it repeats in every region.

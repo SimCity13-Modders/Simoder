@@ -1,8 +1,10 @@
 # Native module host boundary
 
 The boundary in `crates/simoder-mods/src/native_host/`, with `native_trust.rs` recording the
-`(mod_id, sha256)` consent decisions, prepares trusted native modules using host ABI version 2. It reuses `RuntimeOwner`, `RuntimeScope`,
-the shared `RuntimeCommitDomain` and factual `RuntimeLifecycle`. It is not wired
+`(mod_id, sha256)` consent decisions, prepares trusted native modules using host ABI version 2. It keeps
+one `NativeModuleHost` with an `SdHandle` registry, retained image slots and a
+per-generation `SdLifecycleState`; it does not depend on a generic runtime owner or commit domain, because
+those do not exist in this tree. It is not wired
 into manifest discovery or `ModManager` activation yet. No native callback is added
 under the manager mutex. This stage does not move MCP or implement `base`.
 
@@ -84,20 +86,18 @@ DevTools owns `tests/native-module`, a standalone synthetic-host project. Its DL
 include only ABI declarations and kernel32 imports; they do not link Core. The host
 compiles the actual Core boundary with explicitly isolated test macros. Product
 Core has no synthetic authority/base flag. The canonical declaration source is
-`Simoder-SDK/Native`. Core carries two byte-identical, hash-pinned copies, verified
-by `cmake/VerifyNativeSdk.cmake` on every configure. The optional explicit
-`SIMODER_NATIVE_SDK_SOURCE_DIR` also checks the exact clean SDK revision; there is
-no sibling discovery or network fallback. SDK changes require fixture compatibility
-and consumer pin updates. The frozen semantic table layout does not make its
-currently NULL facet callable.
+`Simoder-SDK/Native`. This crate does not vendor a copy of that header: it pins the
+normative contract bundle by its SHA-256 in
+`crates/simoder-mods/src/native_host/mod.rs` (`SD_CONTRACT_SHA256_HEX`), and a
+descriptor is accepted only when it uses that exact contract. SDK changes require
+fixture compatibility and a pin update. The frozen semantic table layout does not
+make its currently NULL facet callable.
 
-Native fixtures verify loading, negotiation, lifetime and failure cases. Existing
-runtime/bootstrap regressions verify the unchanged consumers. Neither establishes
-working base tasks/await, agent authentication, gameplay parity or the installation
-workflow. Later stages implement those providers and then cut over MCP. PR #7 is
-unrelated and remains parked.
-
-For an isolated source-integrity regression, run
-`rtk proxy python tests/native_sdk_integrity_tests.py --work-dir <new-owned-directory> --sdk-source <explicit-sdk-checkout>`.
-It performs a local exact-byte checkout and actual positive/negative CMake
-configurations; it does not modify the source SDK or contact a remote.
+Native fixtures verify loading, negotiation, lifetime and failure cases in
+`crates/simoder-d3d9/tests/native_compat.rs` (real 32-bit fixture DLLs) and
+`crates/simoder-mods/tests/native_host_and_tools.rs` (host policy, admission and
+the retained-image bounds). Existing runtime/bootstrap regressions verify the
+unchanged consumers. Neither establishes working base tasks/await, agent
+authentication, gameplay parity or the installation workflow. Later stages
+implement those providers and then cut over MCP. PR #7 is unrelated and remains
+parked.

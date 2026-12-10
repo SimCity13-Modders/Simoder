@@ -7,8 +7,6 @@ Candidate entry criteria. Current migration baselines below are not Beta exempti
 See [repository ownership](architecture/repository-ownership.md) for the accepted
 separation of responsibilities and actual extraction status. Internal source
 libraries, future public SDKs and optional example packages are distinct boundaries.
-See the [internal U1 runtime foundation](architecture/runtime-foundation.md) for
-generic ownership, closed admission, dispatch, and retained shutdown contracts.
 The [native module boundary](architecture/native-module-boundary.md) documents
 the qualified DLL profile, canonical SDK declarations and DevTools fixture scope.
 The [current U3 Base Luau host profile](architecture/u3-host-profile.md) records
@@ -35,136 +33,170 @@ it does not activate production startup or replace current teardown behavior.
 
 ```text
 EA App launches SimCity.exe
-    -> Windows loads colocated d3d9.dll
-    -> proxy forwards system Direct3D object creation
-    -> owned bootstrap worker calls the integrated runtime
-    -> exact-build validation before game hooks
-
-SimCity PROP deserializer
-    -> immutable PatchRegistrySnapshot lookup by exact TGI
-    -> retained vanilla RuntimeResourceCache entry
-    -> deterministic activation-order patch sequence
-    -> transactional value-bit writes to the game-owned table
-    -> cache commit only after every write succeeds
+    -> Windows loads the colocated d3d9.dll
+    -> the proxy forwards the D3D9 exports to the system d3d9.dll
+    -> the single-owner bootstrap worker starts IntegratedSimoderRuntime
+    -> exact-build gate over the game image and its loaded .text
+    -> config/state load, mod discovery, region declarations, Base UI host
 ```
 
-The normal unpatched hot path loads one atomic shared snapshot, performs one ordered-map TGI
-lookup, and returns. It does not scan mods, parse manifests, access the filesystem, or acquire the
-`ModManager` lock.
+`IntegratedSimoderRuntime` lives in `crates/simoder-d3d9/src/runtime.rs` and unites
+`simoder-core`, `simoder-formats`, `simoder-mods`, `simoder-scripting` and
+`simoder-crash` inside the one `d3d9.dll`. The Win32 resolver, background bootstrap
+and teardown live in `win32_loader.rs`; export forwarding lives in `proxy_ffi.rs`;
+the build gate is pinned by `SUPPORTED_GAME_FILE_SHA256` and
+`SUPPORTED_GAME_TEXT_SHA256` in `crates/simoder-d3d9/src/config.rs` and checked by
+`pe.rs` before any hook is installed. Rejection of an unverified build leaves
+ordinary graphics forwarding available.
+
+## Mod pipeline
+
+`ModManager` owns discovery, typed `mod.toml` definitions, lifecycle transitions,
+persistence and UI snapshots. It owns one `PatchRegistry`, which publishes an
+immutable `PatchRegistrySnapshot`: patches grouped by target TGI, ordered by the
+owner's activation sequence, plus `PatchConflict` entries when two owners change
+the same `(Tgi, property_id)`. Different properties of the same resource are not a
+conflict.
+
+`apply_patch_sequence` reduces one resource's operations deterministically.
+`apply_float_operation` implements the finite scalar operations `set`, `add`,
+`subtract`, `multiply` and `divide`, and rejects division by zero and non-finite
+results. The verified write primitive is `simoder_core::patch_runtime_float`: it
+checks the 24-byte `RuntimePropertyRecord` vector (count and strictly ascending
+ids), the scalar-float metadata word, and the expected bit pattern before writing
+the replacement bits. A mismatched live table or unexpected value is reported, not
+overwritten.
+
+The registry and the write primitive are exercised by workspace tests. This line
+does not install a PROP deserializer hook, so the runtime does not patch a live
+game-owned property table yet. The script scheduler reports queued
+`ScriptPatchCommand`s to its host sink, and the d3d9 sink currently accepts them
+without applying them.
 
 ## Component boundaries
 
-- `d3d9.dll`: system graphics forwarding and integrated process bootstrap, build gate, hooks, logging and UI lifetime.
-- `mod_candidate`: bounded stable input acquisition and fingerprints, separate from lifecycle publication.
-- `script_patch_reducer`: deterministic owner-scoped set/clear reduction with a bounded persistent field set; it does not publish registry state or mutate game memory.
-- `mod_panel`: ImGui mod presentation and view-local state, independent of Win32 hooks and D3D9 device lifecycle.
-- `ModManager`: discovery, typed definitions, lifecycle, persistence, and UI snapshots.
-- `PatchRegistry`: active ownership, activation sequence, conflict metadata, and immutable
-  copy-on-write snapshots.
-- `RuntimeResourceCache`: vanilla/last-result retention, targeted invalidation epochs, rebuild
-  planning, and controlled-detach restoration snapshots.
-- `RuntimeDiagnostics`: owned polling worker for pending-definition detection and atomic JSON
-  publication; stops before hook/service shutdown and performs no hot-path filesystem work.
-- `Simoder overlay`: rendering and input only; callbacks invoke `ModManager`.
-- `AsyncLogger`: the only file/console sinks. Producers emit semantic events.
-- `simoder-core` / `simoder-formats`: game-independent TGI, hash, DBPF/RefPack, PROP, TOON, patch and
-  state logic, plus the external codec facade over `dbpf`, `rw4`, `sc-properties` and `sc-format`.
-- Optional MCP and DevBridge executables belong to explicitly enabled service mods. ModLoader owns their process jobs; they inherit the game process integrity level. DevBridge restricts operations to verified windows and capture-bound input.
-- A client-side MCP stdio adapter is a separate client-owned process; gameplay operations must relay to the game-owned service.
+- `simoder-d3d9`: the `d3d9.dll` proxy and forwarding table, PE32 build gate,
+  single-owner bootstrap, Win32 loader/teardown, engine hook registry and seams,
+  region engine, EAWebKit bridge, Base UI host, app windows and developer UI.
+- `ModManager` (`crates/simoder-mods/src/manager/`): discovery, typed definitions,
+  lifecycle, persistence and UI snapshots.
+- `PatchRegistry` (`crates/simoder-mods/src/patch_registry.rs`): active ownership,
+  activation sequence, conflict metadata and immutable generations.
+- `overlay` (`crates/simoder-mods/src/overlay.rs`): DBPF v3 mod overlay packaging,
+  mount-location precedence and TGI/menu-clone reference rewriting.
+- `ui_patch`, `keybinds`, `state_store`, `native_host` (`crates/simoder-mods/`):
+  compositional UI patches, keybinding registry, persisted activation state, and
+  the trusted native-module host with its `native_trust.toon` decisions.
+- `simoder-scripting`: the embedded Luau (`mlua`) and QuickJS (`rquickjs`) VMs,
+  the script scheduler, the PROP reducer, and the Beta cross-mod surfaces
+  (`events`, `interfaces`, `proxy`, `delayedCalls`).
+- `simoder-core`: game-independent TGI, hashing, signature and runtime
+  property-table logic, plus logging primitives.
+- `simoder-formats`: config, strict TOON and persisted-document helpers, region
+  profile/state/city-state parsing, built over `dbpf`, `rw4`, `sc-properties` and
+  `sc-format`.
+- `simoder-crash`: crash handling, build-verified symbolication, consent gating,
+  and the `bridge_observer` / `engine_telemetry` observers.
+- `simoder-typescript`: the local TypeScript/ESM bundling used before a module
+  reaches the QuickJS host.
+- UI: `Simoder-Base` composes the in-game HTML UI inside EAWebKit; `simoder-d3d9`
+  provides the bridge and window host.
 
-`ModManager` does not parse PROP memory, implement hooks, render ImGui, or own log sinks.
+`ModManager` does not parse game memory, implement engine hooks, render UI or own
+log sinks.
 
-## Patch and cache invariants
+## Patch and registry invariants
 
-Activation sequence determines deterministic patch order. Every registered resource block carries
-its stable owner ID and sequence. Same-TGI/same-property changes are recorded as conflicts;
-different properties of the same resource are not conflicts.
+Activation sequence determines deterministic patch order. Every registered
+resource block carries its stable owner ID and sequence. Same-TGI/same-property
+changes are recorded as conflicts; different properties of the same resource are
+not.
 
-Disabling never reverses arithmetic. Each result is recomputed as:
+Disabling never reverses arithmetic. Each result is recomputed from the base value
+plus the currently active ordered patches, in the registry's activation order. A
+registry publication is a new immutable generation; readers hold the snapshot they
+began with, so an in-flight plan cannot observe a half-applied generation.
 
-```text
-retained vanilla + currently active ordered patches
-```
+Runtime writes touch only `value_bits` after verifying the table structure,
+record identity, metadata/type, bounds and arithmetic validity. The compare-before-
+write rule is the safety boundary: a table whose bits no longer match the value the
+plan was computed from is reported, not overwritten.
 
-Targeted invalidation occurs both before and after a registry publication. Per-TGI invalidation
-epochs prevent an in-flight old plan from committing across an ON/OFF transition. Existing cache
-entries retain owned vectors only; the loader never lends these buffers to the game, so invalidation
-cannot create dangling game pointers.
-
-Runtime writes touch only `valueBits` after verifying sorted table structure, record identity,
-metadata/type, bounds, alignment, and finite arithmetic. A multi-property update uses compare/
-exchange and rolls back earlier writes if any later write fails. Detach restores vanilla only when
-the live resource still exactly matches the last committed result.
-
-ON/OFF and active-mod removal reuse the same compare/exchange transaction to rebuild retained live
-PROP instances immediately from vanilla plus the newly published registry generation. ON first
-rereads stable source bytes, allowing an OFF-state `mod.toml` edit to take effect without a
-manual Refresh.
+ON/OFF and active-mod removal publish a new registry generation; a mod's
+`mod.toml` is reread immediately before ON so an edit made while OFF takes effect
+without a manual Refresh.
 
 ## Threading and ownership
 
 - `ModManager` serializes discovery and lifecycle with its own mutex.
-- `PatchRegistry` serializes writers and atomically publishes immutable reader snapshots.
-- `RuntimeResourceCache` has an independent mutex; the hook never takes the manager lock.
-- game-memory value transitions use a small exclusive SRW lock separate from registry/cache locks.
-- `AsyncLogger` copies events into a bounded queue and drains batches on one worker thread.
-- ImGui state stays on the D3D9/window thread; UI snapshots are copied before rendering.
+- `PatchRegistry` serializes writers with an `RwLock` and publishes immutable
+  reader snapshots.
+- `DiagnosticLogPipeline` is a bounded queue; `start_global_logger` drains batches
+  on one background thread and is the only file/console sink.
+- The EAWebKit page, Base UI host and app windows stay on the window thread; UI
+  snapshots are copied before dispatch.
 
-Explicit runtime shutdown closes admission and verifies owned callbacks/scopes
-have drained before disabling hooks and releasing optional services. Disabled hook
-trampolines and the machine owner remain retained until process exit; a stopped
-runtime requires restart. A busy drain retains dependencies for retry. Hook
-retirement is shared with failed initialization. Process exit also releases
-OS job handles; orderly C++ shutdown and abrupt process teardown are distinct
-paths and both need lifecycle coverage.
+Explicit runtime shutdown closes admission and verifies owned callbacks and scopes
+have drained before disabling hooks and releasing optional services. Hook
+trampolines and the process-retained machine owner remain until process exit; a
+stopped runtime requires a restart. A busy drain retains dependencies for retry.
+Hook retirement is shared with failed initialization. Process exit also releases
+OS job handles; orderly shutdown and abrupt process teardown are distinct paths and
+both need lifecycle coverage.
 
 ## Graceful degradation
 
-- unknown game fingerprint or ambiguous signature: no resource hook;
+- unknown game fingerprint or ambiguous signature: no engine hook is installed;
 - malformed/duplicate mod: that entry is `Failed`; other mods continue;
-- UI hook/context failure: runtime mods and game continue without UI;
+- UI host or bridge failure: runtime mods and the game continue without that UI;
 - DeveloperConsole failure: file logging continues;
 - unsafe resource layout/type/value: that resource remains unchanged;
-- existing objects that cannot be recreated safely: only future loads receive the new generation.
+- a mod whose source no longer matches its candidate: the published generation is
+  retained and the change is reported.
 
 Conversion and resource inspection belong to the OpenSCP fork. The obsolete
-standalone validation/conversion and probe executables are retired. Supported scripts run in the sandboxed
-Luau VM. Arbitrary machine-code patching and unverified resource registration are
-not supported runtime capabilities.
+standalone validation/conversion and probe executables are retired. Supported
+scripts run in the sandboxed Luau and QuickJS hosts. Arbitrary machine-code
+patching and unverified resource registration are not supported runtime
+capabilities.
 
 ## Optional AI DevBridge boundary
 
-DevBridge is a separate developer-service process, not linked into d3d9.dll.
-The broker validates same-user pipe access, executable identity and Windows session.
-EA/SimCity targets must pass the configured identity checks. Coordinate actions
-require a fresh capture identity and unchanged client geometry. The service
-inherits the owning game's integrity level; it is not a separately elevated watcher.
+DevBridge is a separate developer-service process owned by Simoder-DevTools, not
+linked into `d3d9.dll`. The broker validates same-user pipe access, executable
+identity and Windows session. EA/SimCity targets must pass the configured identity
+checks. Coordinate actions require a fresh capture identity and unchanged client
+geometry. The service inherits the owning game's integrity level; it is not a
+separately elevated watcher.
 
-UI Automation invocation is preferred when the pointed element exposes `InvokePattern`; CEF and
-DirectX surfaces use foreground input subject to bridge policy. UAC secure-desktop
-interaction and arbitrary process targeting remain unavailable. Game-close actions
-must target the verified game session through the explicit bridge command. Closing
-the game releases ModLoader's job ownership and terminates its developer services.
-Readiness negotiation and graceful service shutdown remain separate acceptance work.
+UI Automation invocation is preferred when the pointed element exposes
+`InvokePattern`; CEF and DirectX surfaces use foreground input subject to bridge
+policy. UAC secure-desktop interaction and arbitrary process targeting remain
+unavailable. Game-close actions must target the verified game session through the
+explicit bridge command. Closing the game releases the loader's job ownership and
+terminates its developer services. Readiness negotiation and graceful service
+shutdown remain separate acceptance work.
 
 ## Deployment and optional authoring
 
 The runtime is one production DLL with statically linked dependencies, including
 Luau compilation. No executable bundle is extracted. Examples and developer
 toolchains belong to DevTools. The TypeScript script compiler is embedded in the
-runtime DLL and invoked through an isolated system worker; native-resource
-authoring tools remain separately installed.
+runtime and re-launches the loaded DLL as an isolated, memory-limited worker
+process; native-resource authoring tools remain separately installed.
 
-Installed current manifests use mod.toml. Retired manifest migration is offline
-DevTools work. Raw-resource integrity validation does not imply registration or
-replacement capability in the game. See [resource contracts](resource-projects.md)
-and [stable input validation](mod-input-validation.md).
+Installed current manifests use `mod.toml`. The runtime rejects a directory that
+still contains a retired `mod.toon` or `project.toml` beside it; migrating those
+formats is DevTools work. Raw-resource integrity validation does not imply
+registration or replacement capability in the game. See
+[resource contracts](resource-projects.md) and
+[stable input validation](mod-input-validation.md).
 
 ## Accepted MCP migration target
 
 The [MCP DevTool architecture](architecture/mcp-devtool.md) and
 [ADR 0001](architecture/decisions/0001-mcp-native-devtool.md) record the accepted
-native-mod, base lifecycle and network-profile direction. Existing executable
-service/stdio descriptions above are the legacy migration baseline, not an
-exception to the game-only MCP contract. Implementation and runtime acceptance
-remain separate from architecture approval.
+native-mod, base lifecycle and network-profile direction. The MCP DevTool and its
+native mod belong to `Simoder-DevTools-MCP`; the game-only MCP contract is not an
+exception for this repository. Implementation and runtime acceptance remain
+separate from architecture approval.

@@ -8,8 +8,8 @@ rename does not establish an independent repository or compatible package.
 | --- | --- |
 | Simoder | Existing single x86 runtime DLL, native game adapters and enforced low-level primitives. Internal implementation headers are not a stable native-mod ABI. |
 | Simoder-OpenSCP | Separate upstream-compliant application/ModStudio fork; owns conversion and resource inspection. Its current branch/PR is excluded from this cleanup; ownership does not claim complete replacement feature parity. |
-| Simoder-Base | Entirely Luau, project-authored public lifecycle/UI/API abstractions; [accepted manager and mod API design](base.md). Not yet extracted as an implemented standalone package. |
-| Simoder-DevTools-MCP | Separate source owner of the existing coherent C# MCP/DevBridge/Core stack and tests. DevTools consumes an explicit clean pinned checkout. Native MCP mod migration remains unimplemented; physical extraction does not establish the target lifecycle/transport/plugin architecture. |
+| Simoder-Base | Entirely Luau, project-authored public lifecycle/UI/API abstractions; [accepted manager and mod API design](base.md). An implemented standalone package in its own repository, versioned by its own `mod.toml`. |
+| Simoder-DevTools-MCP | Separate source owner of the MCP service and its DevBridge integration. DevTools consumes an explicit clean pinned checkout. Native MCP mod migration remains unimplemented; physical extraction does not establish the target lifecycle/transport/plugin architecture. |
 | Simoder-DevTools-Authoring | Authoring CLI, lifecycle checker, templates and editor snippets. Its TS-to-JS compiler is shared with the sibling Simoder runtime checkout; the older Node adapter remains used by the Base UI development build. |
 | Simoder-DevTools-Diagnostics | Diagnostic mod target; current MCP/REA paths provide existing diagnostic operations. Standalone PE/memory probe products are retired; no claim of complete MCP PE feature parity. |
 | Simoder-DevTools-REA | Separate optional host wrapper, reviewed evidence schema and integration guide for externally installed REA. Provider-neutral source ownership only; not third-party REA itself, a provider-specific adapter, or the native Diagnostics mod. DevTools consumes a clean pinned checkout and preserves ordinary `Reverse/` installation. |
@@ -23,15 +23,15 @@ rename does not establish an independent repository or compatible package.
 
 Original DevTools history and published `dirty` checkpoints remain recoverable
 reference. Extracted components start new histories. Active DevTools consumes the
-example package only through an explicit prepared checkout pinned by
-`cmake/simoder-examples.lock.cmake`; no implicit sibling lookup or fetch. Omitting
-that optional dependency omits examples from the DevTools assembly rather than
-copying a second authoritative source tree.
+example package only through an explicit prepared checkout pinned in its own lock
+file; neither this repository nor DevTools performs an implicit sibling lookup or
+fetch. Omitting that optional dependency omits examples from the DevTools assembly
+rather than copying a second authoritative source tree.
 
 Authoring and Examples retain exact SDK-derived declaration artifacts for offline
 source-checkout editor/compiler compatibility. Their SDK locks identify one
 canonical revision and payload hashes; these copies must not evolve separately.
-Authoring validates vendored hashes during CMake configuration and optionally
+Authoring validates vendored hashes during its own build validation and optionally
 checks an explicit clean canonical SDK checkout. Examples runs the equivalent
 provenance check in its package tests. This is prepared-source integrity, not
 signed publisher trust. SDK refreshes require compatibility regression and audit.

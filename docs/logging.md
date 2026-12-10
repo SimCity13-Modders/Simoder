@@ -74,6 +74,3 @@ The executable also imports generic `WriteFile` and C-runtime formatting functio
 not establish that stdout/stderr is an active logging channel. M3 therefore does not redirect
 standard streams or hook `printf`, `fprintf`, or `vsnprintf`. No safe higher-level internal game
 logger has yet been verified. Those channels remain explicitly uncaptured rather than guessed.
-
-Diagnostic package-I/O tracing remains opt-in through `SC13_ENABLE_DISCOVERY_TRACE`; it is not a
-normal logging dependency.

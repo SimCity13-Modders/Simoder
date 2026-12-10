@@ -84,12 +84,16 @@ provider, production task authority, `base` readiness, MCP or new game operation
 
 ## Regression evidence
 
-`simoder-script-scheduler-tests` instruments real create/require/entry/enable/
-tick/disable/close execution, including failed initialization; exercises aggregate
-admission/recovery and log overflow; checks fair visits and runaway isolation;
-and races last-owner removal with shutdown and sink reentry.
-`simoder-script-lifecycle-transaction-tests` checks snapshot reentry from sinks,
-persistence-denied disable and exactly-once retirement. Existing script, PROP,
-resource and authoring tests remain required regression oracles. Passing these
-synthetic tests does not establish installed-game acceptance or suspended-task
-resume behavior, which is not implemented in U3c.
+The scheduler's real coverage is the integration suite in
+`crates/simoder-scripting/tests/`: `vm_luau.rs` and `vm_js.rs` exercise VM
+lifecycle, `require`, sandboxing, timeouts and out-of-memory handling;
+`beta_extensions.rs` covers the scheduler lifecycle, the PROP patch reducer,
+delayed calls and retirement; `cross_vm_hooks.rs` and `cross_mod_collab.rs` cover
+synchronous cross-VM chains and cross-mod events/interfaces; `engine_events.rs`
+covers deterministic subscription fanout and mod-reload cleanup. The original
+`simoder-script-scheduler-tests` / `simoder-script-lifecycle-transaction-tests`
+targets named in earlier drafts are not part of this workspace.
+
+Those tests exercise synthetic fixtures. Passing them does not establish
+installed-game acceptance or suspended-task resume behavior, which is not
+implemented in U3c.

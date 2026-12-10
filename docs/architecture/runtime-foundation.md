@@ -1,6 +1,15 @@
 # Internal runtime foundation (U1)
 
-U1 implements internal ownership and dispatch primitives. It does not deploy the
+Status: **retired C++ baseline.** The Rust tree contains none of the types this page
+names: there is no `RuntimeOwner`, `RuntimeScope`, `RuntimeCommitDomain`,
+`RuntimeLifecycle`, `RequestStop`, `game_window_dispatch` or `ScopeSnapshot` under
+`crates/**`. The ownership, admission and dispatch contracts below were accepted for
+the retired C++ runtime; the Rust runtime that replaced it is organized differently
+(`crates/simoder-d3d9/src/{bootstrap,win32_loader,win32_window_dispatch,runtime}.rs`
+with process-retained hooks). Read the page as design history, not as a description
+of shipped code.
+
+U1 designed internal ownership and dispatch primitives. It does not deploy the
 native-mod SDK, a production authentication provider, Luau base, or a new MCP
 transport. Existing executable services and their authorization remain the migration
 baseline. No new game operation is admitted through these primitives.
@@ -26,7 +35,7 @@ Preparation grants no operation admission. ModManager commits a scope only after
 its registry/persistence transaction; reload prepares a replacement generation.
 An absent production authority provider always denies generic operation requests.
 Synthetic authority construction is compiled into an independent test library,
-never `sc13_core` or `d3d9.dll`, including builds with tests enabled.
+never the retired C++ core or `d3d9.dll`, including builds with tests enabled.
 
 The core and all mod scopes share one `RuntimeCommitDomain`: one serial commit
 lane, monotonically increasing revision, and at most eight queued/running generic
@@ -66,7 +75,7 @@ their verified execution thread before using this generic notification primitive
 
 The core `game_window_dispatch` owns verified current-process/window-thread HWND
 identity, generations, and the original WNDPROC chain. Existing session transport
-uses this router independently of ImGui initialization. Graphics observation binds
+uses this router independently of overlay initialization. Graphics observation binds
 the existing window even when UI initialization fails. Dispatch rejects stale
 window generations and preserves existing thread, permission, and queue checks.
 It introduces no focus or input mechanism.

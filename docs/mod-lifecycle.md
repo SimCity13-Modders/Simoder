@@ -3,9 +3,9 @@
 ## Discovery
 
 `Refresh` scans only immediate real directories under the game-root `mods/`. Symlinks/reparse
-targets are rejected. Current `mod.toml` manifests are parsed into typed models. `mod_candidate` verifies
-input fingerprints before and after preparation with bounded retries. Persistently
-changing inputs are rejected without publishing a partial candidate.
+targets are rejected. Current `mod.toml` manifests are parsed into typed models.
+`manifest::load_stable_candidate` verifies input fingerprints before and after preparation with
+bounded retries. Persistently changing inputs are rejected without publishing a partial candidate.
 
 Directory names are display locations, not identity. The manifest `id` is the stable key. Duplicate
 IDs fail with all conflicting paths. A malformed entry does not stop valid mods.
@@ -25,15 +25,15 @@ Active + changed files -> Changed --OFF--> Inactive --ON--> Active
 Active + removed folder -> Missing + registry removal
 ```
 
-ON validates the complete typed definition, atomically registers all owned patches, invalidates
-only affected TGIs, rebuilds retained live resources, and persists activation order. Immediately
+ON validates the complete typed definition, atomically registers all owned patches and persists
+activation order. Immediately
 before ON, discovery rereads the source files so an edit performed while OFF does not require a
 separate Refresh. A registry or persistence failure leaves no partial patch set. OFF removes
-ownership and immediately rebuilds retained live resources from vanilla plus remaining active mods.
+ownership and publishes a registry generation that no longer contains the mod's patches.
 
 The user activation order in `simoder/state.toon` is the deterministic patch order. Persistence
-uses a sibling temporary file and `MoveFileExW` replacement with write-through. A new installation
-starts with an empty enabled list.
+uses `simoder_formats::write_atomic`: a sibling temporary file, a flush, then an atomic rename
+over the previous document. A new installation starts with an empty enabled list.
 
 ## Refresh policy
 
@@ -54,11 +54,13 @@ the old patch but leaves the entry `Failed` until a later Refresh validates corr
 
 ## Runtime refresh boundary
 
-After registry publication, every retained matching PROP instance is rebuilt transactionally from
-its process-lifetime vanilla snapshot. Invalid or stale addresses are skipped, structural drift is
-never overwritten, and future deserialization uses the same registry generation. A subsystem that
-copied a PROP value into another game-owned object may still require its panel or object to be
-recreated; Simoder does not guess unverified consumer layouts.
+Registry publication is the boundary: each transition publishes a new immutable
+`PatchRegistrySnapshot`, and a consumer that starts after the transition sees it.
+The runtime does not install a PROP deserializer hook in this line, so it neither
+rebuilds nor detaches a live game-owned resource; a future hook must consume the
+published snapshot. A subsystem that copied a PROP value into another game-owned
+object may still require its panel or object to be recreated; Simoder does not
+guess unverified consumer layouts.
 
 ## Sandboxed Luau lifecycle
 

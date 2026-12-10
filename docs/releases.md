@@ -2,11 +2,12 @@
 
 What changed in this line is recorded in [changelog.md](changelog.md).
 
-The CI workflow builds the integrated Windows x86 runtime and synthetic tests on
-Windows 2022. It runs the full `cargo test --workspace` suite (x64 plus the
-`i686-pc-windows-msvc` target), installs into a fresh staging
-directory, verifies exact distribution contents and records the DLL SHA-256.
-It does not install Node.js or ship authoring workers, examples or developer services.
+The CI workflow builds the integrated Windows x86 runtime and runs the synthetic
+tests on Windows 2022. It runs the full `cargo test --workspace` suite (x64 plus
+the `i686-pc-windows-msvc` target), stages the release DLL with the license files
+in a fresh `build/staged` directory, and records the DLL SHA-256 in
+`SHA256SUMS.txt`. It does not install Node.js or ship authoring workers, examples
+or developer services.
 
 The release workflow runs on pushed `vMAJOR.MINOR.PATCH` tags, with an optional
 prerelease suffix. It invokes the same CI workflow, downloads the tested artifact

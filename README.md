@@ -49,7 +49,7 @@ Dev UI scripts are unaffected.
 | `simoder-core` | Core identifiers (`Tgi`), GlassBox FNV-1 hashing, IDA byte-signature scanner, runtime PROP table patching, producer-side path redaction, and the bounded `DiagnosticLogPipeline`. |
 | `simoder-formats` | Binary and text codecs reusing `Simoder-OpenSCP` (`dbpf`, `sc-properties`, `rw4`, `sc-format`), `serde_toon` (`config.toon` / `state.toon`), and `oxilangtag` BCP-47 locale resolution. |
 | `simoder-mods` | Mod discovery, Schema 2 (`simoder.authoring`) and Schema 3 (`simoder.raw-resources`) validation, `PatchRegistry`, DBPF overlay packaging, `ABI v2` `NativeModuleHost`, `HostToolRegistry`, `KeybindRegistry`, and `NativeTrustStore`. |
-| `simoder-scripting` | Dual-engine `ScriptVm` (`Luau` via `mlua` and `JavaScript` ES2023 via `rquickjs`), `ScriptScheduler`, `PreHook`/`PostHook`/`OverrideFunction`, cross-VM proxies, `DelayedCalls`, and `Utils`. |
+| `simoder-scripting` | Dual-engine `ScriptVm` (`Luau` via `mlua` and `JavaScript` ES2020 via `rquickjs`), `ScriptScheduler`, `PreHook`/`PostHook`/`OverrideFunction`, cross-VM proxies, `DelayedCalls`, and `Utils`. |
 | `simoder-crash` | Controlled Beta crash handler, SHA-256 build-verified stack symbolication, Win32 crash report dialog, 14-channel Backend <-> Frontend `EAWebKit` bridge observer (`BridgeTime`), and `SLDelta` v4 / `cEcoGame` rule telemetry. |
 | `simoder-d3d9` | 32-bit x86 `d3d9.dll` proxy export table (`ordinals 16..=38`), PE32 retail build verifier (`goblin`), COM vftable/shader validation, Win32 UI dispatch & `EAWebKit` bridge, `Simoder-Base` host, and `IntegratedSimoderRuntime`. |
 

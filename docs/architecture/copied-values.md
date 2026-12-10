@@ -1,7 +1,14 @@
 # Private copied values and bounded storage
 
-U3b implements the native version-1 copied-value wire contract from the separately
-versioned SDK `Native/value-contract.md`. This private implementation does not
+Status: **retired C++ baseline.** The `sc13::runtime::copied` namespace, `Storage`,
+`Envelope`, `Block` and `Node` types below do not exist under `crates/**`. The live
+cross-VM value transport is `simoder-scripting`'s `vm::cross_vm` module
+(`ProxyArena`, `HookChain`), and the SDK contract this page cites is
+`Simoder-SDK/Native/value-contract.md`. The page records the accepted U3b design and
+is not a description of the Rust implementation.
+
+U3b designed the native version-1 copied-value wire contract from the separately
+versioned SDK `Native/value-contract.md`. This private contract does not
 activate a native semantic facet, authority provider, Lua facade or scheduler.
 There is one parser; future bindings consume its immutable representation rather
 than creating another JSON parser.
@@ -95,13 +102,10 @@ effects and cannot be used as proof of that later gate.
 
 ## Verification
 
-`simoder-copied-value-tests` covers every tag, exact integer boundaries, signed
-zero, finite-only f64, strict strings/UTF-8, duplicate keys (including escaped
-spellings), contiguous JSON literals, ordering, invalid references, shape errors,
-schema mismatch, all inclusive/exceeded SDK sizes, method limits, simultaneous
-copies, owner/global exhaustion, owner-table recycling, alias lifetime, concurrent
-leases and deterministic payload-allocation failure. A test-only nothrow allocator
-interceptor does not introduce a production fault injection interface.
+The U3b `simoder-copied-value-tests` harness named in the original design is not a
+target in this Rust workspace; no automated test in `crates/**` currently covers the
+C++ codec below. The live cross-VM transport's coverage is
+`crates/simoder-scripting/tests/{cross_vm_hooks,cross_mod_collab}.rs`.
 
 No claim of gameplay, Lua scheduling, permission enforcement or crash handling
 follows from these native codec tests. Those remain separate accepted units.
