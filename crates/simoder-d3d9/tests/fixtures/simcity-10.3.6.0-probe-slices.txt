@@ -1,0 +1,44 @@
+# SimCity.exe 10.3.6.0 probe slice fixture (engine-hook-probe authoring input)
+#
+# source image sha256: f48672523a467f63eb0057163a6baced00a03347cda544ff010fe5cd1923c365
+#
+# Derived from the decrypted live image dump
+#   .analysis/city-load-102/live-image2.bin
+#   sha256 f48672523a467f63eb0057163a6baced00a03347cda544ff010fe5cd1923c365
+# with file offset = va - 0x400000 and PE image base 0x400000.
+#
+# Each `bytes=` window is the full verified instruction window at `va`; the authored prefix in
+# bounds_probe.rs must be its first bytes (the fixture test asserts that exact relationship).
+#
+# The authored probe constants in crates/simoder-d3d9/src/region_engine/bounds_probe.rs use
+# *module-relative RVAs* (rva = va - image_base) because the hook resolver checks the prefix at
+# image_base + rva inside .text. The `va`/`target` columns below are the absolute live-image
+# addresses for human cross-checking; `bytes` are the exact instruction bytes at `va`.
+#
+# entry <name> va=<hex> bytes=<hex>
+# branch <id> va=<hex> target=<hex> bytes=<6-byte 0F 8x rel32>
+entry read va=0x005ED820 bytes=81EC8C0300005556578BF1E8
+entry mapcheck va=0x00618030 bytes=5355578B7C24106A008D4424145057
+entry sendresult va=0x00631F80 bytes=8B44240485C0751DE8533CDDFF8B106A00681D
+entry endload va=0x00632C90 bytes=5356578B7C241033DB8BF13BFB7514389EEC01
+entry mapbounds va=0x00431870 bytes=8B4C240485C974608B018B40288D54
+entry terrainstage va=0x005FAD20 bytes=83EC685355568BE957896C242CE83EAFE0FF85
+entry terrainmap va=0x006EF430 bytes=6AFF68F8CFC40064A100000000506489250000
+entry readbe32 va=0x008F15A0 bytes=8B4C24048B018B5030568B74240C6A0456FFD2
+entry initgame va=0x005E8EF0 bytes=8B44240C8B54240481ECD40000005356578BF1
+branch id=1 va=0x005EDB39 target=0x005EE456 bytes=0F8417090000
+branch id=2 va=0x005EDBDB target=0x005EE456 bytes=0F8775080000
+branch id=3 va=0x005EDD68 target=0x005EE456 bytes=0F87E8060000
+branch id=4 va=0x005EDE28 target=0x005EE456 bytes=0F8C28060000
+branch id=5 va=0x005EDE32 target=0x005EE456 bytes=0F8D1E060000
+branch id=6 va=0x005EDE57 target=0x005EE456 bytes=0F84F9050000
+branch id=7 va=0x005EDF82 target=0x005EE456 bytes=0F84CE040000
+branch id=8 va=0x005EDFFF target=0x005EE456 bytes=0F8751040000
+branch id=9 va=0x005EE0B0 target=0x005EE404 bytes=0F8C4E030000
+branch id=10 va=0x005EE0BA target=0x005EE404 bytes=0F8D44030000
+branch id=11 va=0x005EE0E4 target=0x005EE3AE bytes=0F84C4020000
+branch id=12 va=0x005EE127 target=0x005EE456 bytes=0F8429030000
+branch id=13 va=0x005EE144 target=0x005EE456 bytes=0F840C030000
+branch id=14 va=0x005EE174 target=0x005EE456 bytes=0F87DC020000
+branch id=15 va=0x005EE1BD target=0x005EE456 bytes=0F8493020000
+branch id=16 va=0x005EE34F target=0x005EE456 bytes=0F8401010000

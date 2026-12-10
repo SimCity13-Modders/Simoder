@@ -8,26 +8,25 @@
 //!
 //! # Installed surface
 //!
-//! The installer writes exactly these 14 `.text` patches, and
+//! The installer writes exactly these 20 `.text` patches, and
 //! [`RegionEngineHooks::installed`] is accumulated from the patches that actually
 //! succeed, so the loader report cannot drift from this list:
 //!
-//! - four detours that own process state: `cZoningGrid::Init` / `cZoningGrid::Shutdown`
-//!   (RAII external chunk buffer) and the `cTerrainGfx` `flatScale` / `maxScale` setters;
+//! - nine detours that own process state: `cZoningGrid::Init` / `cZoningGrid::Shutdown`
+//!   (RAII external chunk buffer), the `cTerrainGfx` `flatScale` / `maxScale` setters, and the
+//!   five `cZoningGrid` inner consumers;
 //! - five `imm32` operand patches: `StampTheMaps` `stampHalf`, `controlExtentX`,
 //!   `controlExtentY`, shader slot `730`, and the camera glide constraint;
-//! - five mid-function stubs: the `cEcoGame` grid pair, the `cTerrainGfx` physics face,
-//!   the `BuildMapBlockingGeometry` `f0` stride, `StampTheMaps` `stampWidth`, and
+//! - six mid-function stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the `cTerrainGfx`
+//!   physics face, the `BuildMapBlockingGeometry` `f0` stride, `StampTheMaps` `stampWidth`, and
 //!   `CreatePixelShaderCache` (the `4 km`..`32 km` `ps_3_0` substitution).
 //!
 //! # Verified but not patched
 //!
-//! The other 12 of the 26 [`RegionSeam`] entries are resolved and prefix-checked only. They are
-//! inventory and verification anchors, not silent no-ops: `EcoGameBounds` (a computed
-//! `fld`/`fstp` `PlayArea` store with no immediate operand) and `TerrainSlot658` (a
-//! constant-buffer slot id, not a dimension), `UpdatePhysicsMap`, `TerrainGfxFillFromProps`,
-//! `CollisionAddTerrain`, `ZoningGameInitCall`, the five `cZoningGrid` inner consumers covered by
-//! [`super::ZONING_GRID_INNER_DISPATCH`], and `CombineEcomapsForActiveLayer`. See
+//! The other 6 of the 26 [`RegionSeam`] entries are resolved and prefix-checked only. They are
+//! inventory and verification anchors, not silent no-ops: `TerrainSlot658` (a constant-buffer
+//! slot id, not a dimension), `UpdatePhysicsMap`, `TerrainGfxFillFromProps`, `CollisionAddTerrain`,
+//! `ZoningGameInitCall`, and `CombineEcomapsForActiveLayer`. See
 //! `docs/architecture/region-engine.md` for the split.
 
 use std::ffi::c_void;
@@ -38,15 +37,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 
 use crate::hooks::seams::{RegionSeam, ResolvedRegionSeams};
+#[cfg(feature = "engine-hook-probe")]
+use crate::hooks::spec::{InstallKind, TargetProfile, TargetSpec, resolve_target};
 use super::shader_ps30::{
     COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, is_copy_control_map_shader,
 };
 use super::stubs::{
-    emit_create_pixel_shader_stub, emit_ecogame_grid_stub, emit_f0_shift_stub,
-    emit_physics_face_stub, emit_stamp_width_stub,
+    emit_create_pixel_shader_stub, emit_ecogame_bounds_stub, emit_ecogame_grid_stub,
+    emit_f0_shift_stub, emit_physics_face_stub, emit_stamp_width_stub,
 };
+#[cfg(feature = "engine-hook-probe")]
+use super::stubs::{emit_caller_capture_stub, emit_read_failure_marker_stub};
 use super::{ZONING_GRID_INNER_DISPATCH, global_region_registry, global_zoning_grid_manager};
+#[cfg(feature = "zoning-grid-probe")]
+use super::zoning_grid_probe::{self, Consumer};
 use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
+#[cfg(feature = "zoning-grid-probe")]
+use std::time::{Duration, Instant};
 use crate::win32_memory::{PAGE_EXECUTE_READWRITE, PageProtectGuard};
 use crate::win32_pointer_slot::with_slot_protection;
 
@@ -188,6 +195,467 @@ static ORIG_ZONING_PARCEL_QUERY: OnceLock<ZoningGridParcelQueryFn> = OnceLock::n
 static ORIG_TERRAIN_SCALE: OnceLock<TerrainScaleSetterFn> = OnceLock::new();
 static ORIG_TERRAIN_MAX_SCALE: OnceLock<TerrainScaleSetterFn> = OnceLock::new();
 
+#[cfg(feature = "engine-hook-probe")]
+type EcoGameReadFn = unsafe extern "thiscall" fn(usize, usize, usize, usize, usize, usize) -> u8;
+#[cfg(feature = "engine-hook-probe")]
+type EcoMapCountCheckFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> u8;
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_ECO_GAME_READ: OnceLock<EcoGameReadFn> = OnceLock::new();
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_ECO_MAP_COUNT_CHECK: OnceLock<EcoMapCountCheckFn> = OnceLock::new();
+
+/// `engine-hook-probe` observer for `cEcoGame::Read` (`0x005ED820`).
+///
+/// Forwards the exact `thiscall` (five stack words, `AL` result) to the verified trampoline and
+/// logs one `REGION_ECO_READ` line after the retail body returns. That is the moment the
+/// `EcoGameBounds` write and the derived play-cell fields are already in place and the per-map
+/// count checks inside `Read` have run.
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour: `ECX = this` is a live `cEcoGame`, the five
+/// stack words are the caller's untouched arguments, and the trampoline replays the verified
+/// `sub esp,38Ch` prologue.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "thiscall" fn hook_eco_game_read(
+    this: usize,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+    arg4: usize,
+    arg5: usize,
+) -> u8 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    bounds_probe::READ_CALLS.fetch_add(1, Ordering::AcqRel);
+    bounds_probe::FAILURE_SITE.store(0, Ordering::Release);
+    let result = match ORIG_ECO_GAME_READ.get().copied() {
+        // SAFETY: The trampoline and the five forwarded words reproduce the verified retail call.
+        Some(original) => unsafe { original(this, arg1, arg2, arg3, arg4, arg5) },
+        None => 0,
+    };
+    probe_eco_game_read(this, result);
+    result
+}
+
+/// Read six `f32` values at `this + offset` through the bounded memory helper.
+#[cfg(feature = "engine-hook-probe")]
+fn read_six_floats(this: usize, offset: usize) -> Option<[f32; 6]> {
+    let mut raw = [0u8; 24];
+    if !read_bytes_exact(this + offset, &mut raw) {
+        return None;
+    }
+    let mut values = [0f32; 6];
+    for (index, value) in values.iter_mut().enumerate() {
+        let base = index * 4;
+        *value = f32::from_le_bytes([raw[base], raw[base + 1], raw[base + 2], raw[base + 3]]);
+    }
+    Some(values)
+}
+
+/// Log the post-`InitGame` `cEcoGame` PlayArea state and the `Read` result.
+#[cfg(feature = "engine-hook-probe")]
+fn probe_eco_game_read(this: usize, result: u8) {
+    use crate::region_engine::bounds_probe::{self, EcoGameReadSample};
+    use std::sync::atomic::Ordering;
+
+    let mut grid_raw = [0u8; 8];
+    let grid = read_bytes_exact(this + bounds_probe::MAP_BOUNDS_OFFSET, &mut grid_raw).then(|| {
+        [
+            i32::from_le_bytes([grid_raw[0], grid_raw[1], grid_raw[2], grid_raw[3]]),
+            i32::from_le_bytes([grid_raw[4], grid_raw[5], grid_raw[6], grid_raw[7]]),
+        ]
+    });
+    let sample = EcoGameReadSample {
+        this_ptr: this,
+        result,
+        failure_site: bounds_probe::FAILURE_SITE.load(Ordering::Acquire),
+        grid,
+        play_area: read_six_floats(this, bounds_probe::PLAY_AREA_MIRROR_OFFSET),
+        play_cell: read_six_floats(this, bounds_probe::PLAY_CELL_FIELDS_OFFSET),
+    };
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region.probe",
+        &sample.record(),
+    );
+}
+
+/// `engine-hook-probe` observer for the per-EcoMap serialized-cell-count check (`0x00618030`).
+///
+/// Forwards the exact `thiscall` (three stack words, `AL` result) to the verified trampoline and
+/// logs the map object's expected `width x height` together with the check result.
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour: `ECX = this` is the `cEcoMap` being read and the
+/// trampoline replays the verified three-push prologue.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "thiscall" fn hook_eco_map_count_check(
+    this: usize,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+) -> u8 {
+    let result = match ORIG_ECO_MAP_COUNT_CHECK.get().copied() {
+        // SAFETY: The trampoline and the three forwarded words reproduce the verified retail call.
+        Some(original) => unsafe { original(this, arg1, arg2, arg3) },
+        None => 0,
+    };
+    probe_eco_map_count_check(this, result);
+    result
+}
+
+/// Log the per-map expected dimensions and the serialized-cell-count check result.
+#[cfg(feature = "engine-hook-probe")]
+fn probe_eco_map_count_check(this: usize, result: u8) {
+    use crate::region_engine::bounds_probe::EcoMapCheckSample;
+
+    let read_i32 = |offset: usize| -> Option<i32> {
+        let mut raw = [0u8; 4];
+        read_bytes_exact(this + offset, &mut raw)
+            .then(|| i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    };
+    let sample = EcoMapCheckSample {
+        this_ptr: this,
+        width: read_i32(8),
+        height: read_i32(0x0C),
+        result,
+    };
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region.probe",
+        &sample.record(),
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Load-result and terrain-stage observers (`engine-hook-probe` only).
+//
+// Each entry detour is installed through a caller-capture stub, so the observer can log the
+// retail return address (`caller_rva = caller_va - image_base`) of the code that reached it.
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(feature = "engine-hook-probe")]
+type SendRegionLoadResultFn = unsafe extern "stdcall" fn(u32) -> u32;
+#[cfg(feature = "engine-hook-probe")]
+type EndRegionLoadFn = unsafe extern "thiscall" fn(usize, u32, u32) -> u32;
+#[cfg(feature = "engine-hook-probe")]
+type MapBoundsPropertyFn = unsafe extern "cdecl" fn(usize, u32, usize, usize) -> u8;
+#[cfg(feature = "engine-hook-probe")]
+type TerrainBoundsStageFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> u32;
+#[cfg(feature = "engine-hook-probe")]
+type TerrainMapBuildFn = unsafe extern "thiscall" fn(usize, u32, u32, u32, u32) -> u32;
+#[cfg(feature = "engine-hook-probe")]
+type ReadBe32Fn = unsafe extern "cdecl" fn(usize, usize, u32) -> u8;
+#[cfg(feature = "engine-hook-probe")]
+type EcoGameInitFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> u8;
+
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_SEND_REGION_LOAD_RESULT: OnceLock<SendRegionLoadResultFn> = OnceLock::new();
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_END_REGION_LOAD: OnceLock<EndRegionLoadFn> = OnceLock::new();
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_MAP_BOUNDS_PROPERTY: OnceLock<MapBoundsPropertyFn> = OnceLock::new();
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_TERRAIN_BOUNDS_STAGE: OnceLock<TerrainBoundsStageFn> = OnceLock::new();
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_TERRAIN_MAP_BUILD: OnceLock<TerrainMapBuildFn> = OnceLock::new();
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_READ_BE32: OnceLock<ReadBe32Fn> = OnceLock::new();
+#[cfg(feature = "engine-hook-probe")]
+static ORIG_ECO_GAME_INIT: OnceLock<EcoGameInitFn> = OnceLock::new();
+
+/// Read a little-endian `i32` through the bounded memory helper.
+#[cfg(feature = "engine-hook-probe")]
+fn read_i32_at(address: usize) -> Option<i32> {
+    let mut raw = [0u8; 4];
+    read_bytes_exact(address, &mut raw).then(|| i32::from_le_bytes(raw))
+}
+
+/// Read a little-endian `u32` through the bounded memory helper.
+#[cfg(feature = "engine-hook-probe")]
+fn read_u32_at(address: usize) -> Option<u32> {
+    let mut raw = [0u8; 4];
+    read_bytes_exact(address, &mut raw).then(|| u32::from_le_bytes(raw))
+}
+
+/// Log one probe record line.
+#[cfg(feature = "engine-hook-probe")]
+fn log_probe_record(record: &str) {
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region.probe",
+        record,
+    );
+}
+
+/// `SC::cGameAppMode::SendRegionLoadResult` observer: logs the result code and caller.
+///
+/// # Safety
+///
+/// Only reachable through the caller-capture stub + `E9` detour: the verified `stdcall` argument
+/// and return convention (`ret 4`) are preserved, and the trampoline replays the verified entry.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "stdcall" fn hook_send_region_load_result(result: u32) -> u32 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    let caller_va = bounds_probe::SEND_RESULT_CALLER.load(Ordering::Acquire);
+    let output = match ORIG_SEND_REGION_LOAD_RESULT.get().copied() {
+        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded argument.
+        Some(original) => unsafe { original(result) },
+        None => 0,
+    };
+    log_probe_record(
+        &bounds_probe::LoadResultSample {
+            caller_va,
+            result,
+        }
+        .record(),
+    );
+    output
+}
+
+/// `SC::cGameAppMode::EndRegionLoad` observer: logs the caller, both arguments and post-return
+/// state fields of `cGameAppMode`.
+///
+/// # Safety
+///
+/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
+/// two stack arguments and `ret 8` convention are preserved, and the trampoline replays the entry.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "thiscall" fn hook_end_region_load(this: usize, result: u32, flag: u32) -> u32 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    let caller_va = bounds_probe::END_LOAD_CALLER.load(Ordering::Acquire);
+    let output = match ORIG_END_REGION_LOAD.get().copied() {
+        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
+        Some(original) => unsafe { original(this, result, flag) },
+        None => 0,
+    };
+    let state = read_u32_at(this + 0x17C)
+        .zip(read_u32_at(this + 0x180))
+        .zip(read_u32_at(this + 0x1EC))
+        .map(|((pending, code), loading)| [pending, code, loading]);
+    log_probe_record(
+        &bounds_probe::EndRegionLoadSample {
+            caller_va,
+            this_ptr: this,
+            result,
+            flag,
+            state,
+        }
+        .record(),
+    );
+    output
+}
+
+/// `MapBounds` property-array observer: logs the script property values terrain code still reads.
+///
+/// # Safety
+///
+/// Only reachable through the caller-capture stub + `E9` detour: the verified `cdecl` layout (four
+/// stack arguments, caller cleanup, `AL` result) is preserved, and the trampoline replays the
+/// verified entry. The two out-parameters are only ever dereferenced through `read_*_at`.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "cdecl" fn hook_map_bounds_property(
+    manager: usize,
+    property_id: u32,
+    out_count: usize,
+    out_data: usize,
+) -> u8 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    let caller_va = bounds_probe::MAP_BOUNDS_CALLER.load(Ordering::Acquire);
+    let result = match ORIG_MAP_BOUNDS_PROPERTY.get().copied() {
+        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
+        Some(original) => unsafe { original(manager, property_id, out_count, out_data) },
+        None => 0,
+    };
+    if property_id == bounds_probe::MAP_BOUNDS_PROPERTY_ID {
+        let count = read_i32_at(out_count);
+        let values = read_u32_at(out_data)
+            .and_then(|data| {
+                read_i32_at(data as usize).zip(read_i32_at(data as usize + 4))
+            })
+            .map(|(x, y)| [x, y]);
+        log_probe_record(
+            &bounds_probe::MapBoundsReadSample {
+                caller_va,
+                count,
+                values,
+                ok: result != 0,
+            }
+            .record(),
+        );
+    }
+    result
+}
+
+/// Terrain bounds stage observer: logs the caller, `this` and the three forwarded arguments.
+///
+/// # Safety
+///
+/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
+/// three stack arguments and `ret 12` convention are preserved.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "thiscall" fn hook_terrain_bounds_stage(
+    this: usize,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+) -> u32 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    let caller_va = bounds_probe::TERRAIN_STAGE_CALLER.load(Ordering::Acquire);
+    log_probe_record(
+        &bounds_probe::TerrainStageSample {
+            caller_va,
+            this_ptr: this,
+            args: [arg1, arg2, arg3],
+        }
+        .record(),
+    );
+    match ORIG_TERRAIN_BOUNDS_STAGE.get().copied() {
+        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
+        Some(original) => unsafe { original(this, arg1, arg2, arg3) },
+        None => 0,
+    }
+}
+
+/// Terrain map builder observer: logs the mip-size stage's computed map dimensions.
+///
+/// # Safety
+///
+/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
+/// four stack arguments and `ret 16` convention are preserved.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "thiscall" fn hook_terrain_map_build(
+    this: usize,
+    width: u32,
+    height: u32,
+    count: u32,
+    mip_count: u32,
+) -> u32 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    let caller_va = bounds_probe::TERRAIN_MAP_CALLER.load(Ordering::Acquire);
+    let output = match ORIG_TERRAIN_MAP_BUILD.get().copied() {
+        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
+        Some(original) => unsafe { original(this, width, height, count, mip_count) },
+        None => 0,
+    };
+    let dims = read_i32_at(this + 0x10)
+        .zip(read_i32_at(this + 0x14))
+        .zip(read_i32_at(this + 0x18))
+        .zip(read_i32_at(this + 0x1C))
+        .map(|(((a, b), c), d)| [a, b, c, d]);
+    log_probe_record(
+        &bounds_probe::TerrainMapSample {
+            caller_va,
+            this_ptr: this,
+            args: [width, height, count, mip_count],
+            dims,
+        }
+        .record(),
+    );
+    output
+}
+
+/// Big-endian stream reader observer: logs the raw serialized EcoMap cell count that the per-map
+/// check at `0x00618030` compares with `width * height`.
+///
+/// # Safety
+///
+/// Only reachable through the caller-capture stub + `E9` detour: the verified `cdecl` layout
+/// (three stack arguments, caller cleanup, `AL` result) is preserved, and the trampoline replays
+/// the verified entry. The out-parameter is only dereferenced through `read_u32_at`.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "cdecl" fn hook_read_be32(stream: usize, out: usize, skip_swap: u32) -> u8 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    let caller_va = bounds_probe::READ_BE32_CALLER.load(Ordering::Acquire);
+    let result = match ORIG_READ_BE32.get().copied() {
+        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
+        Some(original) => unsafe { original(stream, out, skip_swap) },
+        None => 0,
+    };
+    let caller_rva = caller_va.wrapping_sub(bounds_probe::image_base());
+    let (header_start, header_end) = bounds_probe::ECO_GAME_HEADER_READ_RANGE;
+    if (header_start..=header_end).contains(&caller_rva) {
+        log_probe_record(
+            &bounds_probe::EcoStreamHeaderSample {
+                caller_va,
+                value: read_u32_at(out),
+                ok: result != 0,
+            }
+            .record(),
+        );
+    }
+    if caller_rva == bounds_probe::MAP_COUNT_READ_CALLER_RVA {
+        log_probe_record(
+            &bounds_probe::MapCountReadSample {
+                caller_va,
+                count: read_u32_at(out),
+                ok: result != 0,
+            }
+            .record(),
+        );
+    }
+    result
+}
+
+/// `cEcoGame::InitGame` observer: logs the caller, instance and three factory arguments.
+///
+/// # Safety
+///
+/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
+/// three stack arguments and `ret 0Ch` convention are preserved, and the trampoline replays the
+/// verified entry.
+#[cfg(feature = "engine-hook-probe")]
+unsafe extern "thiscall" fn hook_eco_game_init(
+    this: usize,
+    arg1: usize,
+    arg2: usize,
+    arg3: usize,
+) -> u8 {
+    use crate::region_engine::bounds_probe;
+    use std::sync::atomic::Ordering;
+
+    let caller_va = bounds_probe::INIT_CALLER.load(Ordering::Acquire);
+    let result = match ORIG_ECO_GAME_INIT.get().copied() {
+        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
+        Some(original) => unsafe { original(this, arg1, arg2, arg3) },
+        None => 0,
+    };
+    let fields = read_u32_at(this + 0x10)
+        .zip(read_u32_at(this + 0x14))
+        .zip(read_u32_at(this + 0x404))
+        .zip(read_u32_at(this + 0x3D4))
+        .zip(read_u32_at(this + 0x544))
+        .map(|((((scripts, at14), at404), at3d4), at544)| [scripts, at14, at404, at3d4, at544]);
+    log_probe_record(
+        &bounds_probe::EcoGameInitSample {
+            caller_va,
+            this_ptr: this,
+            args: [arg1, arg2, arg3],
+            fields,
+        }
+        .record(),
+    );
+    result
+}
+
 /// `cZoningGrid::Init` detour: bind or drop the RAII external chunk buffer for `this`.
 ///
 /// Retail `Init` keeps the stock inline `49 × 36` byte chunk array at `[this + 0x00]` (the array
@@ -212,6 +680,21 @@ unsafe extern "thiscall" fn hook_zoning_grid_init(
 ) -> usize {
     if let Some(profile) = global_region_registry().active_profile() {
         let _ = global_zoning_grid_manager().allocate_for_grid(this, min_x, min_z, &profile);
+        #[cfg(feature = "zoning-grid-probe")]
+        if let Some((grid_side, chunk_count, byte_size)) =
+            global_zoning_grid_manager().with_grid(this, |grid| {
+                (grid.grid_side(), grid.chunk_count(), grid.byte_size())
+            })
+        {
+            crate::win32_loader::emit_log(
+                simoder_core::LogLevel::Info,
+                simoder_core::LogSourceType::Loader,
+                "simoder.region",
+                &format!(
+                    "ZONING_GRID_PROBE init this=0x{this:08X} gridSide={grid_side} chunks={chunk_count} bytes={byte_size}"
+                ),
+            );
+        }
     } else {
         let _ = global_zoning_grid_manager().release_grid(this);
     }
@@ -308,6 +791,32 @@ unsafe extern "thiscall" fn hook_zoning_grid_shutdown(this: usize) {
     }
 }
 
+/// Emit the accumulated [`zoning_grid_probe::Summary`] to the loader log at most once per second.
+///
+/// `zoning-grid-probe` only. The detours call this after they release the zoning-grid lock, so the
+/// summary reads the atomics without holding the storage mutex.
+#[cfg(feature = "zoning-grid-probe")]
+fn emit_zoning_grid_probe_summary_if_due() {
+    static LAST_EMIT: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    {
+        let mut last_emit = LAST_EMIT.lock();
+        if (*last_emit)
+            .is_some_and(|previous| now.duration_since(previous) < Duration::from_millis(1000))
+        {
+            return;
+        }
+        *last_emit = Some(now);
+    }
+    let summary = zoning_grid_probe::snapshot();
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &zoning_grid_probe::format_summary(&summary),
+    );
+}
+
 /// Free the parcel's slot in the external chunk storage and clear its retail identity.
 ///
 /// `mChunkId` / `mSlot` are full 32-bit `int32_t` at `cLotParcel + 0x44` / `+0x48`
@@ -329,9 +838,24 @@ unsafe fn remove_parcel_from_grid(grid: &mut super::ExternalZoningGrid, parcel: 
     if slot >= 0 {
         if chunk_id >= 0 {
             if let Some(store) = grid.slot_store_mut(chunk_id as usize) {
+                #[cfg(feature = "zoning-grid-probe")]
+                {
+                    if store.free(slot as u32) {
+                        zoning_grid_probe::record_chunk(chunk_id as u32);
+                        zoning_grid_probe::record_removal();
+                    }
+                }
+                #[cfg(not(feature = "zoning-grid-probe"))]
                 store.free(slot as u32);
             }
         } else {
+            #[cfg(feature = "zoning-grid-probe")]
+            {
+                if grid.unplaced_slots_mut().free(slot as u32) {
+                    zoning_grid_probe::record_removal();
+                }
+            }
+            #[cfg(not(feature = "zoning-grid-probe"))]
             grid.unplaced_slots_mut().free(slot as u32);
         }
     }
@@ -358,6 +882,11 @@ unsafe extern "thiscall" fn hook_zoning_grid_remove_parcel(this: usize, parcel: 
             unsafe { remove_parcel_from_grid(grid, parcel) };
         })
         .is_some();
+    #[cfg(feature = "zoning-grid-probe")]
+    {
+        zoning_grid_probe::record_call(Consumer::RemoveParcel, dispatched);
+        emit_zoning_grid_probe_summary_if_due();
+    }
     if dispatched {
         return;
     }
@@ -421,6 +950,11 @@ unsafe extern "thiscall" fn hook_zoning_grid_point_query(
         // SAFETY: `point` and `out` are the caller's live buffers.
         unsafe { point_query_grid(grid, point, max_results, out) }
     });
+    #[cfg(feature = "zoning-grid-probe")]
+    {
+        zoning_grid_probe::record_call(Consumer::PointQuery, dispatched.is_some());
+        emit_zoning_grid_probe_summary_if_due();
+    }
     if let Some(count) = dispatched {
         return count;
     }
@@ -532,11 +1066,18 @@ unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usiz
             Some((chunk, slot)) => {
                 std::ptr::write_unaligned((parcel + 0x44) as *mut i32, chunk as i32);
                 std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
+                #[cfg(feature = "zoning-grid-probe")]
+                {
+                    zoning_grid_probe::record_chunk(chunk as u32);
+                    zoning_grid_probe::record_insert();
+                }
             }
             None => {
                 let slot = grid.insert_unplaced(key);
                 std::ptr::write_unaligned((parcel + 0x44) as *mut i32, -1);
                 std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
+                #[cfg(feature = "zoning-grid-probe")]
+                zoning_grid_probe::record_insert();
             }
         }
     }
@@ -558,6 +1099,11 @@ unsafe extern "thiscall" fn hook_zoning_grid_add_or_update_parcel(this: usize, p
             unsafe { upsert_parcel_in_grid(grid, this, parcel) };
         })
         .is_some();
+    #[cfg(feature = "zoning-grid-probe")]
+    {
+        zoning_grid_probe::record_call(Consumer::AddOrUpdateParcel, dispatched);
+        emit_zoning_grid_probe_summary_if_due();
+    }
     if dispatched {
         return;
     }
@@ -627,6 +1173,11 @@ unsafe extern "thiscall" fn hook_zoning_grid_poly_query(
         // SAFETY: `points` and `out` are the caller's live buffers.
         unsafe { poly_query_grid(grid, points, count, max_results, out) }
     });
+    #[cfg(feature = "zoning-grid-probe")]
+    {
+        zoning_grid_probe::record_call(Consumer::PolyQuery, dispatched.is_some());
+        emit_zoning_grid_probe_summary_if_due();
+    }
     if let Some(collected) = dispatched {
         return collected;
     }
@@ -707,6 +1258,11 @@ unsafe extern "thiscall" fn hook_zoning_grid_parcel_query(
         // SAFETY: `parcel` and `out` are the caller's live buffers.
         unsafe { parcel_query_grid(grid, this, parcel, max_results, out) }
     });
+    #[cfg(feature = "zoning-grid-probe")]
+    {
+        zoning_grid_probe::record_call(Consumer::ParcelQuery, dispatched.is_some());
+        emit_zoning_grid_probe_summary_if_due();
+    }
     if let Some(collected) = dispatched {
         return collected;
     }
@@ -908,8 +1464,27 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
 
         let eco_va = va(RegionSeam::EcoGameGrid)?;
         let eco_flag_ptr = (&raw const *registry.custom_active_flag()) as usize as u32;
+        // Instance gate: `cEcoGame::InitGame` may only take the custom dimensions when the
+        // instance is the city game; `cEcoGame::Read` stores the EGB environment at
+        // `[this+0x3D4]` before InitGame, so the stub compares it with the active profile id.
+        let eco_environment_ptr = (&raw const scalars.environment_id) as usize as u32;
         let eco_stub = prepare_mid_stub(&mut page, eco_va, 12, |code| {
-            emit_ecogame_grid_stub(code, scalars.eco_side_pair.as_ptr() as u32, eco_flag_ptr);
+            emit_ecogame_grid_stub(
+                code,
+                scalars.eco_side_pair.as_ptr() as u32,
+                eco_flag_ptr,
+                eco_environment_ptr,
+            );
+        })?;
+
+        let bounds_va = va(RegionSeam::EcoGameBounds)?;
+        let bounds_stub = prepare_mid_stub(&mut page, bounds_va, 11, |code| {
+            emit_ecogame_bounds_stub(
+                code,
+                scalars.play_area_bounds.as_ptr() as u32,
+                eco_flag_ptr,
+                eco_environment_ptr,
+            );
         })?;
 
         let phys_va = va(RegionSeam::TerrainPhysicsFace)?;
@@ -945,6 +1520,185 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
                 eco_flag_ptr,
             );
         })?;
+
+        // `engine-hook-probe` only: entry observers for `cEcoGame::Read` and the per-map
+        // serialized-cell-count check, plus one marker stub per conditional `Read` failure branch.
+        // Their trampolines/stubs live in the same sealed W^X page and are never part of the
+        // counted bootstrap batch, so the release surface and its 20-patch guard are unchanged.
+        #[cfg(feature = "engine-hook-probe")]
+        let probe_patches = {
+            use crate::region_engine::bounds_probe;
+
+            let resolve_probe =
+                |rva: u32, prefix: &'static [u8]| -> Result<u32, String> {
+                    let spec = TargetSpec::new(
+                        InstallKind::EntryDetour,
+                        vec![TargetProfile::pinned_hint(rva, prefix)],
+                    );
+                    resolve_target(&snapshot.as_view(), build_sha256, &spec)
+                        .map_err(|_| {
+                            format!(
+                                "engine-hook-probe target at RVA 0x{rva:08X} failed prefix verification"
+                            )
+                        })?
+                        .location
+                        .as_address()
+                        .ok_or_else(|| {
+                            format!(
+                                "engine-hook-probe target at RVA 0x{rva:08X} resolved to a slot"
+                            )
+                        })
+                };
+
+            let read_va = resolve_probe(
+                bounds_probe::ECO_GAME_READ_RVA,
+                bounds_probe::ECO_GAME_READ_PREFIX,
+            )?;
+            let read_trampoline = prepare_trampoline(&mut page, read_va, 6)?;
+            let _ = ORIG_ECO_GAME_READ
+                .set(std::mem::transmute::<usize, EcoGameReadFn>(read_trampoline));
+
+            let check_va = resolve_probe(
+                bounds_probe::ECO_MAP_COUNT_CHECK_RVA,
+                bounds_probe::ECO_MAP_COUNT_CHECK_PREFIX,
+            )?;
+            let check_trampoline = prepare_trampoline(&mut page, check_va, 7)?;
+            let _ = ORIG_ECO_MAP_COUNT_CHECK
+                .set(std::mem::transmute::<usize, EcoMapCountCheckFn>(check_trampoline));
+
+            let record_addr = (&raw const bounds_probe::FAILURE_SITE) as usize as u32;
+            let image_base = snapshot.as_view().image_base;
+            bounds_probe::set_image_base(image_base);
+            let mut marker_patches = Vec::with_capacity(bounds_probe::READ_FAILURE_BRANCH_COUNT);
+            for branch in bounds_probe::READ_FAILURE_BRANCHES {
+                let site = resolve_probe(branch.rva, branch.prefix)?;
+                let stub = page.alloc_slice(26)?;
+                let mut code = Vec::with_capacity(26);
+                emit_read_failure_marker_stub(
+                    &mut code,
+                    stub as usize as u32,
+                    record_addr,
+                    branch.id,
+                    site.wrapping_add(6),
+                    image_base.wrapping_add(branch.target_rva),
+                    branch.condition,
+                );
+                if code.len() != 26 {
+                    return Err(format!(
+                        "engine-hook-probe marker stub for branch {} is {} bytes, expected 26",
+                        branch.id,
+                        code.len()
+                    ));
+                }
+                copy_nonoverlapping(code.as_ptr(), stub, code.len());
+                marker_patches.push((site, stub as usize));
+            }
+
+            // Load-result and terrain-stage observers: one caller-capture stub each, installed at
+            // the verified entry after the page is sealed. The Rust observers do the logging.
+            fn caller_addr(static_addr: &'static std::sync::atomic::AtomicU32) -> u32 {
+                static_addr as *const std::sync::atomic::AtomicU32 as usize as u32
+            }
+            let mut capture_patches = Vec::new();
+            let mut prepare_capture =
+                |page: &mut TrampolinePage,
+                 rva: u32,
+                 prefix: &'static [u8],
+                 stolen_len: usize,
+                 caller_record_addr: u32,
+                 observer_va: u32|
+                 -> Result<usize, String> {
+                    let site = resolve_probe(rva, prefix)?;
+                    let trampoline = prepare_trampoline(page, site, stolen_len)?;
+                    let stub = page.alloc_slice(18)?;
+                    let mut code = Vec::with_capacity(18);
+                    emit_caller_capture_stub(
+                        &mut code,
+                        stub as usize as u32,
+                        observer_va,
+                        caller_record_addr,
+                    );
+                    if code.len() != 18 {
+                        return Err(format!(
+                            "engine-hook-probe caller-capture stub at RVA 0x{rva:08X} is {} bytes, expected 18",
+                            code.len()
+                        ));
+                    }
+                    copy_nonoverlapping(code.as_ptr(), stub, code.len());
+                    capture_patches.push((site, stolen_len, stub as usize));
+                    Ok(trampoline)
+                };
+            let trampoline = prepare_capture(
+                &mut page,
+                bounds_probe::SEND_REGION_LOAD_RESULT_RVA,
+                bounds_probe::SEND_REGION_LOAD_RESULT_PREFIX,
+                6,
+                caller_addr(&bounds_probe::SEND_RESULT_CALLER),
+                hook_send_region_load_result as *const () as usize as u32,
+            )?;
+            let _ = ORIG_SEND_REGION_LOAD_RESULT
+                .set(std::mem::transmute::<usize, SendRegionLoadResultFn>(trampoline));
+            let trampoline = prepare_capture(
+                &mut page,
+                bounds_probe::END_REGION_LOAD_RVA,
+                bounds_probe::END_REGION_LOAD_PREFIX,
+                7,
+                caller_addr(&bounds_probe::END_LOAD_CALLER),
+                hook_end_region_load as *const () as usize as u32,
+            )?;
+            let _ = ORIG_END_REGION_LOAD
+                .set(std::mem::transmute::<usize, EndRegionLoadFn>(trampoline));
+            let trampoline = prepare_capture(
+                &mut page,
+                bounds_probe::MAP_BOUNDS_PROPERTY_RVA,
+                bounds_probe::MAP_BOUNDS_PROPERTY_PREFIX,
+                6,
+                caller_addr(&bounds_probe::MAP_BOUNDS_CALLER),
+                hook_map_bounds_property as *const () as usize as u32,
+            )?;
+            let _ = ORIG_MAP_BOUNDS_PROPERTY
+                .set(std::mem::transmute::<usize, MapBoundsPropertyFn>(trampoline));
+            let trampoline = prepare_capture(
+                &mut page,
+                bounds_probe::TERRAIN_BOUNDS_STAGE_RVA,
+                bounds_probe::TERRAIN_BOUNDS_STAGE_PREFIX,
+                8,
+                caller_addr(&bounds_probe::TERRAIN_STAGE_CALLER),
+                hook_terrain_bounds_stage as *const () as usize as u32,
+            )?;
+            let _ = ORIG_TERRAIN_BOUNDS_STAGE
+                .set(std::mem::transmute::<usize, TerrainBoundsStageFn>(trampoline));
+            let trampoline = prepare_capture(
+                &mut page,
+                bounds_probe::TERRAIN_MAP_BUILD_RVA,
+                bounds_probe::TERRAIN_MAP_BUILD_PREFIX,
+                7,
+                caller_addr(&bounds_probe::TERRAIN_MAP_CALLER),
+                hook_terrain_map_build as *const () as usize as u32,
+            )?;
+            let _ = ORIG_TERRAIN_MAP_BUILD
+                .set(std::mem::transmute::<usize, TerrainMapBuildFn>(trampoline));
+            let trampoline = prepare_capture(
+                &mut page,
+                bounds_probe::READ_BE32_RVA,
+                bounds_probe::READ_BE32_PREFIX,
+                6,
+                caller_addr(&bounds_probe::READ_BE32_CALLER),
+                hook_read_be32 as *const () as usize as u32,
+            )?;
+            let _ = ORIG_READ_BE32
+                .set(std::mem::transmute::<usize, ReadBe32Fn>(trampoline));
+            let trampoline = prepare_capture(
+                &mut page,
+                bounds_probe::ECO_GAME_INIT_RVA,
+                bounds_probe::ECO_GAME_INIT_PREFIX,
+                8,
+                caller_addr(&bounds_probe::INIT_CALLER),
+                hook_eco_game_init as *const () as usize as u32,
+            )?;
+            let _ = ORIG_ECO_GAME_INIT
+                .set(std::mem::transmute::<usize, EcoGameInitFn>(trampoline));            (read_va, check_va, marker_patches, capture_patches)
+        };
 
         // Seal trampoline page to PAGE_EXECUTE_READ before redirecting any `.text` code.
         page.seal_executable()?;
@@ -1047,6 +1801,7 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         )?;
 
         apply_hook(&mut installed, write_detour_jump(eco_va, 12, eco_stub))?;
+        apply_hook(&mut installed, write_detour_jump(bounds_va, 11, bounds_stub))?;
         apply_hook(&mut installed, write_detour_jump(phys_va, 7, phys_stub))?;
         apply_hook(&mut installed, write_detour_jump(f0_va, 7, f0_stub))?;
         apply_hook(
@@ -1054,6 +1809,37 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
             write_detour_jump(stamp_width_va, 6, stamp_width_stub),
         )?;
         apply_hook(&mut installed, write_detour_jump(ps_cache_va, 5, ps_stub))?;
+
+        #[cfg(feature = "engine-hook-probe")]
+        {
+            let (read_va, check_va, marker_patches, capture_patches) = probe_patches;
+            write_detour_jump(read_va, 6, hook_eco_game_read as *const () as usize)
+                .map_err(|error| format!("engine-hook-probe Read observer failed: {error}"))?;
+            write_detour_jump(check_va, 7, hook_eco_map_count_check as *const () as usize)
+                .map_err(|error| {
+                    format!("engine-hook-probe EcoMap count-check observer failed: {error}")
+                })?;
+            for (site, stub) in marker_patches {
+                write_detour_jump(site, 6, stub).map_err(|error| {
+                    format!(
+                        "engine-hook-probe failure marker at RVA 0x{site:08X} failed: {error}"
+                    )
+                })?;
+            }
+            for (site, stolen_len, stub) in capture_patches {
+                write_detour_jump(site, stolen_len, stub).map_err(|error| {
+                    format!(
+                        "engine-hook-probe caller-capture stub at RVA 0x{site:08X} failed: {error}"
+                    )
+                })?;
+            }
+            crate::win32_loader::emit_log(
+                simoder_core::LogLevel::Info,
+                simoder_core::LogSourceType::Loader,
+                "simoder.region.probe",
+                "engine-hook-probe installed cEcoGame::Read / EcoMap count-check / load-result / terrain observers plus 16 Read failure-branch markers",
+            );
+        }
     }
 
     // The guard is count-based: it catches an added or removed patch, and

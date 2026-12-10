@@ -38,7 +38,15 @@ pub mod zoning_grid;
 // Same gate as `hooks`, which is the only caller: x86 release uses the record, and the test target
 // still compiles it so the format stays covered.
 #[cfg(all(feature = "engine-hook-probe", any(target_arch = "x86", test)))]
+#[cfg_attr(test, allow(dead_code))]
+mod bounds_probe;
+#[cfg(all(feature = "engine-hook-probe", any(target_arch = "x86", test)))]
 mod zoning_probe;
+// Same caller gate as `hooks`: live x86 uses the counters, and the test target still compiles them
+// so the summary format stays covered.
+#[cfg(all(feature = "zoning-grid-probe", any(target_arch = "x86", test)))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) mod zoning_grid_probe;
 
 use std::sync::OnceLock;
 
@@ -49,8 +57,9 @@ pub use {
     crate::hooks::domains::region::{RegionSeam, ResolvedRegionSeams},
     profile::{
         ActiveRegionScalars, CityDimensionProfile, MAX_CUSTOM_CITY_SIDE_METERS,
-        MAX_PROFILES_PER_OWNER, MAX_TOTAL_PROFILES, OwnerProfileSnapshot, RegionEnvironmentRegistry,
-        RegionProfileError, VANILLA_CITY_SIDE_METERS, ZONING_CHUNK_WIDTH_METERS,
+        MAX_PROFILES_PER_OWNER, MAX_TOTAL_PROFILES, OwnerProfileSnapshot, PLAY_AREA_HALF_EXTENT,
+        RegionEnvironmentRegistry, RegionProfileError, VANILLA_CITY_SIDE_METERS,
+        ZONING_CHUNK_WIDTH_METERS, play_area_bounds,
     },
     renderscript::{
         RenderScriptPatchResult, TERRAIN_RENDERSCRIPT_INSTANCE_ID, patch_control_map_renderscript,

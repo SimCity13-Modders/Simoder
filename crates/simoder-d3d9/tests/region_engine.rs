@@ -4,16 +4,18 @@ use simoder_core::LoadedModuleView;
 use simoder_d3d9::{RegionSeam, ResolvedRegionSeams};
 use simoder_d3d9::region_engine::{
     COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, CityDimensionProfile,
-    MAX_PROFILES_PER_OWNER, RegionEnvironmentRegistry, RegionProfileError,
+    MAX_PROFILES_PER_OWNER, PLAY_AREA_HALF_EXTENT, RegionEnvironmentRegistry, RegionProfileError,
     ZONING_GRID_INNER_DISPATCH, ZoningChunkSlot, ZoningGridManager,
     copy_control_map_float32_ps30_bytes, global_region_registry, is_copy_control_map_shader,
-    patch_control_map_renderscript,
+    patch_control_map_renderscript, play_area_bounds,
     stubs::{
-        emit_create_pixel_shader_stub, emit_ecogame_grid_stub, emit_f0_shift_stub,
-        emit_physics_face_stub, emit_stamp_width_stub,
+        emit_create_pixel_shader_stub, emit_ecogame_bounds_stub, emit_ecogame_grid_stub,
+        emit_f0_shift_stub, emit_physics_face_stub, emit_stamp_width_stub,
     },
     validate_ps30_token_stream,
 };
+#[cfg(feature = "engine-hook-probe")]
+use simoder_d3d9::region_engine::stubs::{emit_caller_capture_stub, emit_read_failure_marker_stub};
 use simoder_d3d9::vftable::ShaderKind;
 use simoder_scripting::RETAIL_SIMCITY_EXE_SHA256;
 use strum::VariantArray;
@@ -80,6 +82,11 @@ fn environment_registry_enforces_ownership_bounds_and_vanilla_isolation() {
     assert_eq!(reg.activate_environment(101), Some(p32k));
     assert!(reg.is_custom_active());
     assert_eq!(reg.active_environment_id(), Some(101));
+    assert_eq!(
+        reg.active_scalars().environment_id.load(std::sync::atomic::Ordering::Acquire),
+        101,
+        "the instance gate must see the selected environment id"
+    );
 
     // Switching to a vanilla 2048 m city disables the custom fast-path flag but still selects
     // the registered environment; only `active_profile()` filters a vanilla profile out.
@@ -90,12 +97,22 @@ fn environment_registry_enforces_ownership_bounds_and_vanilla_isolation() {
     assert!(!reg.is_custom_active());
     assert!(reg.active_profile().is_none());
     assert_eq!(reg.active_environment_id(), Some(202));
+    assert_eq!(
+        reg.active_scalars().environment_id.load(std::sync::atomic::Ordering::Acquire),
+        202,
+        "a selected vanilla environment still publishes its id for the gate"
+    );
 
     // Revoking `mod.alpha` removes its active profile and restores vanilla fast-path.
     assert!(reg.activate_environment(101).is_some());
     assert_eq!(reg.unregister_owner_profiles("mod.alpha"), 1);
     assert!(!reg.is_custom_active());
     assert!(reg.get_profile(101).is_none());
+    assert_eq!(
+        reg.active_scalars().environment_id.load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "clearing the environment must fail the instance gate closed"
+    );
 
     // Per-owner capacity cap prevents unbounded host-heap growth.
     for i in 0..MAX_PROFILES_PER_OWNER {
@@ -159,7 +176,6 @@ fn every_retail_prefix_is_specific_enough_to_fail_closed() {
 fn zoning_grid_inner_dispatch_covers_all_five_consumers() {
     // `ZONING_GRID_INNER_DISPATCH` is asserted at compile time above; this runtime check keeps the
     // five dispatched consumers enumerated next to the flag they are gated by.
-    assert!(ZONING_GRID_INNER_DISPATCH);
     for seam in [
         RegionSeam::ZoningGridRemoveParcel,
         RegionSeam::ZoningGridPointQuery,
@@ -240,15 +256,261 @@ renderTarget shadowMap 1024 1024 D24S8\n";
 }
 
 #[test]
+fn ecogame_play_area_bounds_follow_the_profile_and_keep_the_retail_z_span() {
+    for (side, eco_side, f0_side, physics_face, control_rt_side) in [
+        (4096u32, 256u32, 512u32, 512u32, 2048u32),
+        (8192, 512, 1024, 512, 2048),
+        (32_768, 512, 4096, 1024, 4096),
+    ] {
+        let profile =
+            CityDimensionProfile::new(side, eco_side, f0_side, physics_face, control_rt_side)
+                .unwrap();
+        let half = side as f32 / 2.0;
+        assert_eq!(
+            play_area_bounds(&profile),
+            [
+                -half,
+                -half,
+                -PLAY_AREA_HALF_EXTENT,
+                half,
+                half,
+                PLAY_AREA_HALF_EXTENT
+            ],
+            "{side} m profile"
+        );
+        // The derived play cell stays `side / eco_side` (the retail 16 m cell for 4/8 km).
+        let expected_cell = if side == 32_768 { 64.0 } else { 16.0 };
+        assert_eq!(half * 2.0 / eco_side as f32, expected_cell, "{side} m cell");
+    }
+}
+
+#[test]
+fn ecogame_bounds_scalars_recompute_on_activation_and_clearing_and_stay_retail_for_vanilla() {
+    let retail_box = [
+        -PLAY_AREA_HALF_EXTENT,
+        -PLAY_AREA_HALF_EXTENT,
+        -PLAY_AREA_HALF_EXTENT,
+        PLAY_AREA_HALF_EXTENT,
+        PLAY_AREA_HALF_EXTENT,
+        PLAY_AREA_HALF_EXTENT,
+    ];
+    assert_eq!(play_area_bounds(&CityDimensionProfile::vanilla()), retail_box);
+
+    let reg = RegionEnvironmentRegistry::new();
+    assert!(!reg.is_custom_active());
+    assert_eq!(reg.active_scalars().play_area_bounds(), retail_box);
+
+    // A registered and activated vanilla profile keeps the retail fast-path: the `EcoGameBounds`
+    // stub's custom branch is gated by `is_custom_active`, so no profile-derived write happens.
+    reg.register_profile("__base", 1, CityDimensionProfile::vanilla())
+        .unwrap();
+    assert_eq!(reg.activate_environment(1), Some(CityDimensionProfile::vanilla()));
+    assert!(!reg.is_custom_active(), "vanilla profile must not enable the custom write");
+    assert_eq!(reg.active_scalars().play_area_bounds(), retail_box);
+
+    // A custom profile re-derives the six floats; clearing restores the retail box.
+    let p8k = CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap();
+    reg.register_profile("mod.alpha", 2, p8k).unwrap();
+    assert_eq!(reg.activate_environment(2), Some(p8k));
+    assert!(reg.is_custom_active());
+    assert_eq!(
+        reg.active_scalars().play_area_bounds(),
+        [-4096.0, -4096.0, -1024.0, 4096.0, 4096.0, 1024.0]
+    );
+    reg.clear_active_environment();
+    assert!(!reg.is_custom_active());
+    assert_eq!(reg.active_scalars().play_area_bounds(), retail_box);
+}
+
+/// The `EcoGameBounds` stub must match the reviewed byte image: one `pushfd`/`push eax` instance
+/// gate (`custom_active`, profile-id high half zero, `[esi+0x3D4]` equals the profile low half);
+/// a custom branch that pops the gate, writes the six-float `PlayArea` mirror and the stolen
+/// `[esi+434h]` store, then jumps to the shared `add esp, 0Ch`; and a vanilla branch that replays
+/// the 11 stolen retail bytes. Every jump is `rel32`; both paths are stack-neutral.
+#[test]
+fn ecogame_bounds_stub_matches_the_exact_expected_byte_image() {
+    const BOUNDS: u32 = 0x1122_3344;
+    const FLAG: u32 = 0x5566_7788;
+    const ENV: u32 = 0x99AA_BBCC;
+    /// Byte offset of the vanilla replay branch and of the shared retail cleanup.
+    const VANILLA: usize = 121;
+    const COMMON: usize = 131;
+
+    let mut code = Vec::new();
+    emit_ecogame_bounds_stub(&mut code, BOUNDS, FLAG, ENV);
+
+    let mut expected = vec![0x9C, 0x50, 0x80, 0x3D];
+    expected.extend_from_slice(&FLAG.to_le_bytes());
+    expected.push(0x00);
+    expected.extend_from_slice(&[0x0F, 0x84]);
+    expected.extend_from_slice(&((VANILLA as i32) - 15).to_le_bytes()); // je vanilla
+    expected.extend_from_slice(&[0x83, 0x3D]);
+    expected.extend_from_slice(&ENV.wrapping_add(4).to_le_bytes());
+    expected.push(0x00);
+    expected.extend_from_slice(&[0x0F, 0x85]);
+    expected.extend_from_slice(&((VANILLA as i32) - 28).to_le_bytes()); // jne vanilla
+    expected.extend_from_slice(&[0x8B, 0x86, 0xD4, 0x03, 0x00, 0x00]);
+    expected.extend_from_slice(&[0x3B, 0x05]);
+    expected.extend_from_slice(&ENV.to_le_bytes());
+    expected.extend_from_slice(&[0x0F, 0x85]);
+    expected.extend_from_slice(&((VANILLA as i32) - 46).to_le_bytes()); // jne vanilla
+    expected.extend_from_slice(&[0x58, 0x9D, 0x50, 0x51, 0xB9]);
+    expected.extend_from_slice(&BOUNDS.to_le_bytes());
+    expected.extend_from_slice(&[
+        0x8B, 0x01, 0x89, 0x86, 0x1C, 0x04, 0x00, 0x00, 0x89, 0x86, 0x34, 0x04, 0x00, 0x00,
+        0x8B, 0x41, 0x04, 0x89, 0x86, 0x20, 0x04, 0x00, 0x00, 0x8B, 0x41, 0x08,
+        0x89, 0x86, 0x24, 0x04, 0x00, 0x00, 0x8B, 0x41, 0x0C, 0x89, 0x86, 0x28, 0x04, 0x00,
+        0x00, 0x8B, 0x41, 0x10, 0x89, 0x86, 0x2C, 0x04, 0x00, 0x00, 0x8B, 0x41, 0x14,
+        0x89, 0x86, 0x30, 0x04, 0x00, 0x00, 0x59, 0x58, 0xE9,
+    ]);
+    expected.extend_from_slice(&((COMMON as i32) - 121).to_le_bytes()); // jmp common
+    expected.extend_from_slice(&[
+        0x58, 0x9D, 0xD9, 0x07, 0xD9, 0x9E, 0x34, 0x04, 0x00, 0x00, 0x83, 0xC4, 0x0C,
+    ]);
+    assert_eq!(code, expected, "bounds stub byte image");
+    assert_eq!(code.len(), 134);
+    // One `pushfd`; each branch pops its own gate pair exactly once.
+    assert_eq!(code.iter().filter(|&&b| b == 0x9C).count(), 1);
+    assert_eq!(code.iter().filter(|&&b| b == 0x9D).count(), 2);
+    assert_eq!(code[VANILLA], 0x58);
+    assert_eq!(code[COMMON], 0x83);
+}
+
+/// The profile payload is read only on the custom branch: the instance gate (`custom_active`, the
+/// profile-id high half, and `[esi+0x3D4]` against the profile environment) runs first, and the
+/// vanilla replay is the untouched retail window and never references the scalar block.
+#[test]
+fn ecogame_bounds_stub_gates_the_write_behind_the_custom_flag_and_instance_environment() {
+    const BOUNDS: u32 = 0x1122_3344;
+    const FLAG: u32 = 0x5566_7788;
+    const ENV: u32 = 0x99AA_BBCC;
+
+    let mut code = Vec::new();
+    emit_ecogame_bounds_stub(&mut code, BOUNDS, FLAG, ENV);
+
+    // Gate order: pushfd ; push eax ; cmp byte ptr [FLAG], 0.
+    assert_eq!(&code[..4], &[0x9C, 0x50, 0x80, 0x3D]);
+    assert_eq!(&code[4..8], &FLAG.to_le_bytes());
+    // Profile id must fit the 32-bit EGB environment field (high half zero) ...
+    let mut high_half = vec![0x83, 0x3D];
+    high_half.extend_from_slice(&ENV.wrapping_add(4).to_le_bytes());
+    high_half.push(0x00);
+    assert!(
+        code.windows(high_half.len()).any(|window| window == high_half),
+        "gate must compare the profile-id high half to zero"
+    );
+    // ... and the instance environment is compared with the profile id low half.
+    assert!(
+        code.windows(6)
+            .any(|window| window == [0x8B, 0x86, 0xD4, 0x03, 0x00, 0x00]),
+        "gate must read [esi+3D4h]"
+    );
+    let mut compare = vec![0x3B, 0x05];
+    compare.extend_from_slice(&ENV.to_le_bytes());
+    assert!(
+        code.windows(compare.len()).any(|window| window == compare),
+        "gate must compare [esi+3D4h] with the profile environment"
+    );
+
+    let vanilla = 15 + i32::from_le_bytes([code[11], code[12], code[13], code[14]]) as usize;
+    assert_eq!(
+        &code[vanilla..],
+        &[0x58, 0x9D, 0xD9, 0x07, 0xD9, 0x9E, 0x34, 0x04, 0x00, 0x00, 0x83, 0xC4, 0x0C]
+    );
+    assert!(
+        !code[vanilla..]
+            .windows(4)
+            .any(|window| window == BOUNDS.to_le_bytes()),
+        "the vanilla branch must not read the scalar payload"
+    );
+    assert!(
+        code[..vanilla]
+            .windows(4)
+            .any(|window| window == BOUNDS.to_le_bytes()),
+        "the custom branch must read the scalar payload"
+    );
+}
+/// The caller-capture stub must read the retail return address from `[esp]` after its own
+/// `pushfd`/`push eax`, store it, restore the entry state, and jump to the Rust observer.
+#[cfg(feature = "engine-hook-probe")]
+#[test]
+fn caller_capture_stub_records_the_retail_return_address_and_jumps_to_the_observer() {
+    const STUB_BASE: u32 = 0x2000_0000;
+    const OBSERVER: u32 = 0x1000_1234;
+    const RECORD: u32 = 0x1122_3344;
+
+    let mut code = Vec::new();
+    emit_caller_capture_stub(&mut code, STUB_BASE, OBSERVER, RECORD);
+
+    let mut expected = vec![
+        0x9C, // pushfd
+        0x50, // push eax
+        0x8B, 0x44, 0x24, 0x08, // mov eax,[esp+8] = retail return address
+        0xA3, // mov dword ptr [RECORD], eax
+    ];
+    expected.extend_from_slice(&RECORD.to_le_bytes());
+    expected.extend_from_slice(&[0x58, 0x9D, 0xE9]); // pop eax ; popfd ; jmp observer
+    expected.extend_from_slice(&OBSERVER.wrapping_sub(STUB_BASE + 18).to_le_bytes());
+    assert_eq!(code, expected, "caller-capture stub byte image");
+    assert_eq!(code.len(), 18);
+}
+
+/// The `engine-hook-probe` failure marker must reproduce the original conditional branch, record
+/// only the taken path, and land on the exact retail continuation or failure epilogue.
+#[cfg(feature = "engine-hook-probe")]
+#[test]
+fn read_failure_marker_stub_preserves_the_conditional_and_both_targets() {
+    const STUB_BASE: u32 = 0x2000_0000;
+    const RECORD: u32 = 0x1122_3344;
+    const SITE_ID: u32 = 7;
+    const CONTINUE_VA: u32 = 0x005E_DB3F;
+    const FAILURE_VA: u32 = 0x005E_E456;
+
+    let mut code = Vec::new();
+    emit_read_failure_marker_stub(
+        &mut code,
+        STUB_BASE,
+        RECORD,
+        SITE_ID,
+        CONTINUE_VA,
+        FAILURE_VA,
+        0x84,
+    );
+
+    let mut expected = vec![
+        0x0F, 0x84, // je (the original condition; EFLAGS are preserved by the E9 entry)
+        0x05, 0x00, 0x00, 0x00, // taken path at stub+11
+        0xE9, // not taken: jump back to the instruction after the patched branch
+    ];
+    expected.extend_from_slice(&CONTINUE_VA.wrapping_sub(STUB_BASE + 11).to_le_bytes());
+    expected.extend_from_slice(&[0xC7, 0x05]); // mov dword ptr [RECORD], SITE_ID
+    expected.extend_from_slice(&RECORD.to_le_bytes());
+    expected.extend_from_slice(&SITE_ID.to_le_bytes());
+    expected.push(0xE9); // taken: jump to the shared retail failure epilogue
+    expected.extend_from_slice(&FAILURE_VA.wrapping_sub(STUB_BASE + 26).to_le_bytes());
+
+    assert_eq!(code, expected, "marker stub byte image");
+    assert_eq!(code.len(), 26);
+    // The re-executed branch lands on the marker right after the not-taken jump.
+    assert_eq!(&code[0..2], &[0x0F, 0x84]);
+    assert_eq!(i32::from_le_bytes([code[2], code[3], code[4], code[5]]), 5);
+}
+
+#[test]
 fn x86_stub_emitters_produce_balanced_eflags_and_exact_rel8_jumps() {
     let mut eco = Vec::new();
-    emit_ecogame_grid_stub(&mut eco, 0x1122_3344, 0x5566_7788);
-    assert_eq!(eco[0], 0x9C); // pushfd
-    assert_eq!(eco[8], 0x74); // je vanilla (after 1B pushfd + 7B cmp)
-    let je_rel = eco[9] as usize;
-    assert_eq!(eco[10 + je_rel], 0x9D); // lands on popfd
-    assert_eq!(&eco[10 + je_rel + 1..10 + je_rel + 5], &[0xF3, 0x0F, 0x7E, 0x00]);
-    assert_eq!(&eco[eco.len() - 8..], &[0x66, 0x0F, 0xD6, 0x86, 0x4C, 0x04, 0x00, 0x00]);
+    emit_ecogame_grid_stub(&mut eco, 0x1122_3344, 0x5566_7788, 0x99AA_BBCC);
+    assert_eq!(&eco[..2], &[0x9C, 0x50]); // pushfd ; push eax
+    assert_eq!(&eco[9..11], &[0x0F, 0x84]); // je vanilla (rel32)
+    let eco_vanilla = 15 + i32::from_le_bytes([eco[11], eco[12], eco[13], eco[14]]) as usize;
+    assert_eq!(
+        &eco[eco_vanilla..eco_vanilla + 6],
+        &[0x58, 0x9D, 0xF3, 0x0F, 0x7E, 0x00]
+    ); // pop eax ; popfd ; movq xmm0, [eax]
+    assert_eq!(
+        &eco[eco.len() - 8..],
+        &[0x66, 0x0F, 0xD6, 0x86, 0x4C, 0x04, 0x00, 0x00]
+    );
 
     let mut f0 = Vec::new();
     emit_f0_shift_stub(&mut f0, 0xDEAD_BEEF);

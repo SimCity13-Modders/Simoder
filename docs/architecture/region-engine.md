@@ -181,6 +181,22 @@ and return success without touching the process-wide registry, and `getRegionEnv
 matches the draft owner and generation; any other caller is rejected instead of being attributed
 to the reloading mod.
 
+Measured reload limits (retail `10.3.6.0`, `8 192 m` city loaded):
+
+- Reloading a mod that has no region declaration is safe: the city keeps running, the `8 192 m`
+  selection survives untouched, and the next city reload re-initialises the external grid.
+- Reloading the region mod that supplied the startup `region.toon` declaration is **not**
+  selection-safe. Step 1 is an exact replacement and the draft holds no profiles of its own —
+  region declarations are applied at loader startup only and are never re-staged into a reload —
+  so `replace_owner_profiles(owner, [])` prunes the environment and `refresh_active` falls back to
+  the vanilla `2 048 m` scalars silently, with no loader line. The in-draft refusal of
+  `activateRegionEnvironment` is correct but does not preserve a profile the declaration created:
+  the already-loaded city object keeps running, yet the next city load is refused by the game
+  (`Unable to load the city at this time`), and no `Adopted environment` or grid `init` line
+  appears for it. A restart is required to re-register the declaration and re-select the
+  environment; a runtime disable/enable has the same outcome because disabling revokes the owner's
+  profiles and re-enabling does not re-apply the startup declaration.
+
 ## Mod region declarations (`region.toon`)
 
 A mod ships its declaration as `region.toon` in its root directory, beside `mod.toml`. The name and
@@ -204,6 +220,44 @@ the `RegionDeclaration` parser, so every rule listed for a declaration applies h
 loader sees anything: non-empty id, non-empty `box`, environment `0` reserved, no duplicate
 environment, buildable `CityDimensionProfile`, relative-only resources, and no retail package name.
 `preferredSlot` is optional and is a suggestion only.
+
+#### Secondary rasters at 32 km are derived, not declared
+
+`sideMeters` alone is enough for every supported size.
+`simoder-mods::region_manifest::derive_secondary_sides` scales the vanilla profile by
+`side_meters / 2048`:
+
+| Field | Derivation | Ceiling |
+| --- | --- | --- |
+| `ecoSide` | `128 × k` | `2 048` |
+| `f0Side` | `256 × k` | `4 096` |
+| `physicsFace` | `256 × k` | `MAX_DERIVED_PHYSICS_FACE = 2 048` |
+| `controlRtSide` | `1 024 × k` | `4 096` |
+
+The `physicsFace` ceiling is Simoder policy taken from live measurement, not a retail rule. Before
+it existed, the linear value at `32 768 m` was `4 096`, and a city declared that way crashed
+deterministically while reading its EcoGame state — access violation at
+`SimCity.exe+0x6129E3` (`mov ecx,[edx+8]` with `edx = 0xF4F4F4C0`, so the read targets
+`0xF4F4F4C8`), reproduced twice with identical `EIP`/`ESP`/`EBP`. No `Adopted environment` line and
+no external zoning-grid `init` appear for that load, so the failure is in retail
+`cEcoGame::Read`/`InitGame` before the custom path is reached. The same city with
+`physicsFace = 2 048` loads; it provisions the `127 × 127` grid, 16 129 chunks, and restores 248
+parcels on save + reload.
+
+At `32 768 m` the derived profile is therefore `ecoSide = 2 048`, `f0Side = 4 096`,
+`physicsFace = 2 048`, `controlRtSide = 4 096` — the measured-working combination. The derived
+values for `4 096` and `8 192 m` are unchanged (`physicsFace` stays `512` / `1 024`), as is the
+vanilla `2 048 m` profile.
+
+The four fields remain optional overrides, so a mod may still declare an explicit profile instead
+of the derived one:
+
+```text
+city[1]{box,environment,sideMeters,physicsFace,controlRtSide}:
+  superflat-city,3776914469,32768,2048,4096
+```
+
+That is an explicit override only; no supported side needs it to load.
 
 A mod without a `region.toon` is normal and logs `Debug`; a malformed or invalid document logs one
 `Warning` attributed to the mod (source type `MOD`, source name = mod id) with the concrete parser or
@@ -232,9 +286,11 @@ runtime method, it is exercised off-Windows by `crates/simoder-d3d9/tests/region
 Windows loader call stays a single line. A game with no declarations and no sidecar performs no write
 and behaves exactly as before.
 
-Region declarations are read at loader startup only: enabling a mod at runtime applies its declaration
-on the next start. Removing a declaration does not release its stored slot, so a region keeps its
-identity across runs.
+Region declarations are read at loader startup only: enabling a mod at runtime applies its
+declaration on the next start, and a reload publication never re-applies it (see
+[Hot-reload publication](#hot-reload-publication)), so a runtime enable or a reload cannot restore
+a selection that a startup declaration created. Removing a declaration does not release its stored
+slot, so a region keeps its identity across runs.
 
 ## Region slot assignment
 
@@ -302,6 +358,7 @@ jumps written (`with_slot_protection` + `PageProtectGuard`).
 | detour | `cZoningGrid::Init` / `Shutdown` | bind / release the RAII external chunk buffer (see below) |
 | detour | `TerrainScaleSetter` / `TerrainMaxScaleSetter` | `flatScale` / `maxScale` from the active profile |
 | detour | `EcoGameGrid` | `[esi+44Ch]` `eco_size_x/y` pair |
+| detour | `EcoGameBounds` | `cEcoGame` `PlayArea` mirror feeding the derived `PlayCell` fields |
 | detour | `TerrainPhysicsFace` | Bullet `physicsFace` push |
 | detour | `BuildMapBlockingF0Reader` | `f0` stride `shl ecx, 8..12` |
 | detour | `StampWidth` | `StampTheMaps` `divss` width |
@@ -326,6 +383,137 @@ the runtime-validation stage.
 floor plus `ReadProcessMemory`), and keeps the original bytecode for any unreadable or
 non-matching name. The `CreatePixelShaderCache` stub preserves `EFLAGS`, `ECX` and `EDX` across
 the flag test and the selector call, and restores `ESP` on both branches.
+
+### `PlayArea` and the derived play cell
+
+`cEcoGame::InitGame` copies the global `PlayArea` property (`0x07E0AC05`, the stock
+`[-1024,-1024,-1024]..[1024,1024,1024]` box) into the six-float mirror at `cEcoGame+0x41C`, then
+derives the play-cell fields at `+0x434`..`+0x448` from that mirror: the origin corner
+(`+0x434`..`+0x43C`), the origin plus one cell in X/Y (`+0x440`/`+0x444`) and the retail Z maximum
+(`+0x448`). The cell size is therefore `(mirror.max - mirror.min) / [cEcoGame+0x44C]`, i.e.
+`PlayArea side / eco_size`. With the eco grid widened for a custom profile but the mirror left at
+`±1024 m`, that derivation yields a `4 m` play cell instead of `16 m`, inconsistent with the
+authored `16 m` EcoMap/terrain contract; in that state the `8 km` SuperFlat city fails to load
+(`SC_CITY_LOAD_FAILED_ERROR 102`, a generic constant).
+
+The `EcoGameBounds` stub replaces the 11-byte store block at `0x001E_90C4`
+(`fld [edi]; fstp [esi+434h]; add esp,0Ch`; verified byte-for-byte as
+`D9 07 / D9 9E 34 04 00 00 / 83 C4 0C`, with `fld [edi+4]` as the next instruction). The site is
+reached only by falling through the property getter call at `0x5E90BF` inside `cEcoGame::InitGame`,
+where `esi` is the `this` pointer from the prologue. With a custom profile active the stub writes
+the profile-derived `PlayArea` box (`play_area_bounds`, X/Y `±side_meters / 2`, Z `±1024`) into the
+`+0x41C` mirror and executes the stolen `[esi+434h]` store plus stack cleanup itself; the retail
+derivation that follows then computes the play-cell fields from the widened box, so the cell size
+stays `side_meters / eco_side` (`16 m` for the `4 km` and `8 km` profiles). The stub preserves
+`EFLAGS`, `EAX` and `ECX`, is stack-neutral on both branches (one `pushfd`, popped once before each
+branch's work), and its vanilla branch replays the original 11 retail bytes exactly and never reads
+the scalar payload: an unselected profile writes nothing and detours identically to retail.
+
+#### Instance gate: city `cEcoGame` only
+
+Both `EcoGameGrid` and `EcoGameBounds` take the custom branch only when the `cEcoGame` instance
+being initialized is the **city** instance. `cEcoGame::Read` stores the EGB environment in
+`cEcoGame+0x3D4` (`0x005EDA99`..`0x005EDAA8`) before it calls `InitGame` (`0x005EDB32`), so each
+stub compares that field with the active profile's `environment_id` (published in
+`ActiveRegionScalars::environment_id`) in addition to the custom-active flag: the high 32 bits of
+the profile id must be zero (the EGB field is `u32`) and the low 32 bits must equal
+`[esi+0x3D4]`. Any mismatch jumps to the vanilla replay. This is required because the same
+`cEcoGame::InitGame` runs for the region game, whose authored state is vanilla `128×128`
+(measured environment `0x6BEC5DFF`, three 128-cell maps were rejected by the per-map count check
+when a global patch made it expect `512×512`); the region instance now keeps `128×128`/`±1024` and
+the city instance (`environment 0xE11F2425`) keeps the profile dimensions.
+
+Verified: with the gate in place, `4 km`, `8 km` and `32 km` cities load and finalize and run with
+the external zoning grid dispatched (see
+[Runtime validation](#runtime-validation-4-km-8-km-32-km)). A load cannot complete unless the
+region instance's own `cEcoGame::Read` accepted its authored `128×128` state, which the global
+patch previously rejected. Not yet measured after the gate landed: the derived `PlayCell` and
+model-world readouts themselves — the `16 m` `mPlayCell` and `320 m` model-world bound the `8 km`
+city should show instead of `4 m`/`80 m`. Loadability is what the runtime pass proves; those two
+numbers still need a live read.
+
+### `PlayCell`, `mMapBounds`, and the EcoMap expected size
+
+The play-cell derivation inside `cEcoGame::InitGame` consumes the **stored pair** at
+`cEcoGame+0x44C` (`cvtsi2ss xmm3,[esi+44Ch]` / `cvtsi2ss xmm4,[esi+450h]`, then
+`divss xmm0,xmm3` / `divss xmm1,xmm4` at `0x005E90E1`..`0x005E911B`), not the script `MapBounds`
+property and not `flatScale`. The same pair is written earlier in the function at `0x005E8F57`
+by `RegionSeam::EcoGameGrid`, whose stub replaces it with `CityDimensionProfile::eco_side` for
+a custom profile, so `PlayCell = PlayArea side / eco_side` (`16 m` for the `4 km` and `8 km`
+profiles). `flatScale` stays terrain-only and is settled through the `TerrainScaleSetter` /
+`TerrainMaxScaleSetter` detours; the vertical bound is the unchanged `PlayArea` Z maximum.
+
+The same `+0x44C` pair is also the **EcoMap expected size**: `cEcoGame`'s vtable slot `+0xB4` is
+`0x005E43B0` (`lea eax,[ecx+44Ch]; ret`), and `cEcoMap::Init` (`0x00617740`) copies that pair into
+the map object's `[+0x08]`/`[+0x0C]`. The per-EcoMap serialized-cell-count check at `0x0061805C`
+compares the stream count against `[map+8] * [map+0Ch]` on the primary `cEcoGame::Read` path
+(flag 0; the retry path at `0x005EDD18` passes flag 1 and skips it), so for a custom profile the
+expected size is the patched `eco_side²` and the check agrees with the authored `512²` maps rather
+than being a second 2048-derived input. The `MapBounds` property (`0x0D4AE7FE = [128,128]`) is
+still read directly by terrain-side code (`0x005FAFC7`, `0x006F179D`); whether those sites run
+before a city load completes is an open runtime question.
+
+## Dev-only runtime probe (`engine-hook-probe`)
+
+A probe build (`--features engine-hook-probe`, off in every release profile) installs, beside the
+20 bootstrap patches, one `cEcoGame::Read` entry/exit observer, one observer on the per-EcoMap
+count check (`0x00618030`), an observer on the big-endian stream reader (`0x008F15A0`) filtered to
+the count check's read, 16 conditional-branch markers covering every failure branch in
+`cEcoGame::Read`, and five downstream load-stage observers: `SC::cGameAppMode::SendRegionLoadResult`
+(`0x00631F80`), `SC::cGameAppMode::EndRegionLoad` (`0x00632C90`), the `MapBounds` property-array
+helper (`0x00431870`, filtered to property `0x0D4AE7FE`), the terrain bounds stage containing the
+`MapBounds` reader (`0x005FAD20`), and the terrain map builder (`0x006EF430`) that receives the
+mip-size stage's computed map dimensions. Each observer sits behind a caller-capture stub that
+records the retail return address from `[esp]` before the Rust observer runs. The markers
+re-execute the original `0F 8x` condition and only record the branch id when retail would have
+taken it, so probe control flow is identical to retail. Records are emitted to the loader log:
+
+- `REGION_ECO_READ this=… result=… failure_site=… failure=… grid=… mirror=… derived=…` — the
+  `PlayArea` mirror at `+0x41C`, the derived play-cell fields at `+0x434`, `mMapBounds`, and the
+  exact failing check; `result=0` with a named `failure=` means `Read` refused the city.
+- `REGION_ECO_MAPCHECK this=… expected=WxH count=… result=…` — the expected EcoMap size and the
+  serialized-cell-count check verdict for every map read.
+- `REGION_ECO_MAPCOUNT_RAW caller_va=… caller_rva=… count=… ok=…` — the raw big-endian serialized
+  cell count the per-map check compares with `width * height` (observed through the generic
+  big-endian stream reader `0x008F15A0`, filtered to the check's read at `0x00618041`).
+- `REGION_LOAD_RESULT caller_va=… caller_rva=… result=… message_id=…` — the load result posted to
+  the front end (`message_id` `10013` success, `100142` fail-add, `10014` generic load fail) and
+  the posting code's return address.
+- `REGION_END_LOAD caller_va=… caller_rva=… this=… result=… flag=… state=…` — the
+  `cGameAppMode::EndRegionLoad` arguments, caller, and post-return `[this+17Ch]/[+180h]/[+1ECh]`
+  state.
+- `REGION_MAPBOUNDS_READ caller_va=… caller_rva=… count=… values=… ok=…` — the script `MapBounds`
+  property values still read by terrain code, with the reading caller.
+- `REGION_TERRAIN_STAGE caller_va=… caller_rva=… this=… args=…` — the terrain bounds-stage entry.
+- `REGION_ECO_STREAM_HEADER caller_va=… caller_rva=… value=0x… ok=…` — each EGB header field read
+  inside `cEcoGame::Read` (version, identity, environment, counts), raw, in stream order.
+- `REGION_ECO_INIT caller_va=… caller_rva=… this=… args=(…) fields=(…)` — the parsed header passed
+  to `cEcoGame::InitGame` (the arguments of its scripts-object factory) plus the instance's
+  scripts/flags/grid fields, so the state family is identified from the stream, not guessed.
+- `REGION_TERRAIN_MAP caller_va=… caller_rva=… this=… args=… dims=…` — the computed terrain map
+  dimensions the mip-size stage passes to the map builder.
+- `engine-hook-probe installed …` — probe installation report.
+
+The module is `region_engine::bounds_probe`; the feature is the existing developer-observation
+switch and must not be enabled in the shipped release build. Its authored addresses are
+module-relative RVAs (`VA − 0x400000`), because the hook resolver checks a pinned prefix at
+`image_base + rva`; a checked-in fixture
+(`crates/simoder-d3d9/tests/fixtures/simcity-10.3.6.0-probe-slices.txt`) plus unit tests verify
+every authored prefix against the recorded live-image slice, the RVA conversion, each branch
+`rel32` target, and a real `VerifiedHint` resolution through the installer's resolver.
+
+### Temporary zoning-grid call counters (`zoning-grid-probe`)
+
+A separate probe build (`--features zoning-grid-probe`, off in every release profile) adds
+process-wide call counters to the five `cZoningGrid` consumer detours and to the external
+`ExternalZoningGrid` insert/remove entry points. It emits
+`ZONING_GRID_PROBE init this=0x… gridSide=… chunks=… bytes=…` when `cZoningGrid::Init` provisions
+an external buffer, and at most once per second
+`ZONING_GRID_PROBE remove=c/d point=c/d poly=c/d update=c/d parcel=c/d inserts=… removals=… chunkSpan=min..max (calls/dispatched)`
+where `c/d` is detour entries and entries that dispatched to the external buffer. The counters are
+read-only observations: they never replace the retail path, and the summary is written to the loader
+log from `region_engine::hooks` after the zoning-grid lock is released. The module is
+`region_engine::zoning_grid_probe`; the feature must not be enabled in the shipped release build.
 
 ### Shader substitution ABI — verified
 
@@ -379,16 +567,15 @@ verification therefore uses the exported live code image produced in the `#31` q
 That pass confirmed 24 of 26 declared prefixes byte-for-byte and corrected two that were wrong:
 `ZoningGridPolyQuery` (`0x0046_0C10`) and `ZoningGridAddOrUpdateParcel` (`0x0046_1650`) open with
 `push ebp; mov ebp, esp; and esp, -16`, not `sub esp, imm8`. Because `resolve_retail` fails closed
-on any mismatch, the previous prefixes made the whole 14-patch installation abort.
+on any mismatch, the previous prefixes made the whole bootstrap installation abort.
 
-### Verified but not patched (7 of 26 seams)
+### Verified but not patched (6 of 26 seams)
 
 These seams are resolved and prefix-checked only. They leave the corresponding retail behaviour
 untouched and must not be reported as installed.
 
 | Seam | Why no patch is written |
 | --- | --- |
-| `EcoGameBounds` | the verified prefix is `fld dword ptr [edi]; fstp dword ptr [esi+434h]; add esp,0Ch` — a computed store with **no immediate operand**, so there is nothing to patch here; the patchable inputs of `PlayArea` are the `StampHalf`, `ControlExtentX/Y` and `TerrainScaleSetter`/`TerrainMaxScaleSetter` sites above |
 | `TerrainSlot658` | the verified prefix is `push 292h` — a shader constant-buffer **slot id**, not a dimension, so it is city-size independent; the payload written into that slot is not traced here |
 | `UpdatePhysicsMap` | `physicsFace / ecoSide` and `controlMap / physicsFace` divisors, both fed by patched scalars |
 | `TerrainGfxFillFromProps` | `terrainScale` / `flatScale` property `0xB8F6B4CF` (settled through the scale-setter detours) |
@@ -396,13 +583,13 @@ untouched and must not be reported as installed.
 | `ZoningGameInitCall` | `cZoningGame::Init` → `cZoningGrid::Init` call site (verification anchor) |
 | `CombineEcomapsForActiveLayer` | slot `663` / textures `0..4` combination |
 
-`PlayArea` bounds and slot `658` were listed in issue #32 item 4 as sites to "swap". They are
-**verification anchors rather than missing patches**: their retail operands are not
-dimension constants, and the values they consume are produced by the scalar sites this stage
-already patches. This is a statement about the *operands*; the wider derivation chain
-(`PlayCell = (max − min) / eco_size`, and the constant-buffer payload written into slot `658`)
-is not traced by this crate, so a future profile that changes those derivations must revisit
-these seams.
+Slot `658` was listed in issue #32 item 4 as a site to "swap". It is a **verification anchor rather
+than a missing patch**: its retail operand is not a dimension constant, and the payload it receives
+is produced by the scalar sites this stage already patches. This is a statement about the
+*operand*; the constant-buffer payload written into slot `658` is not traced by this crate, so a
+future profile that changes it must revisit the seam. The `EcoGameBounds` store, previously the
+other "computed store with no immediate operand" anchor, is now patched (see
+[`PlayArea` and the derived play cell](#playarea-and-the-derived-play-cell)).
 
 ## `cZoningGrid` external chunk storage and consumer dispatch
 
@@ -417,7 +604,7 @@ external `(side_meters / 256 - 1)²` chunk buffer (`15×15` … `127×127 = 16 1
 for a custom profile and deterministically releases it, with oversized world-space AABB queries
 clamped by `ExternalZoningGrid::query_rect_indices` instead of indexing outside the grid.
 
-Dispatched: the five inner consumers are detours in the bootstrap batch (`PATCHED_SEAMS`, 19
+Dispatched: the five inner consumers are detours in the bootstrap batch (`PATCHED_SEAMS`, 20
 patches). With no external buffer — every vanilla `2048 m` city — they forward the exact `thiscall`
 to the retail trampolines, so the stock inline `7 × 7` chunk array at `[cZoningGrid + 0x00]` keeps
 its fast path. The array base is `0x00`, not `0x14`: `49 × 36 = 1764 = 0x6E4` and the constructor
@@ -439,9 +626,8 @@ Recovered for `10.3.6.0` after this section was written:
   `memset32` (`0x008F_1C70`, `push 8` dwords, `edi = -1`) and then clips them with `and`, so a
   parcel's shape is produced by subtraction from "fully occupied".
 
-Still not recovered: the six raster tables themselves — the available dump is code-only, so the
-`0xD2BBC0`-family contents are inferred from `__allshl` call sites rather than read — and which
-quadrant slot a given `(cellX & 1, cellZ & 1)` pair maps to.
+Still not recovered: which retail table name belongs to which of the two insert/query pairs (see the
+recovered tables below), and which quadrant slot a given `(cellX & 1, cellZ & 1)` pair maps to.
 
 Consumers that dispatch to the external buffer:
 
@@ -450,6 +636,35 @@ Consumers that dispatch to the external buffer:
 - `ZoningGridPolyQuery` (`0x0086_0C10`)
 - `ZoningGridAddOrUpdateParcel` (`0x0086_1650`)
 - `ZoningGridParcelQuery` (`0x0086_20F0`)
+
+### Runtime validation (4 km, 8 km, 32 km)
+
+Measured live on retail `10.3.6.0` with the 20-patch build (`ZONING_GRID_INNER_DISPATCH = true`,
+per-instance environment gate active) and the dev-only
+[`zoning-grid-probe`](#temporary-zoning-grid-call-counters-zoning-grid-probe) counters:
+
+| City side | `gridSide` | chunks | external bytes | consumers observed | save + reload |
+| --- | --- | --- | --- | --- | --- |
+| `4 096 m` | `15` | `225` | `8 100` | `RemoveParcel`, `AddOrUpdateParcel`, `ParcelQuery`, `PointQuery` (100 % dispatched) | grid re-initialised, `64` parcels restored |
+| `8 192 m` | `31` | `961` | `34 596` | same four (100 % dispatched) | grid re-initialised, `63` parcels restored |
+| `32 768 m` | `127` | `16 129` | `580 644` | same four (100 % dispatched) | grid re-initialised, `248` parcels restored |
+
+- Every observed consumer call on all three sizes dispatched into the Rust `ExternalZoningGrid`
+  (`calls/dispatched` identical), and the touched chunk indices stayed inside the external index
+  space (`11..221`, `23..953`, `95..16097`), so the vanilla `7 × 7` array was not the target.
+- Insertion and removal were proved through the city-reload parcel restore, not through a zoning
+  tool: `AddOrUpdateParcel` and `ParcelQuery` restored the saved parcels and `RemoveParcel` freed
+  their previous copies, all 100 % dispatched, after `cZoningGrid::Init` had provisioned the grid
+  again.
+- The vanilla `2 048 m` path stays untouched: a retail city loads with no external grid
+  initialisation and its single `AddOrUpdateParcel` call forwards to the retail body
+  (`update=1/0`).
+- `PolyQuery` is **not** validated at its own detour entry: its counter stayed `0` on all three
+  sizes while the internal poly query ran as the nested step of each dispatched `ParcelQuery`. The
+  detour installation is covered by the byte-level tests, but a live multi-cell selection has not
+  been exercised — the host desktop was locked, so mouse buttons never committed.
+- RCI zoning, bulldoze, a parcel crossing a chunk boundary and an oversized/unplaced parcel are
+  likewise still unvalidated; see [Still open](#still-open).
 
 Recovery notes behind the implementation (kept for the next revision of the raster refinement):
 
@@ -505,15 +720,23 @@ insert tables is a performance optimisation, not a correctness requirement.
 
 - Per-record raster mask refinement (the insert-table span arithmetic).
 - The meaning of the first guest vector and of the two unused chunk words.
-- Runtime validation on `4 km`, `8 km`, and `32 km` cities: insert/remove, chunk-boundary movement,
-  the three queries, an oversized parcel, save/load, and mod hot-reload.
+- Runtime validation of the mouse-driven scenarios remains open because the host desktop was
+  locked: RCI zoning and bulldoze through the normal tools (only the insert/remove paths behind
+  them were proved, through the city-reload parcel restore), a parcel crossing a chunk boundary,
+  and an oversized/unplaced parcel.
+- `PolyQuery` at its own detour entry: the counter stayed `0` on all three sizes while the internal
+  poly query ran as the nested step of each dispatched `ParcelQuery`. The detour installation is
+  covered by the byte-level tests, but a live multi-cell selection has not been exercised.
 
 ## Verification
 
 `crates/simoder-d3d9/tests/region_engine.rs` covers profile validation, registry ownership and
 capacity, `replace_owner_profiles` pruning/atomicity, RAII chunk allocation, seam fail-closed
 resolution, RenderScript/`ps_3_0` validation, and byte-exact stub emission (including the
-`CreatePixelShaderCache` register preservation). `crates/simoder-d3d9/src/region_engine/save_environments`
+`CreatePixelShaderCache` register preservation and the `EcoGameBounds` profile-derived
+`PlayArea` box, its exact reviewed stub byte image with per-branch stack balance, its
+custom-active guard, its scalar recomputation on activation/clearing, and its byte-identical
+retail vanilla replay). `crates/simoder-d3d9/src/region_engine/save_environments`
 unit tests cover the observation-first scope order, the city-scoped and region-wide scans, and the
 rule that only one unanimous environment is adopted. The `region_slots` and
 `region_slot_assignment` unit tests cover the reserved predicate over `1026..=1041`, a preferred slot

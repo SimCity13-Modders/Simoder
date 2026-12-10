@@ -151,18 +151,35 @@ impl DeclaredCity {
     }
 }
 
+/// Largest `physics_face` the derived profile may use (`2 048`).
+///
+/// This is Simoder policy derived from live evidence, not a retail rule. Scaling the vanilla
+/// `256` linearly would reach `4 096` at `32 768 m`, and a city declared with that value crashes
+/// deterministically inside retail `cEcoGame::Read`/`InitGame`: access violation at
+/// `SimCity.exe+0x6129E3` (`mov ecx,[edx+8]` with `edx = 0xF4F4F4C0`, so the read targets
+/// `0xF4F4F4C8`), reproduced twice with identical `EIP`/`ESP`/`EBP` and no loader probe
+/// initialisation. The same `32 768 m` city with `physics_face = 2 048` loads, provisions the
+/// external zoning grid (`127 × 127`, 16 129 chunks) and restores 248 parcels on save + reload.
+///
+/// The limit changes nothing at `2 048`/`4 096`/`8 192 m`, whose linear value is already at or
+/// below `2 048`; it only caps the `32 768 m` derivation at the largest measured-working value.
+pub const MAX_DERIVED_PHYSICS_FACE: u32 = 2048;
+
 /// Derive the four secondary raster sides from `side_meters` by scaling the vanilla profile.
 ///
 /// Each field is multiplied by `side_meters / 2048` and clamped to that field's maximum, so the
-/// result always satisfies the field bounds and the divisibility invariants. It is Simoder policy,
-/// not a retail rule: retail does not scale these sizes by any single formula.
+/// result always satisfies the field bounds and the divisibility invariants of
+/// [`CityDimensionProfile`]. `physics_face` is clamped to [`MAX_DERIVED_PHYSICS_FACE`] rather than
+/// the field maximum because the linear `32 768 m` value (`4 096`) is the measured-crashing one;
+/// every other field keeps its own maximum. It is Simoder policy, not a retail rule: retail does
+/// not scale these sizes by any single formula.
 pub fn derive_secondary_sides(side_meters: u32) -> (u32, u32, u32, u32) {
     const VANILLA: CityDimensionProfile = CityDimensionProfile::vanilla();
     let factor = (side_meters / VANILLA_CITY_SIDE_METERS).max(1);
     (
         scale(VANILLA.eco_side(), factor, 2048),
         scale(VANILLA.f0_side(), factor, 4096),
-        scale(VANILLA.physics_face(), factor, 4096),
+        scale(VANILLA.physics_face(), factor, MAX_DERIVED_PHYSICS_FACE),
         scale(VANILLA.control_rt_side(), factor, 4096),
     )
 }
@@ -451,6 +468,28 @@ mod tests {
             );
         }
         assert_eq!(derive_secondary_sides(2048), (128, 256, 256, 1024));
-        assert_eq!(derive_secondary_sides(MAX_CUSTOM_CITY_SIDE_METERS).3, 4096, "clamped");
+        assert_eq!(derive_secondary_sides(4096), (256, 512, 512, 2048));
+    }
+
+    #[test]
+    fn the_32_km_derivation_stops_physics_face_at_the_measured_working_limit() {
+        let (eco, f0, physics, control) = derive_secondary_sides(MAX_CUSTOM_CITY_SIDE_METERS);
+        assert_eq!(physics, 2048, "measured-working physics_face, not the linear 4096");
+        assert_eq!(physics, MAX_DERIVED_PHYSICS_FACE);
+        assert_eq!(control, 4096, "control_rt_side keeps its field maximum");
+        assert_eq!((eco, f0), (2048, 4096));
+        assert!(
+            CityDimensionProfile::new(MAX_CUSTOM_CITY_SIDE_METERS, eco, f0, physics, control).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_side_only_32_km_declaration_derives_the_loadable_profile() {
+        let text = r#"{"id":"r","city":[{"box":"b","environment":3776914469,"sideMeters":32768}]}"#;
+        let region: RegionDeclaration = serde_json::from_str(text).unwrap();
+        let profile = region.cities()[0].profile();
+        assert_eq!(profile.side_meters(), 32_768);
+        assert_eq!(profile.physics_face(), 2048, "no manual override needed");
+        assert_eq!(profile.control_rt_side(), 4096);
     }
 }

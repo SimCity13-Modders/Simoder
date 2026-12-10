@@ -37,9 +37,13 @@ primitive lands; refusing is preferable to reporting a replacement that never ha
 
 A **mod** may only hook seams that are **procedure entries**. Call-site, immediate-operand, and data
 seams (`stampHalf`, `ecoGameBounds`, `flatteningSlot730`, …) carry dimension scalars; a mod changes
-them through a region profile, not a hook. The loader itself patches a wider batch (14 patches,
-including data seams), which is recorded as `bootstrap`; ten of those are entry seams, so a mod
-colliding with them sees a plain conflict, while the four data seams are refused on shape first.
+them through a region profile, not a hook. The loader applies a profile's dimension seams to the
+city `cEcoGame` instance only; the same `InitGame` run for the region-level instance keeps its
+authored vanilla dimensions (see
+[region-engine.md](region-engine.md#instance-gate-city-cecogame-only)). The loader itself patches a
+wider batch (20 patches, including data seams), which is recorded as `bootstrap`; nine of those are
+entry seams, so a mod colliding with them sees a plain conflict, while the eleven data seams are
+refused on shape first.
 Both checks are fail-closed: an unqualified name, a non-entry seam, or an unsupported kind is
 rejected before any code is touched.
 

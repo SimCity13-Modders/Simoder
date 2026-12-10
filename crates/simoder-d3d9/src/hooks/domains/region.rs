@@ -34,7 +34,7 @@ use crate::hooks::spec::{InstallKind, TargetProfile, TargetSpec, resolve_target}
 pub enum RegionSeam {
     /// `cEcoGame` grid dimension write (`eco_size_x/y`).
     EcoGameGrid,
-    /// `cEcoGame` `PlayArea` bounds write (`PlayCell` computed dynamically right after).
+    /// `cEcoGame` `PlayArea` mirror write feeding the derived play-cell fields (`PlayCell`).
     EcoGameBounds,
     /// `cTerrainGfx` `physicsFace` push (`[edi+0x44]` in `10.3.6.0`).
     TerrainPhysicsFace,
@@ -216,6 +216,7 @@ pub const PATCHED_SEAMS: &[RegionSeam] = &[
     RegionSeam::FlatteningSlot730,
     RegionSeam::CameraConstrainTarget,
     RegionSeam::EcoGameGrid,
+    RegionSeam::EcoGameBounds,
     RegionSeam::TerrainPhysicsFace,
     RegionSeam::BuildMapBlockingF0Reader,
     RegionSeam::StampWidth,

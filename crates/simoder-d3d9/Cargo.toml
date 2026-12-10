@@ -10,6 +10,8 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Separate observational qualification build for the verified retail x86 build.
 engine-hook-probe = []
+# Temporary live call counters for the five `cZoningGrid` consumers; off in every release profile.
+zoning-grid-probe = []
 
 [dependencies]
 base64.workspace = true

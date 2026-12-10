@@ -17,8 +17,11 @@ for the region-expansion consumer.
 2. **Seam catalogue** — `hooks/domains/region.rs` (the legacy `hooks/seams.rs` path re-exports it).
    The `RegionSeam` enum declares every qualified `SimCity.exe 10.3.6.0` seam as data:
    `retail_spec()` returns the verified `(rva, prefix)` pair, `is_procedure_entry()` selects the
-   entry seams a detour can wrap, and `install_kind()` maps the seam to its installation shape.
-   `PATCHED_SEAMS` lists the fourteen loader bootstrap patches;
+   entry seams a `Pre`/`Post` hook can wrap, and `install_kind()` gives the registry classification
+   (`EntryDetour` for a procedure entry, `OperandPatch` for every other seam). That kind is the
+   registry record, not the bytes written: the region engine also installs non-entry seams as
+   mid-function E9 stubs with their own stolen-byte prefix (e.g. `EcoGameBounds` at `0x001E_90C4`).
+   `PATCHED_SEAMS` lists the twenty loader bootstrap patches;
    `ResolvedRegionSeams::resolve_retail` resolves the whole catalogue fail-closed against the
    loaded module's SHA-256. `hooks/domains/mod.rs` is where future `clock`, `ui` and `resources`
    catalogues land beside `region`.

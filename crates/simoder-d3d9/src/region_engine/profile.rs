@@ -7,7 +7,7 @@
 //! or terrain generators inside `simoder-d3d9`.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -30,6 +30,32 @@ pub const MAX_TOTAL_PROFILES: usize = 512;
 /// stored value without moving the patch target.
 pub const CAMERA_CONSTRAIN_SCALE: f32 = 0.996;
 
+/// Retail `PlayArea` half extent on the vertical axis (`1024.0f`) and for the vanilla `2048 m`
+/// horizontal box.
+///
+/// `cEcoGame::InitGame` keeps the retail vertical `[-1024, 1024]` span for a custom profile: the
+/// authored height field must stay inside it and only the horizontal play plane is widened.
+pub const PLAY_AREA_HALF_EXTENT: f32 = 1024.0;
+
+/// Derive the `cEcoGame` `PlayArea` bounding box from `profile`.
+///
+/// The returned array is `[min_x, min_y, min_z, max_x, max_y, max_z]` in meters, the same shape as
+/// the retail `PlayArea` property (`0x07E0AC05`). X/Y span `±side_meters / 2` so the derived play
+/// cell stays `side_meters / eco_side`; Z keeps the retail `±`[`PLAY_AREA_HALF_EXTENT`]. The
+/// vanilla `2048 m` profile reproduces the stock `±1024` box exactly, which is what the vanilla
+/// fast-path replays byte-for-byte.
+pub fn play_area_bounds(profile: &CityDimensionProfile) -> [f32; 6] {
+    let half = profile.half_extent_meters();
+    [
+        -half,
+        -half,
+        -PLAY_AREA_HALF_EXTENT,
+        half,
+        half,
+        PLAY_AREA_HALF_EXTENT,
+    ]
+}
+
 
 /// Lock-free runtime scalars read directly by x86 mid-function detours (`10.3.6.0`).
 ///
@@ -50,6 +76,21 @@ pub struct ActiveRegionScalars {
     pub camera_constrain_scale_bits: AtomicU32,
     /// Active shader slot `730` (`flatteningExpansion`) `[1.0, 0.0, 1/side, 0.5]` vector.
     pub flattening_slot_730_bits: [AtomicU32; 4],
+    /// Active `cEcoGame` `PlayArea` bounding box
+    /// `[min_x, min_y, min_z, max_x, max_y, max_z]` in meters (`±1024` on every axis for vanilla).
+    ///
+    /// Written by the [`super::RegionSeam::EcoGameBounds`] stub into the `cEcoGame` `PlayArea`
+    /// mirror, from which retail `InitGame` derives the six play-cell fields at `+0x434`.
+    pub play_area_bounds: [AtomicU32; 6],
+    /// Active profile `environment_id` (`0` when no environment is active), read by the
+    /// `cEcoGame::InitGame` instance gate.
+    ///
+    /// `cEcoGame::Read` stores the EGB environment in `[cEcoGame+0x3D4]` before `InitGame`, so the
+    /// gate compares that field with this value and keeps the retail bytes for any other instance
+    /// (notably the region game, whose state environment differs from the city profile). The high
+    /// half is compared to zero in the stub because the EGB field is only 32 bits, so an id that
+    /// does not fit a `u32` fails closed to the vanilla path.
+    pub environment_id: AtomicU64,
 }
 
 impl ActiveRegionScalars {
@@ -67,6 +108,15 @@ impl ActiveRegionScalars {
                 AtomicU32::new((1.0f32 / 2048.0f32).to_bits()),
                 AtomicU32::new(0.5f32.to_bits()),
             ],
+            play_area_bounds: [
+                AtomicU32::new((-PLAY_AREA_HALF_EXTENT).to_bits()),
+                AtomicU32::new((-PLAY_AREA_HALF_EXTENT).to_bits()),
+                AtomicU32::new((-PLAY_AREA_HALF_EXTENT).to_bits()),
+                AtomicU32::new(PLAY_AREA_HALF_EXTENT.to_bits()),
+                AtomicU32::new(PLAY_AREA_HALF_EXTENT.to_bits()),
+                AtomicU32::new(PLAY_AREA_HALF_EXTENT.to_bits()),
+            ],
+            environment_id: AtomicU64::new(0),
         }
     }
 
@@ -86,6 +136,16 @@ impl ActiveRegionScalars {
         for (slot, val) in self.flattening_slot_730_bits.iter().zip(flat) {
             slot.store(val.to_bits(), Ordering::Release);
         }
+        for (slot, val) in self.play_area_bounds.iter().zip(play_area_bounds(profile)) {
+            slot.store(val.to_bits(), Ordering::Release);
+        }
+    }
+
+    /// Snapshot the six `PlayArea` floats the [`super::RegionSeam::EcoGameBounds`] stub writes.
+    pub fn play_area_bounds(&self) -> [f32; 6] {
+        std::array::from_fn(|index| {
+            f32::from_bits(self.play_area_bounds[index].load(Ordering::Acquire))
+        })
     }
 }
 
@@ -191,6 +251,12 @@ impl RegionEnvironmentRegistry {
                 self.custom_active.store(false, Ordering::Release);
             }
         }
+        // Publish the selected environment for the `InitGame` instance gate; `0` when no
+        // environment is selected. Stored after the profile scalars so a concurrent reader that
+        // sees a non-zero id also sees the matching dimension values.
+        self.scalars
+            .environment_id
+            .store(state.active_env.unwrap_or(0), Ordering::Release);
     }
 
     /// Register or replace the [`CityDimensionProfile`] for `environment_id` under `owner`.
