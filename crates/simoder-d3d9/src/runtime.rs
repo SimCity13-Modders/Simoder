@@ -101,6 +101,7 @@ pub struct IntegratedSimoderRuntime {
     region_mod_overrides: Mutex<BTreeMap<String, BTreeMap<String, bool>>>,
     region_mods_path: Mutex<Option<PathBuf>>,
     active_region_id: Mutex<Option<String>>,
+    active_region_template: Mutex<Option<String>>,
     keybinds: Mutex<KeybindRegistry>,
     keybinds_path: Mutex<Option<PathBuf>>,
     skip_intro_mods: Mutex<BTreeSet<String>>,
@@ -142,6 +143,7 @@ impl IntegratedSimoderRuntime {
             region_mod_overrides: Mutex::new(BTreeMap::new()),
             region_mods_path: Mutex::new(None),
             active_region_id: Mutex::new(None),
+            active_region_template: Mutex::new(None),
             keybinds: Mutex::new(KeybindRegistry::new()),
             keybinds_path: Mutex::new(None),
             skip_intro_mods: Mutex::new(BTreeSet::new()),
@@ -572,6 +574,23 @@ impl IntegratedSimoderRuntime {
     /// Return the currently active region ID, if any.
     pub fn active_region(&self) -> Option<String> {
         self.active_region_id.lock().clone()
+    }
+
+    /// Record the active region **template name** reported by the UI host.
+    ///
+    /// The template name is the key the loader resolves a city `environment` with
+    /// (`simoder_formats::region_environment`); the region id identifies the player's region save and
+    /// matches nothing in `SimCityDataEP1.package`.
+    pub fn set_active_region_template(&self, template: Option<String>) {
+        *self.active_region_template.lock() = template.and_then(|name| {
+            let trimmed = name.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+    }
+
+    /// Return the active region template name, if the UI host reported one.
+    pub fn active_region_template(&self) -> Option<String> {
+        self.active_region_template.lock().clone()
     }
 
     /// Return a UI snapshot of all registered keybinds and any active conflicts.

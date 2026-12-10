@@ -4,7 +4,9 @@
 
 pub mod config;
 pub mod persist;
+pub mod region_environment;
 pub mod region_profile;
+pub mod region_state;
 pub mod toon;
 
 use simoder_core::{Tgi, fnv1_name_hash};

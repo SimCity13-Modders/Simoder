@@ -96,6 +96,13 @@ pub struct UiSyncReply {
     /// Currently selected or active region identifier reported by the UI host, if any.
     #[serde(default)]
     pub active_region_id: Option<String>,
+    /// Region template name reported by the UI host, if any.
+    ///
+    /// The template name, not the region id, is what the loader needs to resolve a city
+    /// `environment` from installed data (`MiamiCenter/Simoder#52`); the id identifies the player's
+    /// region save and joins to nothing in `SimCityDataEP1.package`.
+    #[serde(default)]
+    pub active_region_template: Option<String>,
     /// Optional JS-side failure message when `ok == false`.
     #[serde(default)]
     pub error: Option<String>,

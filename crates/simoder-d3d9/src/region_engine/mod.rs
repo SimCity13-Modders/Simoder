@@ -23,6 +23,7 @@
 #[cfg(all(windows, target_arch = "x86", not(test)))]
 #[allow(unsafe_code)]
 pub mod hooks;
+pub mod activation;
 pub mod profile;
 pub mod region_apply;
 pub mod region_slots;
@@ -38,6 +39,7 @@ mod zoning_probe;
 use std::sync::OnceLock;
 
 pub use {
+    activation::{EnvironmentAdoption, adopt_city_environment},
     // Compatibility alias: the catalogue lives in `crate::hooks::seams`, and region-engine docs and
     // tests address it through this module. Canonical paths are `crate::hooks::*`.
     crate::hooks::seams::{RegionSeam, ResolvedRegionSeams},

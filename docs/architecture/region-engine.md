@@ -53,6 +53,27 @@ environment group. `RegionState` carries no id or name of its own, so the mappin
 the resource, and no local city save exists on every installation to read `Header::environment` from.
 Until that join exists, `activateRegionEnvironment` is the only actuator and it is driven by a mod.
 
+### Resolving a city's environment
+
+The loader does not receive the environment group as an argument; it resolves it from installed data in
+`simoder-formats`:
+
+1. `region_environment::resolve_city_environment(package, template, site)` looks the template up by the
+   display name its metadata declares, selects the site row, and reads that site's state resource.
+2. `region_state::environment_from_state_bytes` reads only the gzip prefix and returns the trailing
+   big-endian `environment` word, validating the state version (`17`, `18`, `20`) and the addon bound.
+3. `region_engine::activation::adopt_city_environment` then activates the registered profile, or clears
+   the selection when nobody registered that environment.
+
+The third step is the fail-closed one: `activate_environment` alone leaves the previous city's dimensions
+in place when the requested environment has no profile, which would silently apply another city's
+configuration. Adopting an undeclared environment therefore clears, and reports
+`EnvironmentAdoption::VanillaUnregistered` so the caller can log it.
+
+A site id is **not** a city identity — `1026` exists in every template as a slot index — so the pair
+(template name, site id) is the key. The template name reaches the loader through
+`UiSyncReply::active_region_template`, and `Simoder-Base` fills it from `GetRegionDetails`.
+
 ### Selection contract
 
 `activateRegionEnvironment` and `clearRegionEnvironment` are owner-scoped: live `Simoder-Base` may

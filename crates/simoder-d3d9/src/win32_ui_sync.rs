@@ -990,6 +990,21 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                         runtime.set_active_region(next_region);
                         sync_raw_resources_on_game_thread();
                     }
+                    let next_template = reply
+                        .active_region_template
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if next_template != runtime.active_region_template() {
+                        if let Some(template) = next_template.as_deref() {
+                            emit_log(
+                                LogLevel::Info,
+                                LogSourceType::Loader,
+                                "simoder.region",
+                                &format!("Region template reported by the UI host: {template}"),
+                            );
+                        }
+                        runtime.set_active_region_template(next_template);
+                    }
                     let prev_obs = runtime.get_ui_observation();
                     let obs_changed = reply
                         .observation

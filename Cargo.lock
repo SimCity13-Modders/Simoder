@@ -3457,6 +3457,7 @@ name = "simoder-formats"
 version = "0.4.0"
 dependencies = [
  "dbpf",
+ "flate2",
  "rw4",
  "sc-format",
  "sc-properties",
