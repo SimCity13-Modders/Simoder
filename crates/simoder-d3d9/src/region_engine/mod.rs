@@ -44,9 +44,9 @@ use std::sync::OnceLock;
 
 pub use {
     activation::{EnvironmentAdoption, adopt_city_environment},
-    // Compatibility alias: the catalogue lives in `crate::hooks::seams`, and region-engine docs and
-    // tests address it through this module. Canonical paths are `crate::hooks::*`.
-    crate::hooks::seams::{RegionSeam, ResolvedRegionSeams},
+    // The catalogue's canonical home is `crate::hooks::domains::region` (`crate::hooks::seams` is a
+    // legacy re-export alias). Region-engine docs/tests address it through this module.
+    crate::hooks::domains::region::{RegionSeam, ResolvedRegionSeams},
     profile::{
         ActiveRegionScalars, CityDimensionProfile, MAX_CUSTOM_CITY_SIDE_METERS,
         MAX_PROFILES_PER_OWNER, MAX_TOTAL_PROFILES, OwnerProfileSnapshot, RegionEnvironmentRegistry,

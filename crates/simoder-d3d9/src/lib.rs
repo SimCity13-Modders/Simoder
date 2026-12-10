@@ -47,6 +47,8 @@ pub(crate) mod win32_eawebkit_debuglog_hook;
 #[cfg(all(windows, not(test)))]
 pub(crate) mod win32_hook_util;
 #[cfg(all(windows, any(not(test), target_arch = "x86")))]
+mod win32_memory;
+#[cfg(all(windows, any(not(test), target_arch = "x86")))]
 mod win32_pointer_slot;
 #[cfg(all(windows, target_arch = "x86", any(test, feature = "engine-hook-probe")))]
 mod win32_engine_hook_probe;

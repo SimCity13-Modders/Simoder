@@ -47,78 +47,11 @@ use super::stubs::{
 };
 use super::{ZONING_GRID_INNER_DISPATCH, global_region_registry, global_zoning_grid_manager};
 use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
+use crate::win32_memory::{
+    FlushInstructionCache, GetCurrentProcess, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, PageProtectGuard, VirtualAlloc, VirtualProtect,
+};
 use crate::win32_pointer_slot::with_slot_protection;
-
-const MEM_COMMIT: u32 = 0x1000;
-const MEM_RESERVE: u32 = 0x2000;
-const PAGE_READWRITE: u32 = 0x04;
-const PAGE_EXECUTE_READ: u32 = 0x20;
-const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-
-// Kernel32 memory and instruction-cache primitives used to emit and seal trampolines.
-//
-// SAFETY: every function is a raw Win32 import with no Rust-side validation. Callers pass
-// committed addresses they own (as `TrampolinePage` and `PageProtectGuard` do) and treat a zero
-// return as failure, never as success.
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn VirtualAlloc(
-        lp_address: *mut c_void,
-        dw_size: usize,
-        fl_allocation_type: u32,
-        fl_protect: u32,
-    ) -> *mut c_void;
-    fn VirtualProtect(
-        lp_address: *mut c_void,
-        dw_size: usize,
-        fl_new_protect: u32,
-        lpfl_old_protect: *mut u32,
-    ) -> i32;
-    fn FlushInstructionCache(
-        h_process: *mut c_void,
-        lp_base_address: *const c_void,
-        dw_size: usize,
-    ) -> i32;
-    fn GetCurrentProcess() -> *mut c_void;
-}
-
-/// RAII guard ensuring `VirtualProtect` restores `old_protect` on every exit path.
-struct PageProtectGuard {
-    addr: *mut c_void,
-    len: usize,
-    old_protect: u32,
-}
-
-impl PageProtectGuard {
-    /// Temporarily mark `[addr, addr + len)` as `new_protect`, restoring `old_protect` on drop.
-    ///
-    /// # Safety
-    ///
-    /// Caller must hold [`with_slot_protection`] and ensure `[addr, addr + len)` is committed.
-    unsafe fn enter(addr: *mut c_void, len: usize, new_protect: u32) -> Result<Self, String> {
-        let mut old_protect: u32 = 0;
-        // SAFETY: Caller guarantees `[addr, addr + len)` is valid committed memory.
-        if unsafe { VirtualProtect(addr, len, new_protect, &mut old_protect) } == 0 {
-            return Err(format!("VirtualProtect failed at 0x{:08X}", addr as usize));
-        }
-        Ok(Self {
-            addr,
-            len,
-            old_protect,
-        })
-    }
-}
-
-impl Drop for PageProtectGuard {
-    fn drop(&mut self) {
-        let mut unused: u32 = 0;
-        // SAFETY: Restores the original protection saved during `enter`.
-        unsafe {
-            let _ = VirtualProtect(self.addr, self.len, self.old_protect, &mut unused);
-            let _ = FlushInstructionCache(GetCurrentProcess(), self.addr, self.len);
-        }
-    }
-}
 
 static INSTALL_MUTEX: Mutex<()> = Mutex::new(());
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);

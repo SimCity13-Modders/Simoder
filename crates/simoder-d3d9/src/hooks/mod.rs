@@ -32,13 +32,16 @@ pub mod global;
 pub mod registry;
 pub mod relocate;
 pub mod seams;
+pub mod spec;
 pub mod types;
 pub mod x86_length;
+pub mod domains;
 
 pub use {
     global::{bootstrap_ready, global_hook_registry, mark_bootstrap_ready},
     registry::{HookInstaller, HookObserver, HookRegistry},
     seams::{PATCHED_SEAMS, RegionSeam, ResolvedRegionSeams},
+    spec::{BuildMatcher, InstallKind, ResolvedLocation, ResolvedTarget, TargetError, TargetProfile, TargetSpec, resolve_target},
     types::{
         BASE_OWNER_ID, HookDescriptor, HookError, HookId, HookKind, HookOwner, HookRecord,
         HookState, MAX_HOOKS_PER_OWNER,

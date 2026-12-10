@@ -10,8 +10,11 @@ use std::ptr::write_volatile;
 use parking_lot::Mutex;
 
 use crate::config::MIN_VALID_USER_ADDRESS;
-
-const PAGE_READWRITE: u32 = 0x04;
+use crate::win32_memory::PAGE_READWRITE;
+#[cfg(not(test))]
+use crate::win32_memory::PageProtectGuard;
+#[cfg(all(target_arch = "x86", any(test, feature = "engine-hook-probe")))]
+use crate::win32_memory::VirtualProtect;
 
 // VirtualProtect rounds its scope to a page. Map changes by all Simoder slot writers
 // are serialized, including changes to different addresses sharing the same page.
@@ -24,49 +27,37 @@ pub(crate) fn with_slot_protection<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+// SAFETY: raw Win32 import; the sole caller (`compare_exchange_pointer_slot`) passes an aligned
+// slot it owns and treats the returned previous value as data, never as a success indicator.
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn VirtualProtect(
-        lp_address: *mut c_void,
-        dw_size: usize,
-        fl_new_protect: u32,
-        lpfl_old_protect: *mut u32,
-    ) -> i32;
     #[cfg(all(target_arch = "x86", any(test, feature = "engine-hook-probe")))]
     fn InterlockedCompareExchange(destination: *mut i32, exchange: i32, comparand: i32) -> i32;
 }
 
-/// Update a pointer-sized slot (`vtable` or `IAT`) with `VirtualProtect` and restore protection.
+/// Update a pointer-sized slot (`vtable` or `IAT`) under a [`PageProtectGuard`], which restores
+/// the original page protection on every exit path.
 #[cfg(not(test))]
 pub(crate) fn patch_pointer_slot(slot_addr: usize, value: usize) -> bool {
     if slot_addr < MIN_VALID_USER_ADDRESS as usize {
         return false;
     }
     let _protection = SLOT_PROTECTION.lock();
-    let mut old_protect: u32 = 0;
-    // SAFETY: Temporarily marks the pointer slot writable, updates it, and restores protection.
+    let slot = slot_addr as *mut usize;
+    // SAFETY: Temporarily marks the pointer slot writable, updates it, and lets the guard restore
+    // the original protection when the block exits.
     unsafe {
-        if VirtualProtect(
-            slot_addr as *mut c_void,
-            size_of::<usize>(),
-            PAGE_READWRITE,
-            &mut old_protect,
-        ) == 0
-        {
+        let Ok(_guard) =
+            PageProtectGuard::enter(slot.cast::<c_void>(), size_of::<usize>(), PAGE_READWRITE)
+        else {
             return false;
-        }
+        };
+        // SAFETY: The slot is writable under the guard and restored on drop.
         if slot_addr.is_multiple_of(std::mem::align_of::<usize>()) {
-            write_volatile(slot_addr as *mut usize, value);
+            write_volatile(slot, value);
         } else {
-            (slot_addr as *mut usize).write_unaligned(value);
+            slot.write_unaligned(value);
         }
-        let mut unused: u32 = 0;
-        let _ = VirtualProtect(
-            slot_addr as *mut c_void,
-            size_of::<usize>(),
-            old_protect,
-            &mut unused,
-        );
         true
     }
 }
