@@ -1,5 +1,7 @@
 # Runtime builds and releases
 
+What changed in this line is recorded in [changelog.md](changelog.md).
+
 The CI workflow builds the integrated Windows x86 runtime and synthetic tests on
 Windows 2022. It runs the full `cargo test --workspace` suite (x64 plus the
 `i686-pc-windows-msvc` target), installs into a fresh staging
