@@ -172,17 +172,27 @@ fn prepare_mid_stub(
 type ZoningGridInitFn = unsafe extern "thiscall" fn(usize, f32, f32, f32, f32, f32) -> usize;
 type ZoningGridShutdownFn = unsafe extern "thiscall" fn(usize);
 type TerrainScaleSetterFn = unsafe extern "thiscall" fn(usize, f32);
+type ZoningGridRemoveParcelFn = unsafe extern "thiscall" fn(usize, usize);
+type ZoningGridPointQueryFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> usize;
+type ZoningGridAddOrUpdateParcelFn = unsafe extern "thiscall" fn(usize, usize);
+type ZoningGridPolyQueryFn = unsafe extern "thiscall" fn(usize, usize, usize, usize, usize) -> usize;
+type ZoningGridParcelQueryFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> usize;
 
 static ORIG_ZONING_INIT: OnceLock<ZoningGridInitFn> = OnceLock::new();
 static ORIG_ZONING_SHUTDOWN: OnceLock<ZoningGridShutdownFn> = OnceLock::new();
+static ORIG_ZONING_REMOVE_PARCEL: OnceLock<ZoningGridRemoveParcelFn> = OnceLock::new();
+static ORIG_ZONING_POINT_QUERY: OnceLock<ZoningGridPointQueryFn> = OnceLock::new();
+static ORIG_ZONING_ADD_OR_UPDATE: OnceLock<ZoningGridAddOrUpdateParcelFn> = OnceLock::new();
+static ORIG_ZONING_POLY_QUERY: OnceLock<ZoningGridPolyQueryFn> = OnceLock::new();
+static ORIG_ZONING_PARCEL_QUERY: OnceLock<ZoningGridParcelQueryFn> = OnceLock::new();
 static ORIG_TERRAIN_SCALE: OnceLock<TerrainScaleSetterFn> = OnceLock::new();
 static ORIG_TERRAIN_MAX_SCALE: OnceLock<TerrainScaleSetterFn> = OnceLock::new();
 
 /// `cZoningGrid::Init` detour: bind or drop the RAII external chunk buffer for `this`.
 ///
-/// Retail `Init` keeps the stock inline `49 × 36` byte chunk array at `[this + 0x14]`, so the
-/// external buffer is **provisioned here and consumed only after [`ZONING_GRID_INNER_DISPATCH`]
-/// becomes `true`**. `RemoveParcel`, `PointQuery`, `PolyQuery`, `AddOrUpdateParcel`, and
+/// Retail `Init` keeps the stock inline `49 × 36` byte chunk array at `[this + 0x00]` (the array
+/// base is `0x00`; `+0x14` is the element vector `begin` inside each chunk), so the external buffer
+/// is **provisioned here and consumed only after [`ZONING_GRID_INNER_DISPATCH`] becomes `true`**. `RemoveParcel`, `PointQuery`, `PolyQuery`, `AddOrUpdateParcel`, and
 /// `ParcelQuery` still run their retail bodies over that inline array; how out-of-range
 /// coordinates are folded into its 49 slots is not traced, which is why their dispatch stays
 /// deferred instead of being re-derived.
@@ -298,6 +308,415 @@ unsafe extern "thiscall" fn hook_zoning_grid_shutdown(this: usize) {
     }
 }
 
+/// Free the parcel's slot in the external chunk storage and clear its retail identity.
+///
+/// `mChunkId` / `mSlot` are full 32-bit `int32_t` at `cLotParcel + 0x44` / `+0x48`
+/// (`RemoveParcel` @ `0x460535` / `0x46053D`), and `-1` marks an unused identity. A placed parcel
+/// frees the element in its chunk store; an off-grid (oversized) parcel frees the unplaced store
+/// (`RemoveParcel`'s `add ecx,6E4h` branch).
+///
+/// # Safety
+///
+/// `parcel` must be the live `cLotParcel` the retail caller passed to `RemoveParcel`.
+unsafe fn remove_parcel_from_grid(grid: &mut super::ExternalZoningGrid, parcel: usize) {
+    // SAFETY: The caller passes the live `cLotParcel`; both fields are `int32_t`.
+    let (chunk_id, slot) = unsafe {
+        (
+            std::ptr::read_unaligned((parcel + 0x44) as *const i32),
+            std::ptr::read_unaligned((parcel + 0x48) as *const i32),
+        )
+    };
+    if slot >= 0 {
+        if chunk_id >= 0 {
+            if let Some(store) = grid.slot_store_mut(chunk_id as usize) {
+                store.free(slot as u32);
+            }
+        } else {
+            grid.unplaced_slots_mut().free(slot as u32);
+        }
+    }
+    // SAFETY: The same live `cLotParcel`; writes back the two `int32_t` identity fields.
+    unsafe {
+        std::ptr::write_unaligned((parcel + 0x44) as *mut i32, -1);
+        std::ptr::write_unaligned((parcel + 0x48) as *mut i32, -1);
+    }
+}
+
+/// `cZoningGrid::RemoveParcel` detour: free the parcel in the external chunk storage.
+///
+/// Dispatches to the Rust store only when [`global_zoning_grid_manager`] owns an external grid for
+/// `this`; otherwise the retail body runs unchanged (vanilla `2048 m` fast path).
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour, which preserves the verified `RemoveParcel`
+/// `thiscall` layout: `ECX = this`, then the `cLotParcel*` stack argument (`ret 4`).
+unsafe extern "thiscall" fn hook_zoning_grid_remove_parcel(this: usize, parcel: usize) {
+    let dispatched = global_zoning_grid_manager()
+        .with_grid_mut(this, |grid| {
+            // SAFETY: `parcel` is the caller's live `cLotParcel`.
+            unsafe { remove_parcel_from_grid(grid, parcel) };
+        })
+        .is_some();
+    if dispatched {
+        return;
+    }
+    let Some(orig) = ORIG_ZONING_REMOVE_PARCEL.get().copied() else {
+        return;
+    };
+    // SAFETY: Forwards the exact `thiscall` arguments to the verified trampoline.
+    unsafe { orig(this, parcel) };
+}
+
+/// Run the retail point query against the external chunk storage.
+///
+/// `point` is the caller's `Vec2` (two `f32`), `out` receives up to `max_results` `u32` parcel
+/// keys, and the returned value is the collected count — the retail `PointQuery` shape
+/// (`0x4605AC`..`0x4605C8` read the point; `0x4607B2` writes the keys).
+///
+/// # Safety
+///
+/// `point` must point to two live `f32`, and `out` to `max_results` writable `u32` slots.
+unsafe fn point_query_grid(
+    grid: &super::ExternalZoningGrid,
+    point: usize,
+    max_results: usize,
+    out: usize,
+) -> usize {
+    // SAFETY: The caller passes the live `Vec2`.
+    let (x, z) = unsafe {
+        (
+            std::ptr::read_unaligned(point as *const f32),
+            std::ptr::read_unaligned((point + 4) as *const f32),
+        )
+    };
+    let max = max_results.min(4096);
+    let mut keys = Vec::with_capacity(max.min(256));
+    let count = grid.point_query(x, z, &mut keys, max);
+    for (index, key) in keys.iter().enumerate() {
+        // SAFETY: `out` holds `max_results` writable slots and `index < count <= max`.
+        unsafe {
+            std::ptr::write_unaligned((out + index * 4) as *mut u32, *key);
+        }
+    }
+    count
+}
+
+/// `cZoningGrid::PointQuery` detour: collect matching parcels from the external chunk storage.
+///
+/// Dispatches to the Rust storage only when [`global_zoning_grid_manager`] owns an external grid for
+/// `this`; otherwise the retail body runs unchanged (vanilla `2048 m` fast path).
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour with the verified `PointQuery` `thiscall` layout:
+/// `ECX = this`, then `(const Vec2*, max_results, u32* out)` on the stack (`ret 12`).
+unsafe extern "thiscall" fn hook_zoning_grid_point_query(
+    this: usize,
+    point: usize,
+    max_results: usize,
+    out: usize,
+) -> usize {
+    let dispatched = global_zoning_grid_manager().with_grid(this, |grid| {
+        // SAFETY: `point` and `out` are the caller's live buffers.
+        unsafe { point_query_grid(grid, point, max_results, out) }
+    });
+    if let Some(count) = dispatched {
+        return count;
+    }
+    let Some(orig) = ORIG_ZONING_POINT_QUERY.get().copied() else {
+        return 0;
+    };
+    // SAFETY: Forwards the exact `thiscall` arguments to the verified trampoline.
+    unsafe { orig(this, point, max_results, out) }
+}
+
+/// Resolve one of a parcel's corner indices through the retail container (`0x6DBFA0`).
+///
+/// The container (`[0xFE1400]`, returned by `0x6382E0`) bounds a dword index vector at `+0x98` /
+/// `+0x9C` and addresses a `Vec2` table at `+0xA8` whose stride is three floats. An out-of-range or
+/// non-positive entry yields `None`, matching the helper's early returns.
+///
+/// # Safety
+///
+/// `container` must be the live container from `[0xFE1400]`.
+unsafe fn corner_point(container: usize, index: i32) -> Option<(f32, f32)> {
+    if index < 0 || container == 0 {
+        return None;
+    }
+    // SAFETY: The retail container holds live pointers at +0x98/+0x9C/+0xA8.
+    let (begin, end, table) = unsafe {
+        (
+            std::ptr::read_unaligned((container + 0x98) as *const u32) as usize,
+            std::ptr::read_unaligned((container + 0x9C) as *const u32) as usize,
+            std::ptr::read_unaligned((container + 0xA8) as *const u32) as usize,
+        )
+    };
+    let count = end.wrapping_sub(begin) / 4;
+    if begin == 0 || table == 0 || index as usize >= count {
+        return None;
+    }
+    // SAFETY: `index < count` and the index vector entries are `i32`.
+    let entry = unsafe { std::ptr::read_unaligned((begin + index as usize * 4) as *const i32) };
+    if entry <= 0 {
+        return None;
+    }
+    let offset = index as usize * 12;
+    // SAFETY: The `Vec2` table has at least `count` three-float entries.
+    unsafe {
+        Some((
+            std::ptr::read_unaligned((table + offset) as *const f32),
+            std::ptr::read_unaligned((table + offset + 4) as *const f32),
+        ))
+    }
+}
+
+/// Read one `f32` from the live game image.
+///
+/// # Safety
+///
+/// `addr` must be a readable four-byte location in the game process.
+unsafe fn read_f32(addr: usize) -> f32 {
+    // SAFETY: The caller guarantees `addr` is readable.
+    unsafe { std::ptr::read_unaligned(addr as *const f32) }
+}
+
+/// Place or move `parcel` in the external chunk storage (`AddOrUpdateParcel`).
+///
+/// Resolves the parcel's four corner indices (`cLotParcel + 0x00..+0x0C`) through the retail
+/// container, takes their AABB, drops the previous placement, and inserts the parcel key either in
+/// the chunk that contains the AABB minimum or — when the span exceeds the grid cell size
+/// (`[this + 0x718]`, the oversized branch at `0x462098`) — in the off-grid store. The parcel's
+/// `mChunkId` / `mSlot` (`+0x44` / `+0x48`) are updated to match.
+///
+/// # Safety
+///
+/// `this` must be the live `cZoningGrid` and `parcel` the live `cLotParcel` the retail caller passed.
+unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usize, parcel: usize) {
+    // SAFETY: The retail global container getter `0x6382E0` reads `[0xFE1400]`.
+    let container = unsafe { std::ptr::read_unaligned(0x00FE_1400usize as *const u32) as usize };
+    let mut bounds: Option<(f32, f32, f32, f32)> = None;
+    for corner in 0..4 {
+        // SAFETY: The live parcel's four corner indices at +0x00..+0x0C.
+        let index = unsafe { std::ptr::read_unaligned((parcel + corner * 4) as *const i32) };
+        // SAFETY: The live container.
+        let Some((x, z)) = (unsafe { corner_point(container, index) }) else {
+            continue;
+        };
+        bounds = Some(match bounds {
+            Some((min_x, min_z, max_x, max_z)) => {
+                (min_x.min(x), min_z.min(z), max_x.max(x), max_z.max(z))
+            }
+            None => (x, z, x, z),
+        });
+    }
+    let Some((min_x, min_z, max_x, max_z)) = bounds else {
+        return;
+    };
+    // SAFETY: `this + 0x718` is the live grid cell size.
+    let cell_size = unsafe { read_f32(this + 0x718) };
+    // SAFETY: The live parcel; a previous placement is dropped before the new one.
+    unsafe { remove_parcel_from_grid(grid, parcel) };
+    // SAFETY: The live parcel key at +0x10.
+    let key = unsafe { std::ptr::read_unaligned((parcel + 0x10) as *const u32) };
+    let oversized =
+        cell_size.is_finite() && cell_size > 0.0 && (max_x - min_x > cell_size || max_z - min_z > cell_size);
+    let placement = if oversized {
+        None
+    } else {
+        grid.insert_world(key, min_x, min_z)
+    };
+    // SAFETY: The live parcel's two 32-bit identity fields.
+    unsafe {
+        match placement {
+            Some((chunk, slot)) => {
+                std::ptr::write_unaligned((parcel + 0x44) as *mut i32, chunk as i32);
+                std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
+            }
+            None => {
+                let slot = grid.insert_unplaced(key);
+                std::ptr::write_unaligned((parcel + 0x44) as *mut i32, -1);
+                std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
+            }
+        }
+    }
+}
+
+/// `cZoningGrid::AddOrUpdateParcel` detour: place or move the parcel in the external storage.
+///
+/// Dispatches to the Rust storage only when [`global_zoning_grid_manager`] owns an external grid for
+/// `this`; otherwise the retail body runs unchanged (vanilla `2048 m` fast path).
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour with the verified `AddOrUpdateParcel` `thiscall`
+/// layout: `ECX = this`, then the `cLotParcel*` stack argument (`ret 4`).
+unsafe extern "thiscall" fn hook_zoning_grid_add_or_update_parcel(this: usize, parcel: usize) {
+    let dispatched = global_zoning_grid_manager()
+        .with_grid_mut(this, |grid| {
+            // SAFETY: `parcel` is the caller's live `cLotParcel`.
+            unsafe { upsert_parcel_in_grid(grid, this, parcel) };
+        })
+        .is_some();
+    if dispatched {
+        return;
+    }
+    let Some(orig) = ORIG_ZONING_ADD_OR_UPDATE.get().copied() else {
+        return;
+    };
+    // SAFETY: Forwards the exact `thiscall` arguments to the verified trampoline.
+    unsafe { orig(this, parcel) };
+}
+
+/// Run the retail polygon query against the external chunk storage.
+///
+/// # Safety
+///
+/// `points` must address `count` live `Vec2` entries and `out` `max_results` writable `u32` slots.
+unsafe fn poly_query_grid(
+    grid: &super::ExternalZoningGrid,
+    points: usize,
+    count: usize,
+    max_results: usize,
+    out: usize,
+) -> usize {
+    let count = count.min(1024);
+    if count == 0 || points == 0 {
+        return 0;
+    }
+    let mut polygon = Vec::with_capacity(count);
+    for index in 0..count {
+        let base = points + index * 8;
+        // SAFETY: The caller passes `count` live `Vec2` entries.
+        polygon.push(unsafe {
+            (
+                std::ptr::read_unaligned(base as *const f32),
+                std::ptr::read_unaligned((base + 4) as *const f32),
+            )
+        });
+    }
+    let max = max_results.min(4096);
+    let mut keys = Vec::with_capacity(max.min(256));
+    let collected = grid.poly_query(&polygon, &mut keys, max);
+    for (index, key) in keys.iter().enumerate() {
+        // SAFETY: `out` holds `max_results` writable slots and `index < collected <= max`.
+        unsafe {
+            std::ptr::write_unaligned((out + index * 4) as *mut u32, *key);
+        }
+    }
+    collected
+}
+
+/// `cZoningGrid::PolyQuery` detour: collect the parcels the polygon overlaps.
+///
+/// Dispatches to the Rust storage only when [`global_zoning_grid_manager`] owns an external grid for
+/// `this`; otherwise the retail body runs unchanged (vanilla `2048 m` fast path).
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour with the verified `PolyQuery` `thiscall` layout:
+/// `ECX = this`, then `(const Vec2*, count, max_results, u32* out)` on the stack (`ret 16`).
+unsafe extern "thiscall" fn hook_zoning_grid_poly_query(
+    this: usize,
+    points: usize,
+    count: usize,
+    max_results: usize,
+    out: usize,
+) -> usize {
+    let dispatched = global_zoning_grid_manager().with_grid(this, |grid| {
+        // SAFETY: `points` and `out` are the caller's live buffers.
+        unsafe { poly_query_grid(grid, points, count, max_results, out) }
+    });
+    if let Some(collected) = dispatched {
+        return collected;
+    }
+    let Some(orig) = ORIG_ZONING_POLY_QUERY.get().copied() else {
+        return 0;
+    };
+    // SAFETY: Forwards the exact `thiscall` arguments to the verified trampoline.
+    unsafe { orig(this, points, count, max_results, out) }
+}
+
+/// Run the retail parcel query: ensure the parcel is placed, then query its own footprint.
+///
+/// # Safety
+///
+/// `this` must be the live `cZoningGrid`, `parcel` the live `cLotParcel` the caller passed, and
+/// `out` `max_results` writable `u32` slots.
+unsafe fn parcel_query_grid(
+    grid: &mut super::ExternalZoningGrid,
+    this: usize,
+    parcel: usize,
+    max_results: usize,
+    out: usize,
+) -> usize {
+    // SAFETY: The live parcel's two 32-bit identity fields.
+    let (chunk_id, slot) = unsafe {
+        (
+            std::ptr::read_unaligned((parcel + 0x44) as *const i32),
+            std::ptr::read_unaligned((parcel + 0x48) as *const i32),
+        )
+    };
+    if chunk_id < 0 && slot < 0 {
+        // `ParcelQuery` places an unplaced parcel first (`call 0x461650` at `0x46211C`).
+        // SAFETY: The live grid and parcel.
+        unsafe { upsert_parcel_in_grid(grid, this, parcel) };
+    }
+    // SAFETY: The retail global container getter `0x6382E0` reads `[0xFE1400]`.
+    let container = unsafe { std::ptr::read_unaligned(0x00FE_1400usize as *const u32) as usize };
+    let mut polygon = Vec::with_capacity(4);
+    for corner in 0..4 {
+        // SAFETY: The live parcel's four corner indices at +0x00..+0x0C.
+        let index = unsafe { std::ptr::read_unaligned((parcel + corner * 4) as *const i32) };
+        // SAFETY: The live container.
+        if let Some(point) = unsafe { corner_point(container, index) } {
+            polygon.push(point);
+        }
+    }
+    if polygon.is_empty() {
+        return 0;
+    }
+    let max = max_results.min(4096);
+    let mut keys = Vec::with_capacity(max.min(256));
+    let collected = grid.poly_query(&polygon, &mut keys, max);
+    for (index, key) in keys.iter().enumerate() {
+        // SAFETY: `out` holds `max_results` writable slots and `index < collected <= max`.
+        unsafe {
+            std::ptr::write_unaligned((out + index * 4) as *mut u32, *key);
+        }
+    }
+    collected
+}
+
+/// `cZoningGrid::ParcelQuery` detour: collect the parcels overlapping the parcel's own footprint.
+///
+/// Dispatches to the Rust storage only when [`global_zoning_grid_manager`] owns an external grid for
+/// `this`; otherwise the retail body runs unchanged (vanilla `2048 m` fast path).
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour with the verified `ParcelQuery` `thiscall` layout:
+/// `ECX = this`, then `(const cLotParcel*, max_results, u32* out)` on the stack (`ret 12`).
+unsafe extern "thiscall" fn hook_zoning_grid_parcel_query(
+    this: usize,
+    parcel: usize,
+    max_results: usize,
+    out: usize,
+) -> usize {
+    let dispatched = global_zoning_grid_manager().with_grid_mut(this, |grid| {
+        // SAFETY: `parcel` and `out` are the caller's live buffers.
+        unsafe { parcel_query_grid(grid, this, parcel, max_results, out) }
+    });
+    if let Some(collected) = dispatched {
+        return collected;
+    }
+    let Some(orig) = ORIG_ZONING_PARCEL_QUERY.get().copied() else {
+        return 0;
+    };
+    // SAFETY: Forwards the exact `thiscall` arguments to the verified trampoline.
+    unsafe { orig(this, parcel, max_results, out) }
+}
+
 /// `cTerrainGfx` `flatScale` setter detour: substitute the active profile half-extent.
 ///
 /// # Safety
@@ -373,7 +792,8 @@ pub struct RegionEngineHooks {
     pub verified_seams: usize,
     /// Whether `cZoningGrid` inner consumers dispatch to the external chunk buffer.
     ///
-    /// Mirrors [`ZONING_GRID_INNER_DISPATCH`]; `false` in this stage.
+    /// Mirrors [`ZONING_GRID_INNER_DISPATCH`], which is `true` while the five consumer detours are
+    /// installed.
     pub inner_zoning_grid_dispatch: bool,
 }
 
@@ -451,6 +871,41 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
             max_scale_tramp,
         ));
 
+        let remove_parcel_va = va(RegionSeam::ZoningGridRemoveParcel)?;
+        let remove_parcel_tramp = prepare_trampoline(&mut page, remove_parcel_va, 5)?;
+        let _ = ORIG_ZONING_REMOVE_PARCEL.set(std::mem::transmute::<
+            usize,
+            ZoningGridRemoveParcelFn,
+        >(remove_parcel_tramp));
+
+        let point_query_va = va(RegionSeam::ZoningGridPointQuery)?;
+        let point_query_tramp = prepare_trampoline(&mut page, point_query_va, 6)?;
+        let _ = ORIG_ZONING_POINT_QUERY.set(std::mem::transmute::<
+            usize,
+            ZoningGridPointQueryFn,
+        >(point_query_tramp));
+
+        let add_or_update_va = va(RegionSeam::ZoningGridAddOrUpdateParcel)?;
+        let add_or_update_tramp = prepare_trampoline(&mut page, add_or_update_va, 6)?;
+        let _ = ORIG_ZONING_ADD_OR_UPDATE.set(std::mem::transmute::<
+            usize,
+            ZoningGridAddOrUpdateParcelFn,
+        >(add_or_update_tramp));
+
+        let poly_query_va = va(RegionSeam::ZoningGridPolyQuery)?;
+        let poly_query_tramp = prepare_trampoline(&mut page, poly_query_va, 6)?;
+        let _ = ORIG_ZONING_POLY_QUERY.set(std::mem::transmute::<
+            usize,
+            ZoningGridPolyQueryFn,
+        >(poly_query_tramp));
+
+        let parcel_query_va = va(RegionSeam::ZoningGridParcelQuery)?;
+        let parcel_query_tramp = prepare_trampoline(&mut page, parcel_query_va, 5)?;
+        let _ = ORIG_ZONING_PARCEL_QUERY.set(std::mem::transmute::<
+            usize,
+            ZoningGridParcelQueryFn,
+        >(parcel_query_tramp));
+
         let eco_va = va(RegionSeam::EcoGameGrid)?;
         let eco_flag_ptr = (&raw const *registry.custom_active_flag()) as usize as u32;
         let eco_stub = prepare_mid_stub(&mut page, eco_va, 12, |code| {
@@ -512,6 +967,46 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
                 max_scale_va,
                 6,
                 hook_terrain_max_scale_setter as *const () as usize,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
+                remove_parcel_va,
+                5,
+                hook_zoning_grid_remove_parcel as *const () as usize,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
+                point_query_va,
+                6,
+                hook_zoning_grid_point_query as *const () as usize,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
+                add_or_update_va,
+                6,
+                hook_zoning_grid_add_or_update_parcel as *const () as usize,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
+                poly_query_va,
+                6,
+                hook_zoning_grid_poly_query as *const () as usize,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
+                parcel_query_va,
+                5,
+                hook_zoning_grid_parcel_query as *const () as usize,
             ),
         )?;
 

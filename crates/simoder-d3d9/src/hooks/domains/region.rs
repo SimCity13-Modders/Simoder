@@ -203,6 +203,11 @@ impl RegionSeam {
 pub const PATCHED_SEAMS: &[RegionSeam] = &[
     RegionSeam::ZoningGridInit,
     RegionSeam::ZoningGridShutdown,
+    RegionSeam::ZoningGridRemoveParcel,
+    RegionSeam::ZoningGridPointQuery,
+    RegionSeam::ZoningGridAddOrUpdateParcel,
+    RegionSeam::ZoningGridPolyQuery,
+    RegionSeam::ZoningGridParcelQuery,
     RegionSeam::TerrainScaleSetter,
     RegionSeam::TerrainMaxScaleSetter,
     RegionSeam::StampHalf,

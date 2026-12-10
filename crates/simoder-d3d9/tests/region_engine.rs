@@ -18,11 +18,11 @@ use simoder_d3d9::vftable::ShaderKind;
 use simoder_scripting::RETAIL_SIMCITY_EXE_SHA256;
 use strum::VariantArray;
 
-/// The external `cZoningGrid` chunk buffer is provisioned by the `Init`/`Shutdown` detours, but
-/// the five inner consumers still execute their retail bodies over the stock inline `7 x 7`
-/// array. Flipping this flag is the acceptance gate for that follow-up stage, so implementing it
-/// must fail this build until the documentation and this file are updated together.
-const _: () = assert!(!ZONING_GRID_INNER_DISPATCH);
+/// The external `cZoningGrid` chunk buffer is provisioned by the `Init`/`Shutdown` detours and the
+/// five inner consumers dispatch to it since `MiamiCenter/Simoder#41`. The flag is asserted at
+/// compile time so a regression that defers the dispatch again must update this file and the
+/// documentation together.
+const _: () = assert!(ZONING_GRID_INNER_DISPATCH);
 
 #[test]
 fn dimension_profiles_validate_bounds_and_serde_invariants() {
@@ -156,9 +156,10 @@ fn every_retail_prefix_is_specific_enough_to_fail_closed() {
 }
 
 #[test]
-fn zoning_grid_inner_dispatch_is_explicitly_deferred() {
-    // `ZONING_GRID_INNER_DISPATCH` is asserted at compile time above; this runtime check keeps
-    // the five deferred consumers enumerated next to the flag they are gated by.
+fn zoning_grid_inner_dispatch_covers_all_five_consumers() {
+    // `ZONING_GRID_INNER_DISPATCH` is asserted at compile time above; this runtime check keeps the
+    // five dispatched consumers enumerated next to the flag they are gated by.
+    assert!(ZONING_GRID_INNER_DISPATCH);
     for seam in [
         RegionSeam::ZoningGridRemoveParcel,
         RegionSeam::ZoningGridPointQuery,

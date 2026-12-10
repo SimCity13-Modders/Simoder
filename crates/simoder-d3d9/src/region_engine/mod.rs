@@ -6,23 +6,23 @@
 //! `Simoder` provides only the low-level runtime mechanism and resource/memory isolation;
 //! concrete map layouts and terrain generators live exclusively in mods.
 //!
-//! # `cZoningGrid` stage boundary
+//! # `cZoningGrid` dispatch
 //!
-//! [`ZONING_GRID_INNER_DISPATCH`] is `false` in this stage. `cZoningGrid::Init` /
-//! `cZoningGrid::Shutdown` are detoured so the RAII external chunk buffer in
-//! [`global_zoning_grid_manager`] is provisioned on `Init` and released on `Shutdown`, but the
-//! five inner consumers (`RemoveParcel`, `PointQuery`, `PolyQuery`, `AddOrUpdateParcel`,
-//! `ParcelQuery`) still execute their retail bodies over the stock inline `7 × 7` chunk array at
-//! `[cZoningGrid + 0x00]` (`49 × 36 = 0x6E4`, the constructor's walk terminator; `+0x14` inside a
-//! slot is its element-vector `begin`). Faithfully redirecting them requires the retail chunk slot /
-//! free-list ABI, the six insert/query raster tables, and the `mUnplacedParcels` owner-destructor
-//! lifetime, none of which are recovered for `10.3.6.0` yet; the deferred inventory is tracked in
-//! `docs/architecture/region-engine.md`. Stage coverage is reported to the loader as
-//! `hooks::RegionEngineHooks`.
+//! [`ZONING_GRID_INNER_DISPATCH`] is `true`: all five inner consumers (`RemoveParcel`,
+//! `PointQuery`, `PolyQuery`, `AddOrUpdateParcel`, `ParcelQuery`) are detoured and dispatch to
+//! [`ExternalZoningGrid`] whenever [`global_zoning_grid_manager`] owns a buffer for the instance
+//! (`MiamiCenter/Simoder#41`). `cZoningGrid::Init` / `cZoningGrid::Shutdown` provision and release
+//! those RAII buffers. A `2048 m` city never allocates one, so the retail inline `7 × 7` chunk array
+//! at `[cZoningGrid + 0x00]` (`49 × 36 = 0x6E4`; `+0x14` inside a chunk is its element-vector
+//! `begin`) keeps the untouched fast path. Stage coverage is reported to the loader as
+//! `hooks::RegionEngineHooks`; the architecture is described in
+//! `docs/architecture/region-engine.md`.
 
 #[cfg(all(windows, target_arch = "x86", not(test)))]
 #[allow(unsafe_code)]
 pub mod hooks;
+#[cfg(all(windows, target_arch = "x86", not(test)))]
+pub mod zoning_override;
 pub mod activation;
 pub mod profile;
 pub mod region_apply;
@@ -74,12 +74,13 @@ pub use {
 
 /// Whether the five `cZoningGrid` inner consumers dispatch to [`ExternalZoningGrid`].
 ///
-/// `false` while the retail chunk slot / free-list ABI, raster tables, and `mUnplacedParcels`
-/// owner-destructor lifetime are unrecovered for `10.3.6.0`. In this stage the flag is reported
-/// to the loader by `hooks::RegionEngineHooks` and pinned by a compile-time assertion in
-/// `tests/region_engine.rs`; the five consumers will encode it once their dispatch is installed,
-/// so this constant stays the single source of truth the documentation quotes.
-pub const ZONING_GRID_INNER_DISPATCH: bool = false;
+/// `true` since `MiamiCenter/Simoder#41`: every consumer detour consults
+/// [`global_zoning_grid_manager`] and runs the Rust body when an external buffer exists for the
+/// instance, forwarding to the verified `10.3.6.0` trampoline otherwise so a vanilla `2048 m` city
+/// keeps the retail path. The flag is reported to the loader by `hooks::RegionEngineHooks` and
+/// pinned by a compile-time assertion in `tests/region_engine.rs`, so it stays the single source of
+/// truth the documentation quotes.
+pub const ZONING_GRID_INNER_DISPATCH: bool = true;
 
 static GLOBAL_REGION_REGISTRY: OnceLock<RegionEnvironmentRegistry> = OnceLock::new();
 static GLOBAL_ZONING_GRID_MANAGER: OnceLock<ZoningGridManager> = OnceLock::new();

@@ -381,7 +381,7 @@ That pass confirmed 24 of 26 declared prefixes byte-for-byte and corrected two t
 `push ebp; mov ebp, esp; and esp, -16`, not `sub esp, imm8`. Because `resolve_retail` fails closed
 on any mismatch, the previous prefixes made the whole 14-patch installation abort.
 
-### Verified but not patched (12 of 26 seams)
+### Verified but not patched (7 of 26 seams)
 
 These seams are resolved and prefix-checked only. They leave the corresponding retail behaviour
 untouched and must not be reported as installed.
@@ -394,7 +394,6 @@ untouched and must not be reported as installed.
 | `TerrainGfxFillFromProps` | `terrainScale` / `flatScale` property `0xB8F6B4CF` (settled through the scale-setter detours) |
 | `CollisionAddTerrain` | Bullet `AddTerrain` call site in `cGraphicsGame::StartGame` |
 | `ZoningGameInitCall` | `cZoningGame::Init` → `cZoningGrid::Init` call site (verification anchor) |
-| `ZoningGridRemoveParcel`, `PointQuery`, `PolyQuery`, `AddOrUpdateParcel`, `ParcelQuery` | `cZoningGrid` inner dispatch — see the stage boundary below |
 | `CombineEcomapsForActiveLayer` | slot `663` / textures `0..4` combination |
 
 `PlayArea` bounds and slot `658` were listed in issue #32 item 4 as sites to "swap". They are
@@ -405,23 +404,26 @@ already patches. This is a statement about the *operands*; the wider derivation 
 is not traced by this crate, so a future profile that changes those derivations must revisit
 these seams.
 
-## `cZoningGrid` external chunk storage — stage boundary
+## `cZoningGrid` external chunk storage and consumer dispatch
 
-Tracked as `MiamiCenter/Simoder#41` (stage 2, `blocked_by` #32).
+Tracked as `MiamiCenter/Simoder#41` (stage 2 of #32); the dispatch is **active**.
 
-`ZONING_GRID_INNER_DISPATCH` is `false` in this stage.
+`ZONING_GRID_INNER_DISPATCH` is `true`: every consumer detour consults
+`global_zoning_grid_manager()` and runs the Rust body when an external buffer exists for the
+instance, forwarding to the verified trampoline otherwise.
 
 Provisioned: `cZoningGrid::Init` / `Shutdown` are detoured, so `ZoningGridManager` allocates an
 external `(side_meters / 256 - 1)²` chunk buffer (`15×15` … `127×127 = 16 129` slots of 36 bytes)
 for a custom profile and deterministically releases it, with oversized world-space AABB queries
 clamped by `ExternalZoningGrid::query_rect_indices` instead of indexing outside the grid.
 
-Deferred: the five inner consumers still execute their retail bodies over the stock inline
-`7 × 7` chunk array at `[cZoningGrid + 0x00]`. The array base is `0x00`, not `0x14`: `49 × 36 =
-1764 = 0x6E4` and the constructor stores the walk terminator at `[esi + 0x6E4]` (`0x0086_0911`),
-while `+0x14` is the `begin` field *inside* each 36-byte slot. `cZoningGrid::Shutdown` walks
-`0x31 = 49` slots with `add esi, 24h` and `cLotParcel` stores its `mChunkId`/`mSlot` as full
-32-bit integers, so a `127 × 127` index space fits.
+Dispatched: the five inner consumers are detours in the bootstrap batch (`PATCHED_SEAMS`, 19
+patches). With no external buffer — every vanilla `2048 m` city — they forward the exact `thiscall`
+to the retail trampolines, so the stock inline `7 × 7` chunk array at `[cZoningGrid + 0x00]` keeps
+its fast path. The array base is `0x00`, not `0x14`: `49 × 36 = 1764 = 0x6E4` and the constructor
+stores the walk terminator at `[esi + 0x6E4]` (`0x0086_0911`), while `+0x14` is the `begin` field
+*inside* each 36-byte slot. The data model lives in `region_engine::zoning_grid`
+(`ZoningChunkSlot`, `ZoningSlotRecord`, `ChunkSlotStore`, `RasterMasks`).
 
 Recovered for `10.3.6.0` after this section was written:
 
@@ -441,7 +443,7 @@ Still not recovered: the six raster tables themselves — the available dump is 
 `0xD2BBC0`-family contents are inferred from `__allshl` call sites rather than read — and which
 quadrant slot a given `(cellX & 1, cellZ & 1)` pair maps to.
 
-Consumers that would need to dispatch:
+Consumers that dispatch to the external buffer:
 
 - `ZoningGridRemoveParcel` (`0x0086_0530`)
 - `ZoningGridPointQuery` (`0x0086_05A0`)
@@ -449,16 +451,15 @@ Consumers that would need to dispatch:
 - `ZoningGridAddOrUpdateParcel` (`0x0086_1650`)
 - `ZoningGridParcelQuery` (`0x0086_20F0`)
 
-Why this is not flipped yet — redirecting them faithfully needs retail facts that are not
-recovered for `10.3.6.0`:
+Recovery notes behind the implementation (kept for the next revision of the raster refinement):
 
 1. Slot free-list ABI: each 36-byte slot holds **two** guest vectors plus a shared count —
    `begin`/`end`/`capacity` at `+0x00`/`+0x04`/`+0x08`, the count at `+0x10`, and the element
    vector at `+0x14`/`+0x18`/`+0x1C` — not the intrusive `mSlots`/`mFreeSlots` lists this document
    previously assumed. `0x0086_0840` initialises every slot through `clear` (`0x0062_3440`:
    `end = begin`, `count = 0`) and then empties the element vector, and `+0x0C`/`+0x20` are never
-   written by either path. `ZoningChunkSlot` mirrors those offsets field by field; what still
-   blocks dispatch is the meaning of the first vector and of the two unwritten words.
+   written by either path. `ZoningChunkSlot` mirrors those offsets field by field; the Rust store
+   does not interpret the first vector or the two unwritten words.
 2. The six insert/query raster tables (`insertUp0/Up1/Down0/Down1`, `queryUp/Down`) are **recovered**
    for retail `10.3.6.0`: they are four distinct 9-entry tables of 8-byte entries in `.rdata`,
    referenced from six sites in the two insert/query bodies.
@@ -492,12 +493,20 @@ recovered for `10.3.6.0`:
    (`cZoningGame` dtor releases `mUnplacedParcels` slots outside `cZoningGrid`).
 5. `ParcelQuery`'s hit-limit branch, which also touches `mChunks`/`mUnplacedParcels` directly.
 
-A partial or re-derived implementation would silently corrupt parcel state, so the stage keeps
-the retail bodies and reports the boundary instead. Consequence for mods: a custom-dimension city
-keeps every non-zoning seam working, but its zoning parcels are still mapped through the vanilla
-`7 × 7` chunk index. Flipping `ZONING_GRID_INNER_DISPATCH` (and updating this document plus
-`tests/region_engine.rs::zoning_grid_inner_dispatch_is_explicitly_deferred`) is the acceptance
-gate for the follow-up stage.
+### Raster semantics
+
+A retail insert fills the eight link words with `-1` (`memset32` at `0x008F_1C70`) and clips them by
+subtraction from "fully occupied", so a record matches every non-zero query mask. The raster is
+therefore a **conservative pre-filter** and the caller still applies the precise geometry test. The
+Rust store keeps that initialization, which preserves query results; refining the masks with the
+insert tables is a performance optimisation, not a correctness requirement.
+
+### Still open
+
+- Per-record raster mask refinement (the insert-table span arithmetic).
+- The meaning of the first guest vector and of the two unused chunk words.
+- Runtime validation on `4 km`, `8 km`, and `32 km` cities: insert/remove, chunk-boundary movement,
+  the three queries, an oversized parcel, save/load, and mod hot-reload.
 
 ## Verification
 
