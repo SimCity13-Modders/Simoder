@@ -46,12 +46,13 @@ per-city `environment` compares against the **city** group, never the region gro
 Registry keys stay `u64` so the scripted ABI does not change, but the domain is 32-bit: a declaration
 cannot legally name an environment outside the game's group space.
 
-One join is still missing, and it is why selection remains manual: `Simoder` learns the active region as
-the game's `RegionID` **string** (`win32_ui_sync.rs:985-990`, fed by
-`Simoder-Base/ui/src/applicator/anchors/region-view.ts:87`), while every data source above is keyed by
-environment group. `RegionState` carries no id or name of its own, so the mapping cannot be derived from
-the resource, and no local city save exists on every installation to read `Header::environment` from.
-Until that join exists, `activateRegionEnvironment` is the only actuator and it is driven by a mod.
+`Simoder` learns the active region as the game's `RegionID` **string** (`win32_ui_sync.rs`, fed by
+`Simoder-Base/ui/src/applicator/anchors/region-view.ts:87` for the per-region mod context), while
+every installed-data source above is keyed by environment group. `RegionState` carries no id or name
+of its own, so that mapping is not derived from the resource. The on-disk city saves close the join
+for installations that have them: the runtime's native observation of the entered city picks the
+city's saves, falling back to the region's, and adopts their environment when the readable saves
+agree (see [City saves](#city-saves)). A mod can still drive `activateRegionEnvironment` directly.
 
 ### Resolving a city's environment
 
@@ -60,8 +61,8 @@ The loader does not receive the environment group as an argument; it resolves it
 
 1. `region_environment::resolve_city_environment(package, template, site)` looks the template up by the
    display name its metadata declares, selects the site row, and reads that site's state resource.
-2. `region_state::environment_from_state_bytes` reads only the gzip prefix and returns the trailing
-   big-endian `environment` word, validating the state version (`17`, `18`, `20`) and the addon bound.
+2. `region_state::environment_from_state_bytes` reads a single state blob through the shared framing and
+   returns its big-endian `environment` word.
 3. `region_engine::activation::adopt_city_environment` then activates the registered profile, or clears
    the selection when nobody registered that environment.
 
@@ -72,7 +73,85 @@ configuration. Adopting an undeclared environment therefore clears, and reports
 
 A site id is **not** a city identity — `1026` exists in every template as a slot index — so the pair
 (template name, site id) is the key. The template name reaches the loader through
-`UiSyncReply::active_region_template`, and `Simoder-Base` fills it from `GetRegionDetails`.
+`UiSyncReply::active_region_template`, filled by `Simoder-Base` from `GetRegionDetails`
+(`template.name`). The city slot comes from the runtime's native observation (see
+[City saves](#city-saves)); the UI-side `UiSyncReply::active_city_uid` is only its fallback, because
+the region panel that maps a box to its `uid` is gone once a city is loading.
+
+#### State framing (verified against 24 retail saves)
+
+Both the region package's site state and a city save share one framing, big-endian throughout:
+
+| Offset | Field |
+| --- | --- |
+| `0` | state version: `17`, `18` or `20` |
+| `4` | game id (`0x622B9CD7` in every observed save) |
+| `8` | scripts version: `0x1123389E` on version 20, `0x0F5716BC` on version 17 |
+| `12` | addon count `N` (`0`, `17`, `18` observed) |
+| `16` | `N` addon records, 8 bytes each |
+| `16 + 8·N` | **environment group** |
+| `environment + 4` | skill count (`1` in every observed save) |
+| `environment + 8`, `+ 12` | the single skill record `0xFD8D1022`, `0x0F5716BC` |
+| `environment + 16` | saved tick counter |
+
+The addon count, not the version, decides where the environment sits; treating offset 12 as the version
+is what makes version-17 saves look like they use a different layout. The skill record is the frame's
+anchor: a blob whose skills do not decode as `0xFD8D1022` / `0x0F5716BC` is not a state blob and is
+rejected rather than read at a guessed offset. `region_state` owns this framing once; `region_city_state`
+reuses it for saves and adds no second copy.
+
+#### City saves
+
+A city's environment is also readable offline from its saved state, which is what makes automatic
+adoption possible without asking the UI for it:
+
+```
+<Documents>\SimCity\Games\<accountHash>\<regionId>\<cityUid>\state_file_<ticks>_<epochMs>.egb
+```
+
+`region_engine::save_root::simcity_save_root` resolves `<Documents>` through `FOLDERID_Documents`
+(OneDrive redirection and localized folder names included) and discovers the 16-hex
+`<accountHash>` directory instead of hardcoding it; several account directories make the choice
+ambiguous, so adoption is skipped rather than reading another account's saves.
+
+`region_city_state::environment_from_city_state` parses the decompressed bytes of that file.
+`<regionId>` is the game region id and `<cityUid>` is the slot index described above; the number in the
+file name is a tick counter, not an environment.
+
+The loader learns the identity of the city being entered from the runtime's own observation, not from
+the UI report. While a city is finalized, `Simoder-Base` probes the game's `ActiveCityUID` and
+`RegionID` through `RequestGameData` (`Simoder-Base/ui/src/applicator/phase-observer.ts`) and sends
+the pair as `UiSyncReply::city_readiness_v1`; `win32_ui_sync` already receives that packet for the
+`engine.city.ready` event. The same packet also chooses the save scope, so a real UI flow that
+loses the region panel still adopts the entered city's environment (`MiamiCenter/Simoder#52`, verified
+2026-12-10 on retail `10.3.6.0`: the observation named region `8` / city `1027` while the UI-side
+region context was `null`).
+
+`save_environments::adoption_scope` applies one fixed order:
+
+1. the observed city — `city_readiness_v1` gives both ids, and a zero id cannot name a save
+   directory, so the pair is used only when it is complete;
+2. the UI-reported city slot (`UiSyncReply::active_city_uid`), `Simoder-Base`'s
+   `gSessionManager.mRegionTarget` / `.mBoxTarget` resolved against `GetRegionDetails`;
+3. the region-wide scan when only a region is known;
+4. nothing, which adopts nothing and leaves the active environment untouched.
+
+`win32_ui_sync` runs the scan only when that scope changes, never per UI tick. The scope selects one of
+the two scans:
+
+- `save_environments::scan_city_environments(save_root, region_id, city_uid)` reads only that city's
+  saves. One city may have several saves; they must agree, and disagreement is `Ambiguous`.
+- `save_environments::scan_region_environments(save_root, region_id)` is the last resort when no city
+  is known. It reads every city directory of the region, so a multi-city region whose saved
+  environments differ is `Ambiguous` — precisely the case the city scope resolves.
+
+Both scans report `None` when nothing is readable, `Single(environment)` when the readable saves agree,
+and `Ambiguous` when they disagree. Only `Single` calls `adopt_city_environment`, and that adoption
+logs one `Info` line naming the environment and the city; absence, ambiguity, and per-save failures
+log one `Debug` line with the concrete reason and leave the registry untouched. The scans read at most
+64 saves, at most 8 KiB decompressed per save, reject compressed saves above 64 MiB, and never follow
+a symbolic link or reparse point out of the save root.
+
 
 ### Selection contract
 
@@ -316,6 +395,8 @@ gate for the follow-up stage.
 `crates/simoder-d3d9/tests/region_engine.rs` covers profile validation, registry ownership and
 capacity, `replace_owner_profiles` pruning/atomicity, RAII chunk allocation, seam fail-closed
 resolution, RenderScript/`ps_3_0` validation, and byte-exact stub emission (including the
-`CreatePixelShaderCache` register preservation). `crates/simoder-d3d9/src/base_bridge/bindings.rs` unit tests cover
+`CreatePixelShaderCache` register preservation). `crates/simoder-d3d9/src/region_engine/save_environments`
+unit tests cover the observation-first scope order, the city-scoped and region-wide scans, and the
+rule that only one unanimous environment is adopted. `crates/simoder-d3d9/src/base_bridge/bindings.rs` unit tests cover
 the reload-draft owner/generation rejection, staging isolation, and per-owner cap;
 `tests/ui_bridge_and_base_mods.rs` covers the publish/rollback transaction.

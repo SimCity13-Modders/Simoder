@@ -40,6 +40,7 @@ are the same line; component repositories version themselves (see [releases.md](
 
 - A region whose template the installed catalogue does not know resolves to no environment; it
   needs an explicit declaration.
-- Environment adoption is driven by the region the UI reports. The end-to-end hand-off is
-  verified per component and by the recorded retail payload shape, but the click-through in a
-  running game is a manual acceptance step.
+- Environment adoption is driven by the runtime's own observation of the entered city, with the
+  UI-reported slot and then the region-wide scan as fallbacks. The identity hand-off is verified per
+  component and by the recorded retail payload shape, but a real adoption line in a running game's
+  log is still a manual acceptance step.

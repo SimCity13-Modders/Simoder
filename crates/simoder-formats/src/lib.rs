@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod persist;
+pub mod region_city_state;
 pub mod region_environment;
 pub mod region_profile;
 pub mod region_state;

@@ -103,6 +103,14 @@ pub struct UiSyncReply {
     /// region save and joins to nothing in `SimCityDataEP1.package`.
     #[serde(default)]
     pub active_region_template: Option<String>,
+    /// City slot (`uid`) of the box the player selected in the reported region, if any.
+    ///
+    /// The city saves live under `<regionId>/<cityUid>/`, so this identity is what lets the loader
+    /// adopt the environment of the city being entered instead of every saved city in the region
+    /// (`MiamiCenter/Simoder#52`). Absent while nothing is selected yet, and also when the region
+    /// details that map a box id to its `uid` did not load.
+    #[serde(default)]
+    pub active_city_uid: Option<String>,
     /// Optional JS-side failure message when `ok == false`.
     #[serde(default)]
     pub error: Option<String>,

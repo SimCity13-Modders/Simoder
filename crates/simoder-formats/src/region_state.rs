@@ -40,6 +40,42 @@ pub enum RegionStateError {
     TruncatedTail,
 }
 
+/// Read one big-endian `u32` at `offset`, or `None` when fewer than four bytes remain.
+pub(crate) fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
+    let word = bytes.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
+}
+
+/// Decompressed byte offset of the `environment` word in an EcoGame state header.
+///
+/// `state` may be the complete state or only its first 16 bytes: the offset follows from the
+/// version word and the addon count alone. Validation stops at the header, so a caller holding
+/// just a prefix can still use the offset.
+///
+/// # Errors
+///
+/// Returns [`RegionStateError::TruncatedHeader`] when `state` is shorter than the 16-byte header,
+/// [`RegionStateError::UnsupportedVersion`] for a version outside [`SUPPORTED_STATE_VERSIONS`],
+/// and [`RegionStateError::TooManyAddons`] above [`MAX_STATE_ADDONS`].
+pub(crate) fn environment_word_offset(state: &[u8]) -> Result<usize, RegionStateError> {
+    if state.len() < 16 {
+        return Err(RegionStateError::TruncatedHeader);
+    }
+    let Some(version) = read_be_u32(state, 0) else {
+        return Err(RegionStateError::TruncatedHeader);
+    };
+    if !SUPPORTED_STATE_VERSIONS.contains(&version) {
+        return Err(RegionStateError::UnsupportedVersion(version));
+    }
+    let Some(addons) = read_be_u32(state, 12) else {
+        return Err(RegionStateError::TruncatedHeader);
+    };
+    if addons > MAX_STATE_ADDONS {
+        return Err(RegionStateError::TooManyAddons(addons));
+    }
+    Ok(16 + addons as usize * 8)
+}
+
 /// Read the `environment` group from a packed region state resource.
 ///
 /// # Errors
@@ -55,26 +91,13 @@ pub fn environment_from_state_bytes(raw: &[u8]) -> Result<u32, RegionStateError>
             std::io::ErrorKind::UnexpectedEof => RegionStateError::TruncatedHeader,
             _ => RegionStateError::NotGzip(error.to_string()),
         })?;
-    let version = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-    if !SUPPORTED_STATE_VERSIONS.contains(&version) {
-        return Err(RegionStateError::UnsupportedVersion(version));
-    }
-    let addons = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
-    if addons > MAX_STATE_ADDONS {
-        return Err(RegionStateError::TooManyAddons(addons));
-    }
-    let tail_len = addons as usize * 8 + 4;
+    let offset = environment_word_offset(&header)?;
+    let tail_len = offset - header.len() + 4;
     let mut tail = vec![0_u8; tail_len];
     decoder
         .read_exact(&mut tail)
         .map_err(|_| RegionStateError::TruncatedTail)?;
-    let end = tail_len - 4;
-    Ok(u32::from_be_bytes([
-        tail[end],
-        tail[end + 1],
-        tail[end + 2],
-        tail[end + 3],
-    ]))
+    read_be_u32(&tail, tail_len - 4).ok_or(RegionStateError::TruncatedTail)
 }
 
 #[cfg(test)]

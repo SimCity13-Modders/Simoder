@@ -102,6 +102,7 @@ pub struct IntegratedSimoderRuntime {
     region_mods_path: Mutex<Option<PathBuf>>,
     active_region_id: Mutex<Option<String>>,
     active_region_template: Mutex<Option<String>>,
+    active_city_uid: Mutex<Option<String>>,
     keybinds: Mutex<KeybindRegistry>,
     keybinds_path: Mutex<Option<PathBuf>>,
     skip_intro_mods: Mutex<BTreeSet<String>>,
@@ -144,6 +145,7 @@ impl IntegratedSimoderRuntime {
             region_mods_path: Mutex::new(None),
             active_region_id: Mutex::new(None),
             active_region_template: Mutex::new(None),
+            active_city_uid: Mutex::new(None),
             keybinds: Mutex::new(KeybindRegistry::new()),
             keybinds_path: Mutex::new(None),
             skip_intro_mods: Mutex::new(BTreeSet::new()),
@@ -591,6 +593,24 @@ impl IntegratedSimoderRuntime {
     /// Return the active region template name, if the UI host reported one.
     pub fn active_region_template(&self) -> Option<String> {
         self.active_region_template.lock().clone()
+    }
+
+    /// Record the city slot (`uid`) of the city the player is entering, as reported by the UI host.
+    ///
+    /// The slot is the `uid` of the selected box in `GetRegionDetails/<regionId>`, and it names the
+    /// `<regionId>/<cityUid>/` save directory the loader adopts an environment from
+    /// (`MiamiCenter/Simoder#52`). `None` clears the identity so a caller falls back to the
+    /// region-wide scan instead of guessing a city slot.
+    pub fn set_active_city_uid(&self, city_uid: Option<String>) {
+        *self.active_city_uid.lock() = city_uid.and_then(|uid| {
+            let trimmed = uid.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+    }
+
+    /// Return the active city slot (`uid`), if the UI host reported one.
+    pub fn active_city_uid(&self) -> Option<String> {
+        self.active_city_uid.lock().clone()
     }
 
     /// Return a UI snapshot of all registered keybinds and any active conflicts.

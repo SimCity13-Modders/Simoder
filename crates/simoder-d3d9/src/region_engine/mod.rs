@@ -28,6 +28,8 @@ pub mod profile;
 pub mod region_apply;
 pub mod region_slots;
 pub mod renderscript;
+pub mod save_environments;
+pub mod save_root;
 pub mod shader_ps30;
 pub mod stubs;
 pub mod zoning_grid;

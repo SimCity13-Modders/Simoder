@@ -28,10 +28,21 @@ use crate::eawebkit_bridge::{
     eval_active_view_script, execute_eawebkit_packet, is_eawebkit_bridge_ready,
 };
 use crate::proxy_ffi::global_simoder_runtime;
+use crate::region_engine::{
+    EnvironmentAdoption, adopt_city_environment, global_region_registry,
+    save_environments::{
+        ObservedCity, SaveEnvironmentOutcome, SaveFileFailure, SaveScope, ScanLimit,
+        adoption_scope, scan_city_environments, scan_region_environments,
+    },
+    save_root::simcity_save_root,
+};
 use crate::resource_bridge::{is_resource_bridge_ready, sync_in_memory_raw_resources};
 use crate::script_scanner::start_script_scan;
 use crate::runtime::ModsUiSnapshot;
-use crate::ui_patch_host::{applicator_body, build_sync_packet_ext, parse_sync_reply, prepare_native_ui};
+use crate::ui_patch_host::{
+    CityReadinessObservation, applicator_body, build_sync_packet_ext, parse_sync_reply,
+    prepare_native_ui,
+};
 use crate::win32_console::unix_time_ms;
 use crate::win32_loader::{LOADER_STOPPING, emit_log, try_attach_eawebkit_debuglog_hook};
 use crate::win32_native::{approve_and_load_native_mod, deny_native_mod, revoke_native_mod};
@@ -807,6 +818,168 @@ const SUSPEND_SIMODER_UI: &str = r#"(function() {
     return "{}";
 })"#;
 
+/// Normalize a game identity reported by the UI host: trimmed, with an empty report treated as
+/// absent.
+fn reported_identity(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The save scope most recently adopted in this process.
+///
+/// A scan runs only when the scope changes, never per UI tick. An absent identity leaves the
+/// remembered scope in place: re-entering the same city needs no second scan, and losing the
+/// observation must not disturb a selection that is still correct.
+static LAST_ADOPTION_SCOPE: OnceLock<Mutex<Option<SaveScope>>> = OnceLock::new();
+
+/// Adopt the environment of the city the runtime observed, or of its reported fallback (`#52`).
+///
+/// [`adoption_scope`] decides the source order: the native `city_readiness_v1` observation first,
+/// the UI-reported city slot second, and the region-wide scan last. Only a scope change starts a
+/// scan; [`adopt_saved_city_environment`] alone decides whether the registry may change, so an
+/// absent city never clears the active selection.
+fn adopt_observed_city_environment(
+    observed: Option<ObservedCity>,
+    reported_region_id: Option<&str>,
+    reported_city_uid: Option<&str>,
+) {
+    let Some(scope) = adoption_scope(observed, reported_region_id, reported_city_uid) else {
+        return;
+    };
+    {
+        let mut last = LAST_ADOPTION_SCOPE
+            .get_or_init(|| Mutex::new(None))
+            .lock();
+        if *last == Some(scope) {
+            return;
+        }
+        *last = Some(scope);
+    }
+    adopt_saved_city_environment(scope);
+}
+
+/// Adopt the environment stored in the saves of the city or region the runtime just entered
+/// (`#52`).
+///
+/// The save root is resolved and cached by [`simcity_save_root`].
+///
+/// [`SaveScope::City`] reads only that city's `<regionId>/<cityUid>/` saves — real multi-city
+/// regions store a different environment per city, so the region-wide scan reports ambiguity
+/// there. [`SaveScope::Region`] stays as the fallback for when no city identity is available,
+/// which remains valid for single-city regions.
+///
+/// Adoption is deliberately narrow: only [`SaveEnvironmentOutcome::Single`] touches the registry.
+/// A missing directory, unreadable saves, or disagreeing saves log one `Debug` line and leave the
+/// registry untouched — absence of data is not evidence that the city is vanilla, and clearing a
+/// selection on it would silently change another city's dimensions. Save entries that could not
+/// contribute are summarized without exposing absolute user paths.
+fn adopt_saved_city_environment(scope: SaveScope) {
+    const SOURCE: &str = "simoder.region";
+    let label = match scope {
+        SaveScope::City { region_id, city_uid } => format!("city {city_uid} of region {region_id}"),
+        SaveScope::Region { region_id } => format!("region {region_id}"),
+    };
+    let Some(save_root) = simcity_save_root() else {
+        emit_log(
+            LogLevel::Debug,
+            LogSourceType::Loader,
+            SOURCE,
+            &format!(
+                "Saved city environment skipped for {label}: no SimCity save directory could be resolved"
+            ),
+        );
+        return;
+    };
+    let scan = match scope {
+        SaveScope::City {
+            region_id,
+            city_uid,
+        } => scan_city_environments(save_root, region_id, city_uid),
+        SaveScope::Region { region_id } => scan_region_environments(save_root, region_id),
+    };
+    let scan = match scan {
+        Ok(scan) => scan,
+        Err(error) => {
+            emit_log(
+                LogLevel::Debug,
+                LogSourceType::Loader,
+                SOURCE,
+                &format!("Saved city environment skipped for {label}: {error}"),
+            );
+            return;
+        }
+    };
+    let skipped = describe_save_failures(&scan.failures, scan.limit_reached);
+    match scan.outcome {
+        SaveEnvironmentOutcome::Single(environment) => {
+            let adoption = adopt_city_environment(global_region_registry(), u64::from(environment));
+            let outcome = match adoption {
+                EnvironmentAdoption::Activated(profile) => format!(
+                    "activated its registered {}-m profile",
+                    profile.side_meters()
+                ),
+                EnvironmentAdoption::VanillaUnregistered => {
+                    "no mod registered that environment, so vanilla dimensions apply".to_string()
+                }
+            };
+            emit_log(
+                LogLevel::Info,
+                LogSourceType::Loader,
+                SOURCE,
+                &format!(
+                    "Adopted environment {environment:#010X} from the saved city state of {label}: {outcome}{skipped}"
+                ),
+            );
+        }
+        SaveEnvironmentOutcome::None => emit_log(
+            LogLevel::Debug,
+            LogSourceType::Loader,
+            SOURCE,
+            &format!(
+                "Saved city environment skipped for {label}: no readable save state{skipped}"
+            ),
+        ),
+        SaveEnvironmentOutcome::Ambiguous { environments } => {
+            let candidates = environments
+                .iter()
+                .map(|environment| format!("{environment:#010X}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            emit_log(
+                LogLevel::Debug,
+                LogSourceType::Loader,
+                SOURCE,
+                &format!(
+                    "Saved city environment skipped for {label}: saved states disagree ({candidates}); leaving the active selection untouched{skipped}"
+                ),
+            );
+        }
+    }
+}
+
+/// Summarize why saves were skipped, bounded to three entries plus a remainder count.
+fn describe_save_failures(
+    failures: &[SaveFileFailure],
+    limit_reached: Option<ScanLimit>,
+) -> String {
+    if failures.is_empty() && limit_reached.is_none() {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if let Some(limit) = limit_reached {
+        parts.push(limit.to_string());
+    }
+    for failure in failures.iter().take(3) {
+        parts.push(format!("{}: {}", failure.save, failure.error));
+    }
+    let remaining = failures.len().saturating_sub(3);
+    if remaining > 0 {
+        parts.push(format!("and {remaining} more"));
+    }
+    format!(" ({})", parts.join("; "))
+}
+
 /// Periodic owning-thread UI sync tick registered on `win32_window_dispatch`.
 pub(crate) fn on_ui_sync_tick(hwnd: usize) {
     if LOADER_STOPPING.load(Ordering::Acquire) {
@@ -982,18 +1155,28 @@ pub(crate) fn on_ui_sync_tick(hwnd: usize) {
                         let lvl = LogLevel::parse(&entry.level).unwrap_or(LogLevel::Info);
                         emit_log(lvl, LogSourceType::Game, &entry.source, &entry.message);
                     }
-                    let next_region = reply
-                        .active_region_id
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    if next_region != runtime.active_region() {
-                        runtime.set_active_region(next_region);
+                    let next_region = reported_identity(reply.active_region_id);
+                    let next_city = reported_identity(reply.active_city_uid);
+                    let region_changed = next_region != runtime.active_region();
+                    if region_changed {
+                        runtime.set_active_region(next_region.clone());
                         sync_raw_resources_on_game_thread();
                     }
-                    let next_template = reply
-                        .active_region_template
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
+                    if next_city != runtime.active_city_uid() {
+                        runtime.set_active_city_uid(next_city.clone());
+                    }
+                    let observed_city = match reply.city_readiness_v1 {
+                        Some(CityReadinessObservation::Ready { city }) => {
+                            ObservedCity::new(city.region_id.get(), city.city_uid.get())
+                        }
+                        _ => None,
+                    };
+                    adopt_observed_city_environment(
+                        observed_city,
+                        next_region.as_deref(),
+                        next_city.as_deref(),
+                    );
+                    let next_template = reported_identity(reply.active_region_template);
                     if next_template != runtime.active_region_template() {
                         if let Some(template) = next_template.as_deref() {
                             emit_log(
