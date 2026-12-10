@@ -181,6 +181,115 @@ and return success without touching the process-wide registry, and `getRegionEnv
 matches the draft owner and generation; any other caller is rejected instead of being attributed
 to the reloading mod.
 
+## Mod region declarations (`region.toon`)
+
+A mod ships its declaration as `region.toon` in its root directory, beside `mod.toml`. The name and
+extension follow the workspace rule for documents that authorize loader behavior: the strict `.toon`
+family (`state.toon`, `native_trust.toon`, `keybinds.toon`) loaded through
+`simoder_formats::load_strict_toon`, which owns the 1 MiB bound, the UTF-8 check, and the
+symlink/reparse-point rejection. The manifest's TOML is not used for declarations.
+
+```text
+region:
+  id: superflat
+  resources[1]: assets/terrain.package
+  city[2]{box,environment,sideMeters}:
+    box-a,4096,4096
+    box-b,8192,8192
+preferredSlot: 7
+```
+
+The document is a `deny_unknown_fields` schema (`simoder-mods::region_document`) whose `region` key is
+the `RegionDeclaration` parser, so every rule listed for a declaration applies here before the
+loader sees anything: non-empty id, non-empty `box`, environment `0` reserved, no duplicate
+environment, buildable `CityDimensionProfile`, relative-only resources, and no retail package name.
+`preferredSlot` is optional and is a suggestion only.
+
+A mod without a `region.toon` is normal and logs `Debug`; a malformed or invalid document logs one
+`Warning` attributed to the mod (source type `MOD`, source name = mod id) with the concrete parser or
+file error, and the other mods still load.
+
+### Startup sequence
+
+`region_engine::region_declaration_loader::load_and_apply_region_declarations` owns the pass:
+
+1. read every enabled mod directory (`ModManager::enabled_mod_directories`, activation order) and
+   parse the documents that exist;
+2. skip a later declaration of an already-declared region id with a `Warning`, and skip a region id
+   the `region,slot` grammar cannot represent the same way, so one mod cannot fail another;
+3. load `simoder/region_slots.toon`; if it exists but cannot be read or parsed, log one `Error` and
+   apply nothing (the file is never overwritten from a partial state);
+4. assign slots for the whole run with `assign_region_slots` and write the map back through
+   `write_atomic` only when it changed;
+5. apply each declaration with `apply_region` and `owner = mod id`, logging `Info` with the mod,
+   region id, slot, and city count.
+
+The call chain is `win32_loader.rs` (loader startup) →
+`runtime::IntegratedSimoderRuntime::initialize_mods_and_base` (before the mandatory base check, so a
+declaration never depends on a packaged script) → `IntegratedSimoderRuntime::apply_region_declarations`
+→ `load_and_apply_region_declarations`. Because the decision logic sits in the region engine and the
+runtime method, it is exercised off-Windows by `crates/simoder-d3d9/tests/region_declarations.rs`; the
+Windows loader call stays a single line. A game with no declarations and no sidecar performs no write
+and behaves exactly as before.
+
+Region declarations are read at loader startup only: enabling a mod at runtime applies its declaration
+on the next start. Removing a declaration does not release its stored slot, so a region keeps its
+identity across runs.
+
+## Region slot assignment
+
+The document never carries a decided slot (`MiamiCenter/Simoder#50` item 3). The loader allocates
+**one persistent slot per declared region**; `preferredSlot` only suggests one, and the suggestion
+cannot force the decision.
+
+A city slot is a position inside a region template, not a city identity: the same `1026` exists in
+every retail template. Retail `10.3.6.0` templates number their boxes `1026..=1041` (Gallia has the
+widest observed template, 16 boxes), so a custom region may only take a slot outside that range. The
+range is owned by `region_engine::region_slots`:
+
+- `VANILLA_SLOT_FIRST` = `1026`, `VANILLA_SLOT_LAST` = `1041`, `VANILLA_SLOT_COUNT` = `16`;
+- `is_vanilla_slot(slot)` is the single reserved predicate — allocation skips it, the sidecar parser
+  refuses a line that claims such a slot, and a preference is never honoured through it.
+
+`RegionSlotMap::assign` makes the single-region decision and reports `SlotOutcome`:
+
+| Situation | Slot | Outcome |
+| --- | --- | --- |
+| Free, non-retail preference | the preference | `Preferred` |
+| Retail preference (e.g. `1030`) | lowest free slot | `Reassigned(ReservedVanillaSlot)` |
+| Preference held by another region | lowest free slot | `Reassigned(SlotTaken)` |
+| No preference | lowest free slot | `Reassigned(NoPreference)` |
+| Region already in the map | its stored slot | `Existing` |
+
+A reserved or taken preference is **remapped, not rejected**, and the reason is reported, so a typo
+cannot make a region unusable. A stored assignment is never rewritten: re-declaring a region returns
+`Existing` and keeps its slot whatever the declaration now suggests.
+
+`region_slot_assignment::assign_region_slots` owns the batch the loader holds. It sorts requests by
+region id before allocating, so two regions suggesting the same slot diverge deterministically
+(region-id order, never declaration order), and it returns the outcomes in request order. The batch
+is all-or-nothing: it validates and assigns on a copy and commits only when every request succeeded,
+so an invalid region id, a duplicate region, or an exhausted map leaves the caller's map untouched.
+
+### Persistence
+
+`RegionSlotMap::to_text` writes one `region,slot` line per assignment, ordered by region id, and
+`parse_text` restores it. A map therefore always renders the same bytes, and the sidecar is
+diff-friendly. `parse_text` rejects the whole file on a malformed line, an id the grammar cannot
+represent, a repeated region, a repeated slot, or a retail slot; a partially trusted map would let
+two regions share a slot on the next run. Storing the sidecar is a document write, not a new store:
+the loader uses the shared `simoder-formats::persist::write_atomic`, and reads it through the shared
+`simoder_formats::load_strict_text` (same link rejection and size bound, because the body is the
+`region,slot` grammar rather than TOON).
+
+The sidecar lives at `simoder/region_slots.toon`, beside `state.toon`, `native_trust.toon`, and
+`keybinds.toon`.
+
+`apply_region` reserves the declaration's slot before registering any profile and releases a newly
+reserved slot when registration fails, so a rejected declaration leaves neither a slot nor a profile
+behind. The startup pass assigns the slot for the whole run first, so a slot already stored for the
+region makes `apply_region` report `Existing` and the stored slot is kept.
+
 ## Installed native surface (`SimCity.exe 10.3.6.0`)
 
 All seams are resolved fail-closed by `ResolvedRegionSeams::resolve_retail` (`VerifiedHint`
@@ -397,6 +506,19 @@ capacity, `replace_owner_profiles` pruning/atomicity, RAII chunk allocation, sea
 resolution, RenderScript/`ps_3_0` validation, and byte-exact stub emission (including the
 `CreatePixelShaderCache` register preservation). `crates/simoder-d3d9/src/region_engine/save_environments`
 unit tests cover the observation-first scope order, the city-scoped and region-wide scans, and the
-rule that only one unanimous environment is adopted. `crates/simoder-d3d9/src/base_bridge/bindings.rs` unit tests cover
+rule that only one unanimous environment is adopted. The `region_slots` and
+`region_slot_assignment` unit tests cover the reserved predicate over `1026..=1041`, a preferred slot
+being honoured, two identical preferences diverging, a reserved preference being remapped with its
+reason, re-assignment reporting `Existing`, the `to_text`/`parse_text` round trip, and the same
+request set in two orders producing the same map; `region_apply` tests cover applying a declaration
+twice and releasing only a newly reserved slot on failure. `crates/simoder-mods/src/region_document.rs`
+unit tests cover the `region.toon` schema, an absent document, an optional `preferredSlot`, an unknown
+field, and a declaration rejected by validation (reserved environment, retail package).
+`crates/simoder-d3d9/tests/region_declarations.rs` covers the startup pass with real mod directories:
+a declaration applied and the sidecar written, a second startup reusing the slot without rewriting the
+map, two mods with the same preference diverging and both applying, a malformed document reported
+without blocking another mod, a corrupt sidecar applying nothing and being left intact, an
+unrepresentable region id skipped, and a mod without a document logging `Debug` and writing nothing.
+`crates/simoder-d3d9/src/base_bridge/bindings.rs` unit tests cover
 the reload-draft owner/generation rejection, staging isolation, and per-owner cap;
 `tests/ui_bridge_and_base_mods.rs` covers the publish/rollback transaction.

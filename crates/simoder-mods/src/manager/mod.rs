@@ -415,6 +415,25 @@ impl ModManager {
         self.lock_state().enabled_order.clone()
     }
 
+    /// Collect `(mod_id, directory)` for every enabled mod in activation order.
+    ///
+    /// Unlike [`Self::effective_script_mods`], this is not limited to packaged script mods: a startup
+    /// reader that owns a mod-root document (the region declaration loader) must see every enabled
+    /// mod directory, including one whose document stands on its own.
+    pub fn enabled_mod_directories(&self) -> Vec<(String, PathBuf)> {
+        let inner = self.lock_state();
+        inner
+            .enabled_order
+            .iter()
+            .filter_map(|id| {
+                inner
+                    .records
+                    .get(id)
+                    .map(|record| (id.clone(), record.definition.directory.clone()))
+            })
+            .collect()
+    }
+
     /// Return property-level override conflicts currently active in [`PatchRegistry`].
     pub fn conflicts(&self) -> Vec<PatchConflict> {
         self.registry.current().conflicts().to_vec()

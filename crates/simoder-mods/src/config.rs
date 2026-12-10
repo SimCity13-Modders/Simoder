@@ -13,6 +13,12 @@ pub const STATE_FILE_NAME: &str = "state.toon";
 /// Canonical TOON filename storing user-approved or denied native `.dll` mod SHA-256 trust decisions.
 pub const NATIVE_TRUST_FILE_NAME: &str = "native_trust.toon";
 
+/// Canonical TOON filename of a mod's region declaration document in the mod root directory.
+///
+/// A mod ships at most one declaration; the document is loaded through the same strict persisted
+/// loader as [`STATE_FILE_NAME`] and [`NATIVE_TRUST_FILE_NAME`], never from the TOML manifest.
+pub const REGION_DECLARATION_FILE_NAME: &str = "region.toon";
+
 /// Reserved internal mod identifier blocked from third-party authoring and raw manifests.
 pub const RESERVED_BASE_MOD_ID: &str = "simoder.base";
 

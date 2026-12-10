@@ -409,7 +409,10 @@ fn integrated_runtime_unites_all_subsystems_and_forwarding_table_dispatches_d3d9
          [scripts]\nlanguage = \"luau\"\nentry = \"scripts/init.luau\"\n",
     )
     .unwrap();
-    assert_eq!(runtime.initialize_mods_and_base(&mods_dir, true), Ok(true));
+    assert_eq!(
+        runtime.initialize_mods_and_base(&mods_dir, dir.path(), true),
+        Ok(true)
+    );
 
     let owner = runtime
         .load_and_admit_native_module(&reg, Arc::new(TestNativeAddon))

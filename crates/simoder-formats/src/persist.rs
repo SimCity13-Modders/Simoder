@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use tempfile::NamedTempFile;
 
 use crate::FormatError;
-use crate::toon::load_toon_file_typed;
+use crate::toon::{parse_toon_typed, read_bounded_toon_text};
 
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -53,6 +53,23 @@ pub fn write_atomic_in_dir(dir: &Path, file_name: &OsStr, bytes: &[u8]) -> io::R
 /// Rejects symbolic links and Windows reparse points so a store cannot be redirected, then delegates
 /// to the bounded, BOM-aware, strict TOON codec (unknown fields rejected by the caller's DTO).
 pub fn load_strict_toon<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, FormatError> {
+    match load_strict_text(path)? {
+        Some(text) => Ok(Some(parse_toon_typed(&text)?)),
+        None => Ok(None),
+    }
+}
+
+/// Load a persisted text document strictly, returning `None` when the file does not exist.
+///
+/// This is [`load_strict_toon`] without a TOON parse: it owns the same symlink/reparse rejection and
+/// the same bounded read, so a caller that stores its own body format inside a `.toon` document does
+/// not need a second load path.
+///
+/// # Errors
+///
+/// Returns [`FormatError`] when the file cannot be inspected or read, is a symbolic link or reparse
+/// point, exceeds the shared TOON byte bound, or is not valid UTF-8.
+pub fn load_strict_text(path: &Path) -> Result<Option<String>, FormatError> {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
@@ -60,7 +77,7 @@ pub fn load_strict_toon<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, F
             reject_reparse_or_symlink(path)?;
         }
     }
-    Ok(Some(load_toon_file_typed(path)?))
+    Ok(Some(read_bounded_toon_text(path)?))
 }
 
 /// Reject symbolic links and Windows reparse points for `path`, returning its metadata.

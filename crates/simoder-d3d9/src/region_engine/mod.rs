@@ -26,6 +26,8 @@ pub mod hooks;
 pub mod activation;
 pub mod profile;
 pub mod region_apply;
+pub mod region_declaration_loader;
+pub mod region_slot_assignment;
 pub mod region_slots;
 pub mod renderscript;
 pub mod save_environments;
@@ -54,7 +56,15 @@ pub use {
         RenderScriptPatchResult, TERRAIN_RENDERSCRIPT_INSTANCE_ID, patch_control_map_renderscript,
     },
     region_apply::{AppliedCity, AppliedRegion, RegionApplyError, apply_region},
-    region_slots::{RegionSlotError, RegionSlotMap},
+    region_declaration_loader::{
+        AppliedModRegion, EnrolledModDirectory, REGION_DECLARATION_FILE_NAME,
+        REGION_SLOTS_FILE_NAME, RegionDeclarationReport, load_and_apply_region_declarations,
+    },
+    region_slot_assignment::{RegionSlotAssignment, RegionSlotRequest, assign_region_slots},
+    region_slots::{
+        RegionSlotError, RegionSlotMap, RegionSlotParseError, Reassignment, SlotOutcome,
+        VANILLA_SLOT_COUNT, VANILLA_SLOT_FIRST, VANILLA_SLOT_LAST, is_vanilla_slot,
+    },
     shader_ps30::{
         COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME,
         copy_control_map_float32_ps30_bytes, is_copy_control_map_shader, validate_ps30_token_stream,

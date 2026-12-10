@@ -7,16 +7,28 @@ are the same line; component repositories version themselves (see [releases.md](
 
 ### Region and city declarations
 
-- A region is declared in a mod manifest by its template-independent name, its owner, and the
-  cities it claims; every city carries the environment it drives and a
+- A mod declares its region in `region.toon` in its root directory: a strict, unknown-field-rejecting
+  TOON document with the region's template-independent name, its resources, and the cities it claims;
+  every city carries the environment it drives and a
   [`CityDimensionProfile`](../crates/simoder-formats/src/region_profile.rs) for its side length,
-  eco-building limit, field budget and shader budget. Declarations are validated when they are
-  read: relative-only resources, no traversal, retail package names refused, and a city may not
-  silently copy a vanilla environment.
+  eco-building limit, field budget and shader budget. The optional `preferredSlot` is a suggestion
+  only. Declarations are validated when they are read: relative-only resources, no traversal, retail
+  package names refused, and a city may not silently copy a vanilla environment.
 - `CityDimensionProfile` lives in `simoder-formats` and refuses impossible combinations at
   construction (`try_from`), so an invalid profile never reaches the engine.
-- The manifest parser lives in `simoder-mods` (`region_manifest.rs`) because a manifest is a mod
-  authoring document, not a file-format.
+- The document parser lives in `simoder-mods` (`region_document.rs`, over `region_manifest.rs`)
+  because a declaration is a mod authoring document, not a file-format.
+- The loader owns the slot: `region_engine::region_slot_assignment` assigns one persistent slot per
+  declared region, honouring a suggested slot only when it is free and outside the retail city slots
+  `1026..=1041`. A reserved or taken suggestion is remapped with a typed reason instead of rejected,
+  and each region reports `Preferred`, `Reassigned` or `Existing`. `RegionSlotMap` stores the choice
+  as `region,slot` text ordered by region id.
+- `region_engine::region_declaration_loader` closes the loop at loader startup: every enabled mod's
+  `region.toon` is read, slots are assigned for the whole run, `simoder/region_slots.toon` is written
+  only when it changed, and each declaration is applied with `owner = mod id`. A mod without a
+  document is normal, a malformed one is reported against its mod without blocking the others, a
+  duplicate region id keeps the first enabled mod, and an unreadable sidecar applies nothing and is
+  left intact.
 
 ### City environment resolution
 
@@ -38,6 +50,8 @@ are the same line; component repositories version themselves (see [releases.md](
 
 ### Limits of this alpha
 
+- Region declarations are read at loader startup only: enabling a mod at runtime applies its
+  declaration on the next start, and removing a declaration does not release its stored slot.
 - A region whose template the installed catalogue does not know resolves to no environment; it
   needs an explicit declaration.
 - Environment adoption is driven by the runtime's own observation of the entered city, with the

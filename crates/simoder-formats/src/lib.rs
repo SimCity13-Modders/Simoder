@@ -21,7 +21,7 @@ pub use region_profile::{
     VANILLA_CITY_SIDE_METERS, ZONING_CHUNK_WIDTH_METERS,
 };
 pub use persist::{
-    load_strict_toon, reject_reparse_or_symlink, write_atomic, write_atomic_in_dir,
+    load_strict_text, load_strict_toon, reject_reparse_or_symlink, write_atomic, write_atomic_in_dir,
 };
 pub use dbpf;
 pub use dbpf::{

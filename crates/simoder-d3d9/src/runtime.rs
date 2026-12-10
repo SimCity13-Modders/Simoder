@@ -912,12 +912,50 @@ impl IntegratedSimoderRuntime {
         Ok(outcome)
     }
 
+    /// Load and apply every enabled mod's region declaration against the process-wide registry.
+    ///
+    /// `runtime_state_dir` is the loader's runtime state directory, which receives
+    /// `region_slots.toon`. Every outcome is logged through [`Self::logs`]; the ordering rules, the
+    /// reserved retail slot range, and the corrupt-sidecar policy belong to
+    /// [`crate::region_engine::load_and_apply_region_declarations`].
+    pub fn apply_region_declarations(
+        &self,
+        runtime_state_dir: &Path,
+        timestamp_ms: u64,
+    ) -> crate::region_engine::RegionDeclarationReport {
+        let mods: Vec<crate::region_engine::EnrolledModDirectory> = self
+            .mod_manager
+            .lock()
+            .as_ref()
+            .map(ModManager::enabled_mod_directories)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(mod_id, directory)| {
+                crate::region_engine::EnrolledModDirectory::new(mod_id, directory)
+            })
+            .collect();
+        crate::region_engine::load_and_apply_region_declarations(
+            &mods,
+            runtime_state_dir,
+            crate::region_engine::global_region_registry(),
+            &self.logs,
+            timestamp_ms,
+        )
+    }
+
     /// Initialize [`ModManager`] under `mods_root` and gate [`NativeModuleHost`] readiness on a valid `simoder.base` Luau installation.
     ///
-    /// Returns `Ok(true)` once `mods/simoder.base` is validated with a readable non-symlink Luau entrypoint
+    /// `runtime_state_dir` is the loader's runtime state directory; enabled mods' region declarations
+    /// are applied from it before the mandatory base check, so a declaration never depends on a
+    /// packaged script. Returns `Ok(true)` once `mods/simoder.base` is validated with a readable non-symlink Luau entrypoint
     /// and runtime is enabled; returns `Ok(false)` when mods are disabled; returns `Err(reason)` if `simoder.base`
     /// is missing or invalid (keeping `base_ready = false` so [`Self::load_and_admit_native_module`] returns `SdResult::NotReady`).
-    pub fn initialize_mods_and_base(&self, mods_root: &Path, enabled: bool) -> Result<bool, String> {
+    pub fn initialize_mods_and_base(
+        &self,
+        mods_root: &Path,
+        runtime_state_dir: &Path,
+        enabled: bool,
+    ) -> Result<bool, String> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -944,6 +982,11 @@ impl IntegratedSimoderRuntime {
             );
             return Ok(false);
         }
+
+        // Region declarations are mod-root documents, so they are applied as soon as the enabled mod
+        // directories exist: no packaged base script is involved. Failures are attributed per mod and
+        // never abort startup.
+        self.apply_region_declarations(runtime_state_dir, now_ms);
 
         let base_dir = mods_root.join(RESERVED_BASE_MOD_ID);
         let base_result = (|| -> Result<(), String> {

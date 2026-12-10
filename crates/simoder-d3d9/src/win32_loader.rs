@@ -319,9 +319,11 @@ fn run_bootstrap_worker() {
                 let _ = crate::win32_console::prompt_and_bootstrap_base(&mods_root);
             }
 
-            if let Err(err) =
-                global_simoder_runtime().initialize_mods_and_base(&mods_root, config.enabled)
-            {
+            if let Err(err) = global_simoder_runtime().initialize_mods_and_base(
+                &mods_root,
+                &paths.data_root,
+                config.enabled,
+            ) {
                 emit_log(
                     LogLevel::Error,
                     LogSourceType::Loader,

@@ -1,28 +1,107 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic `slot` assignment for declared region cities (`MiamiCenter/Simoder#50` item 3).
+//! Persistent slot allocation for declared regions (`MiamiCenter/Simoder#50` item 3).
 //!
-//! A region declaration never carries a slot. The loader owns allocation so that:
+//! A city slot is a position inside a region template, not a city identity: every retail template
+//! numbers its boxes `1026`, `1027`, … so the same slot exists in every region. A custom region may
+//! only take a slot outside that retail range, which is what [`is_vanilla_slot`] answers; the
+//! observed `10.3.6.0` range is [`VANILLA_SLOT_FIRST`]`..=`[`VANILLA_SLOT_LAST`].
 //!
-//! - two mods cannot end up on the same slot,
-//! - a vanilla city can never be displaced,
-//! - re-declaring the same `environment` yields the same slot across runs, and
-//! - a declaration may *suggest* a preference, but the loader is free to ignore it.
+//! A declaration never carries a slot. The loader allocates one slot per declared region and
+//! [`RegionSlotMap`] is the persistent sidecar for it: [`RegionSlotMap::to_text`] writes
+//! `region,slot` lines ordered by region id and [`RegionSlotMap::parse_text`] restores them,
+//! rejecting a file it cannot trust whole. Allocation is pure — no clock, randomness, or I/O — so
+//! the same map always produces the same bytes and the same requests always produce the same slots.
 //!
-//! [`RegionSlotMap`] holds that mapping in memory; the caller persists [`RegionSlotMap::assignments`]
-//! lines beside its other region state. Allocation is pure: no clock, no randomness, no I/O, so the
-//! same inputs always produce the same slots.
+//! The multi-region rules (sorting, duplicate detection, all-or-nothing batches and per-region
+//! outcomes) live in [`super::region_slot_assignment`]; this module owns the single-region decision,
+//! the reserved range and the text form.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
-/// Failure to honour a slot request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+/// First slot a retail region template uses for one of its boxes in `10.3.6.0`.
+pub const VANILLA_SLOT_FIRST: u32 = 1026;
+
+/// Last slot a retail region template uses for one of its boxes in `10.3.6.0`.
+///
+/// Gallia declares the widest observed template: 16 boxes at `1026..=1041`.
+pub const VANILLA_SLOT_LAST: u32 = 1041;
+
+/// Number of retail city slots observed across the `10.3.6.0` templates.
+pub const VANILLA_SLOT_COUNT: u32 = VANILLA_SLOT_LAST - VANILLA_SLOT_FIRST + 1;
+
+/// Whether `slot` is a retail city slot that a custom region must never be handed.
+///
+/// This is the single source of truth for the reserved set: the map filters allocation through it,
+/// the parser refuses a sidecar that claims such a slot, and a preference that names one is remapped
+/// rather than honoured. The range is the observed `10.3.6.0` set rather than a guess: every retail
+/// template starts at `1026`, and Gallia's 16 boxes end at `1041`.
+pub const fn is_vanilla_slot(slot: u32) -> bool {
+    slot >= VANILLA_SLOT_FIRST && slot <= VANILLA_SLOT_LAST
+}
+
+/// How the loader decided one region's slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotOutcome {
+    /// The requested slot was free and outside the retail range, so it was granted as-is.
+    Preferred,
+    /// The loader assigned a slot the request did not ask for; [`Reassignment`] says why.
+    Reassigned(Reassignment),
+    /// The region already held a slot: a stored assignment is never rewritten by a new preference.
+    Existing,
+}
+
+/// Why a request did not receive the slot it suggested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reassignment {
+    /// The request suggested no slot, so the loader allocated the lowest free one.
+    NoPreference,
+    /// The suggestion was a retail city slot, which a custom region may never take.
+    ReservedVanillaSlot {
+        /// The rejected suggestion.
+        preferred: u32,
+    },
+    /// Another region already holds the suggested slot.
+    SlotTaken {
+        /// The rejected suggestion.
+        preferred: u32,
+    },
+}
+
+impl std::fmt::Display for Reassignment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoPreference => write!(formatter, "no slot was preferred"),
+            Self::ReservedVanillaSlot { preferred } => {
+                write!(formatter, "slot {preferred} is a retail city slot")
+            }
+            Self::SlotTaken { preferred } => {
+                write!(formatter, "slot {preferred} is already held by another region")
+            }
+        }
+    }
+}
+
+/// Failure to assign a slot to a region.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RegionSlotError {
-    /// The declaration asked for a slot that a vanilla city already occupies.
-    #[error("preferred slot {0} belongs to a vanilla city and cannot be claimed")]
-    PreferredReserved(u32),
+    /// The region id cannot be written to the `region,slot` sidecar without ambiguity.
+    #[error(
+        "region id '{region_id}' must be non-empty, have no comma or control character, and no \
+         surrounding whitespace"
+    )]
+    InvalidRegionId {
+        /// The rejected id.
+        region_id: String,
+    },
+    /// One batch names the same region more than once.
+    #[error("region '{region_id}' is requested twice in one assignment batch")]
+    DuplicateRegion {
+        /// The repeated id.
+        region_id: String,
+    },
     /// Every assignable slot below the representable maximum is taken.
     #[error("no free region slot remains below {limit}")]
     Exhausted {
@@ -34,21 +113,29 @@ pub enum RegionSlotError {
 /// Why a persisted slot map could not be read back.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum RegionSlotParseError {
-    /// A line is not `environment,slot`.
-    #[error("line {line}: expected 'environment,slot'")]
+    /// A line is not `region,slot`.
+    #[error("line {line}: expected 'region,slot'")]
     Malformed {
         /// One-based line number.
         line: usize,
     },
-    /// The same environment appears on two lines.
-    #[error("line {line}: environment {environment} is declared twice")]
-    DuplicateEnvironment {
+    /// A line's region id cannot be represented in the `region,slot` grammar.
+    #[error("line {line}: region id '{region}' is not a persistable region id")]
+    InvalidRegionId {
         /// One-based line number.
         line: usize,
-        /// The repeated environment id.
-        environment: u64,
+        /// The rejected id.
+        region: String,
     },
-    /// The same slot is handed to two environments.
+    /// The same region appears on two lines.
+    #[error("line {line}: region '{region}' is assigned twice")]
+    DuplicateRegion {
+        /// One-based line number.
+        line: usize,
+        /// The repeated region id.
+        region: String,
+    },
+    /// The same slot is handed to two regions.
     #[error("line {line}: slot {slot} is assigned twice")]
     DuplicateSlot {
         /// One-based line number.
@@ -56,8 +143,8 @@ pub enum RegionSlotParseError {
         /// The repeated slot.
         slot: u32,
     },
-    /// A line claims a slot a vanilla city owns.
-    #[error("line {line}: slot {slot} belongs to a vanilla city")]
+    /// A line claims a slot a retail city owns.
+    #[error("line {line}: slot {slot} belongs to a retail city")]
     VanillaSlot {
         /// One-based line number.
         line: usize,
@@ -66,144 +153,155 @@ pub enum RegionSlotParseError {
     },
 }
 
-/// Slot assignments for declared region cities, with vanilla slots held out of reach.
+/// Slot assignments for declared regions, with the retail city slots held out of reach.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RegionSlotMap {
-    assignments: BTreeMap<u64, u32>,
+    assignments: BTreeMap<String, u32>,
     taken: BTreeSet<u32>,
-    vanilla: BTreeSet<u32>,
 }
 
 impl RegionSlotMap {
-    /// Create a map that refuses to hand out any of `vanilla_slots`.
-    pub fn new(vanilla_slots: impl IntoIterator<Item = u32>) -> Self {
-        let vanilla: BTreeSet<u32> = vanilla_slots.into_iter().collect();
-        Self {
-            assignments: BTreeMap::new(),
-            taken: BTreeSet::new(),
-            vanilla,
-        }
+    /// Create an empty map; [`is_vanilla_slot`] reserves the retail city slots.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Slot already assigned to `environment_id`, if any.
-    pub fn assigned(&self, environment_id: u64) -> Option<u32> {
-        self.assignments.get(&environment_id).copied()
+    /// Slot already assigned to `region_id`, if any.
+    pub fn assigned(&self, region_id: &str) -> Option<u32> {
+        self.assignments.get(region_id).copied()
     }
 
-    /// Every `(environment_id, slot)` pair, ordered by `environment_id`, for the caller to persist.
-    pub fn assignments(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
-        self.assignments.iter().map(|(&environment_id, &slot)| (environment_id, slot))
+    /// Every `(region_id, slot)` pair, ordered by region id, for the caller to persist.
+    pub fn assignments(&self) -> impl Iterator<Item = (&str, u32)> + '_ {
+        self.assignments
+            .iter()
+            .map(|(region_id, &slot)| (region_id.as_str(), slot))
     }
 
-    /// Assign a slot to `environment_id`, honouring `preferred` when it is free.
+    /// Assign one slot to `region_id`, honouring `preferred` only when it is usable.
     ///
-    /// Re-assigning an environment returns its existing slot, so a reload is stable regardless of
-    /// what the declaration now prefers. A `preferred` slot that a vanilla city owns is an error
-    /// rather than a silent fallback: the declaration asked for something that can never happen.
-    /// A `preferred` slot held by another environment is only a suggestion and falls through to
-    /// allocation.
+    /// A region that already holds a slot keeps it and reports [`SlotOutcome::Existing`], so a
+    /// reload is stable no matter what the declaration now prefers. Otherwise:
+    ///
+    /// 1. a preference that is free and outside [`is_vanilla_slot`] is granted
+    ///    ([`SlotOutcome::Preferred`]);
+    /// 2. a preference naming a retail slot is remapped to the lowest free slot and reported as
+    ///    [`Reassignment::ReservedVanillaSlot`] — a typo must not make a region unusable;
+    /// 3. a preference held by another region is remapped and reported as
+    ///    [`Reassignment::SlotTaken`];
+    /// 4. no preference allocates the lowest free slot ([`Reassignment::NoPreference`]).
     ///
     /// # Errors
     ///
-    /// Returns [`RegionSlotError::PreferredReserved`] for a vanilla-owned preference and
-    /// [`RegionSlotError::Exhausted`] when no slot remains.
+    /// Returns [`RegionSlotError::InvalidRegionId`] for an id the sidecar cannot represent and
+    /// [`RegionSlotError::Exhausted`] when no assignable slot remains.
     pub fn assign(
         &mut self,
-        environment_id: u64,
+        region_id: &str,
         preferred: Option<u32>,
-    ) -> Result<u32, RegionSlotError> {
-        if let Some(slot) = self.assigned(environment_id) {
-            return Ok(slot);
+    ) -> Result<(u32, SlotOutcome), RegionSlotError> {
+        check_region_id(region_id)?;
+        if let Some(slot) = self.assigned(region_id) {
+            return Ok((slot, SlotOutcome::Existing));
         }
-        if let Some(slot) = preferred {
-            if self.vanilla.contains(&slot) {
-                return Err(RegionSlotError::PreferredReserved(slot));
+        let outcome = match preferred {
+            Some(preferred) if is_vanilla_slot(preferred) => {
+                Reassignment::ReservedVanillaSlot { preferred }
             }
-            if !self.taken.contains(&slot) {
-                self.commit(environment_id, slot);
-                return Ok(slot);
+            Some(preferred) if self.taken.contains(&preferred) => {
+                Reassignment::SlotTaken { preferred }
             }
-        }
+            Some(preferred) => {
+                self.commit(region_id, preferred);
+                return Ok((preferred, SlotOutcome::Preferred));
+            }
+            None => Reassignment::NoPreference,
+        };
         let slot = self.lowest_free()?;
-        self.commit(environment_id, slot);
-        Ok(slot)
+        self.commit(region_id, slot);
+        Ok((slot, SlotOutcome::Reassigned(outcome)))
     }
 
-    /// Drop `environment_id` and free its slot, returning whether it was assigned.
-    pub fn release(&mut self, environment_id: u64) -> bool {
-        let Some(slot) = self.assignments.remove(&environment_id) else {
+    /// Drop `region_id` and free its slot, returning whether it was assigned.
+    pub fn release(&mut self, region_id: &str) -> bool {
+        let Some(slot) = self.assignments.remove(region_id) else {
             return false;
         };
         self.taken.remove(&slot);
         true
     }
 
-    /// Render the assignment list as `environment,slot` lines for the caller to persist.
+    /// Render the assignment list as `region,slot` lines for the caller to persist.
     ///
-    /// Lines are ordered by `environment` so the same map always produces the same bytes, which is
-    /// what makes the stored file diff-friendly and the reload deterministic.
+    /// Lines are ordered by region id so the same map always produces the same bytes, which is what
+    /// makes the stored sidecar diff-friendly and the reload deterministic.
     pub fn to_text(&self) -> String {
         let mut text = String::new();
-        for (environment, slot) in self.assignments() {
-            text.push_str(&format!("{environment},{slot}\n"));
+        for (region_id, slot) in self.assignments() {
+            text.push_str(region_id);
+            text.push(',');
+            text.push_str(&slot.to_string());
+            text.push('\n');
         }
         text
     }
 
-    /// Read back a file written by [`Self::to_text`], holding `vanilla_slots` out of reach.
+    /// Read back a file written by [`Self::to_text`], reserving the retail city slots.
     ///
-    /// Blank lines are ignored. A malformed line, a repeated environment, a repeated slot or a slot
-    /// owned by a vanilla city rejects the whole file: a partially trusted slot map would let two
-    /// mods share a slot on the next run.
+    /// Blank lines are ignored. A malformed line, an unrepresentable region id, a repeated region, a
+    /// repeated slot or a slot owned by a retail city rejects the whole file: a partially trusted
+    /// slot map would let two regions share a slot on the next run.
     ///
     /// # Errors
     ///
     /// Returns [`RegionSlotParseError`] naming the offending line.
-    pub fn parse_text(
-        text: &str,
-        vanilla_slots: impl IntoIterator<Item = u32>,
-    ) -> Result<Self, RegionSlotParseError> {
-        let mut map = Self::new(vanilla_slots);
+    pub fn parse_text(text: &str) -> Result<Self, RegionSlotParseError> {
+        let mut map = Self::new();
         for (index, raw) in text.lines().enumerate() {
             let line = index + 1;
             let entry = raw.trim();
             if entry.is_empty() {
                 continue;
             }
-            let Some((environment_text, slot_text)) = entry.split_once(',') else {
+            let Some((region_id, slot_text)) = entry.split_once(',') else {
                 return Err(RegionSlotParseError::Malformed { line });
             };
-            let environment = environment_text
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| RegionSlotParseError::Malformed { line })?;
             let slot = slot_text
                 .trim()
                 .parse::<u32>()
                 .map_err(|_| RegionSlotParseError::Malformed { line })?;
-            if map.assignments.contains_key(&environment) {
-                return Err(RegionSlotParseError::DuplicateEnvironment { line, environment });
+            if check_region_id(region_id).is_err() {
+                return Err(RegionSlotParseError::InvalidRegionId {
+                    line,
+                    region: region_id.to_string(),
+                });
+            }
+            if map.assignments.contains_key(region_id) {
+                return Err(RegionSlotParseError::DuplicateRegion {
+                    line,
+                    region: region_id.to_string(),
+                });
             }
             if map.taken.contains(&slot) {
                 return Err(RegionSlotParseError::DuplicateSlot { line, slot });
             }
-            if map.vanilla.contains(&slot) {
+            if is_vanilla_slot(slot) {
                 return Err(RegionSlotParseError::VanillaSlot { line, slot });
             }
-            map.commit(environment, slot);
+            map.commit(region_id, slot);
         }
         Ok(map)
     }
 
-    fn commit(&mut self, environment_id: u64, slot: u32) {
-        self.assignments.insert(environment_id, slot);
+    fn commit(&mut self, region_id: &str, slot: u32) {
+        self.assignments.insert(region_id.to_string(), slot);
         self.taken.insert(slot);
     }
 
     fn lowest_free(&self) -> Result<u32, RegionSlotError> {
         let mut candidate = 0_u32;
         loop {
-            if !self.taken.contains(&candidate) && !self.vanilla.contains(&candidate) {
+            if !self.taken.contains(&candidate) && !is_vanilla_slot(candidate) {
                 return Ok(candidate);
             }
             let Some(next) = candidate.checked_add(1) else {
@@ -214,92 +312,27 @@ impl RegionSlotMap {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Whether `region_id` can be stored in a `region,slot` line without ambiguity.
+///
+/// The grammar is one trimmed line per assignment with a single `,` separator, so an id may not be
+/// empty, may not contain a comma or a control character, and may not need trimming: a value that
+/// does not survive [`str::trim`] unchanged would come back as a different region on the next run.
+fn is_persistable_region_id(region_id: &str) -> bool {
+    !region_id.is_empty()
+        && region_id == region_id.trim()
+        && !region_id.contains(',')
+        && !region_id.chars().any(char::is_control)
+}
 
-    #[test]
-    fn re_assigning_an_environment_is_stable() {
-        let mut map = RegionSlotMap::new([]);
-        assert_eq!(map.assign(7, None), Ok(0));
-        assert_eq!(map.assign(7, None), Ok(0));
-        assert_eq!(map.assign(7, Some(42)), Ok(0), "an existing slot wins over a new preference");
-    }
-
-    #[test]
-    fn two_mods_with_the_same_preference_get_different_slots() {
-        let mut map = RegionSlotMap::new([]);
-        assert_eq!(map.assign(1, Some(3)), Ok(3), "the first claim takes its preference");
-        assert_eq!(map.assign(2, Some(3)), Ok(0), "the second falls through to allocation");
-        assert_ne!(map.assign(1, None), map.assign(2, None));
-    }
-
-    #[test]
-    fn vanilla_slots_are_never_handed_out() {
-        let mut map = RegionSlotMap::new([0, 1]);
-        assert_eq!(map.assign(9, None), Ok(2), "allocation skips both vanilla slots");
-        assert_eq!(
-            map.assign(10, Some(1)),
-            Err(RegionSlotError::PreferredReserved(1)),
-            "a vanilla-owned preference is an error, not a silent fallback"
-        );
-        assert_eq!(map.assign(10, None), Ok(3), "a rejected request assigns nothing");
-    }
-
-    #[test]
-    fn releasing_a_slot_makes_it_available_again() {
-        let mut map = RegionSlotMap::new([]);
-        assert_eq!(map.assign(4, Some(5)), Ok(5));
-        assert!(map.release(4));
-        assert!(!map.release(4));
-        assert_eq!(map.assign(6, None), Ok(0));
-        assert_eq!(map.assign(8, Some(5)), Ok(5), "a released preference is honoured again");
-    }
-
-    #[test]
-    fn assignments_are_ordered_for_persistence() {
-        let mut map = RegionSlotMap::new([0]);
-        map.assign(30, None).unwrap();
-        map.assign(10, None).unwrap();
-        let pairs: Vec<(u64, u32)> = map.assignments().collect();
-        assert_eq!(pairs, vec![(10, 2), (30, 1)], "ordered by environment, not by slot");
+fn check_region_id(region_id: &str) -> Result<(), RegionSlotError> {
+    if is_persistable_region_id(region_id) {
+        Ok(())
+    } else {
+        Err(RegionSlotError::InvalidRegionId {
+            region_id: region_id.to_string(),
+        })
     }
 }
 
 #[cfg(test)]
-mod parse_tests {
-    use super::*;
-
-    #[test]
-    fn a_map_round_trips_through_its_text_form() {
-        let mut map = RegionSlotMap::new([0]);
-        map.assign(4096, None).unwrap();
-        map.assign(8192, Some(4)).unwrap();
-        let text = map.to_text();
-        assert_eq!(text, "4096,1\n8192,4\n", "ordered by environment");
-
-        let restored = RegionSlotMap::parse_text(&text, [0]).unwrap();
-        assert_eq!(restored, map, "the same bytes restore the same slots");
-    }
-
-    #[test]
-    fn blank_lines_are_ignored() {
-        let map = RegionSlotMap::parse_text("\n\n  4096,1\n\n", []).unwrap();
-        assert_eq!(map.assigned(4096), Some(1));
-    }
-
-    #[test]
-    fn a_corrupt_file_is_rejected_whole() {
-        for (text, needle) in [
-            ("not-a-line", "expected 'environment,slot'"),
-            ("4096,x", "expected 'environment,slot'"),
-            ("4096,1\n4096,2", "declared twice"),
-            ("4096,1\n8192,1", "assigned twice"),
-        ] {
-            let error = RegionSlotMap::parse_text(text, []).unwrap_err();
-            assert!(error.to_string().contains(needle), "{text}: {error}");
-        }
-        let error = RegionSlotMap::parse_text("4096,0", [0]).unwrap_err();
-        assert!(error.to_string().contains("vanilla"), "{error}");
-    }
-}
+mod tests;
