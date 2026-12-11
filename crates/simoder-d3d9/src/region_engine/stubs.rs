@@ -14,6 +14,50 @@
 /// 32-bit environment id matches it; the region game's 128-cell state keeps the retail bytes.
 pub const ECO_GAME_ENVIRONMENT_OFFSET: u32 = 0x3D4;
 
+/// Addresses of the shared two-level custom-dimension gate read by the emitted x86 stubs.
+///
+/// The logical decision has exactly one implementation,
+/// [`super::RegionEnvironmentRegistry::is_city_custom_active`]; these four words are the same state
+/// it reads, so every gated site consults one predicate instead of a per-site flag:
+///
+/// - `custom_active`: the profile-level flag byte ([`super::RegionEnvironmentRegistry::is_custom_active`]);
+/// - `environment`: the active profile's `environment_id` (`u64`; the high half must be zero
+///   because the EGB environment field is a `u32`);
+/// - `city_environment`: the EGB environment of the most recently initialized `cEcoGame`
+///   (`[cEcoGame+0x3D4]`), published by the shared instance gate on every `cEcoGame::InitGame`;
+/// - `city_environment_known`: a one-byte flag that is set once the instance gate has published a
+///   real city environment, so a profile id of `0` cannot match the pre-init `0` default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GateAddresses {
+    /// `custom_active` flag byte.
+    pub custom_active: u32,
+    /// Active profile `environment_id` (`u64`).
+    pub environment: u32,
+    /// Most recently initialized `cEcoGame` EGB environment (`u32`).
+    pub city_environment: u32,
+    /// One-byte "a `cEcoGame::InitGame` published a city environment" flag.
+    pub city_environment_known: u32,
+}
+
+/// Append a `jcc rel8` placeholder and return the operand position for [`patch_rel8`].
+fn emit_jcc_rel8(code: &mut Vec<u8>, condition: u8) -> usize {
+    code.extend_from_slice(&[condition, 0x00]);
+    code.len() - 1
+}
+
+/// Patch one `rel8` operand to jump to `target`.
+///
+/// Every caller reaches a branch target that is well inside the `rel8` range; the assertion keeps a
+/// future stub-body growth from silently wrapping through the `as i8` cast.
+fn patch_rel8(code: &mut [u8], operand: usize, target: usize) {
+    let rel = target as i64 - (operand as i64 + 1);
+    debug_assert!(
+        (-128..=127).contains(&rel),
+        "rel8 branch {rel} out of range at operand {operand}"
+    );
+    code[operand] = rel as i8 as u8;
+}
+
 /// Append a `jcc rel32` placeholder and return the operand position for [`patch_rel32`].
 fn emit_jcc_rel32(code: &mut Vec<u8>, condition: u8, lazy_jumps: &mut Vec<usize>) {
     lazy_jumps.push(code.len() + 2);
@@ -36,35 +80,65 @@ fn patch_rel32(code: &mut [u8], operand: usize, target: usize) {
 
 /// Emit the shared instance gate used by both `cEcoGame::InitGame` stubs.
 ///
-/// The gate takes the custom branch only when all three conditions hold: the profile's
+/// The gate is also the **single writer** of the city-context level of the two-level
+/// custom-dimension decision: before any profile check it publishes
+/// `[esi+0x3D4]` (the EGB environment of the state this instance is initializing) into
+/// [`GateAddresses::city_environment`] and sets [`GateAddresses::city_environment_known`]. The
+/// city instance publishes the city environment and the region game publishes its own authored
+/// environment, which is how the process-wide terrain sites tell the two apart without a
+/// `cEcoGame` instance of their own.
+///
+/// Immediately after publishing the context the stub calls
+/// `on_city_environment_published` (`sync_callback_va`), the native entry point that re-evaluates
+/// the environment-scoped retail data cells. The call is bracketed by `pushfd`/`push eax` plus
+/// `push ecx`/`push edx` and restored in reverse order, so the cdecl call is invisible to the
+/// surrounding retail code and the gate below still compares the published environment in `EAX`.
+///
+/// The gate then takes the custom branch only when all three conditions hold: the profile's
 /// custom-active flag is set, the profile's 64-bit environment id has a zero high half (the EGB
-/// field is `u32`), and the low half equals `[esi+0x3D4]` — the environment of the state this
-/// `cEcoGame` instance is reading. Every other case jumps to the caller's vanilla replay.
+/// field is `u32`), and the low half equals the just-published environment. Every other case jumps
+/// to the caller's vanilla replay.
 ///
 /// `EAX` is preserved across the gate (`push eax` first, `pop eax` on both paths) and `EFLAGS`
 /// are restored by the single `pushfd` before either branch does work.
 fn emit_instance_gate(
     code: &mut Vec<u8>,
-    custom_flag_addr: u32,
-    environment_addr: u32,
+    gate: GateAddresses,
+    sync_callback_va: u32,
     vanilla_jumps: &mut Vec<usize>,
 ) {
     code.extend_from_slice(&[0x9C, 0x50]); // pushfd ; push eax
-    // cmp byte ptr [custom_flag_addr], 0 ; je vanilla
-    code.extend_from_slice(&[0x80, 0x3D]);
-    code.extend_from_slice(&custom_flag_addr.to_le_bytes());
-    code.push(0x00);
-    emit_jcc_rel32(code, 0x84, vanilla_jumps);
-    // cmp dword ptr [environment_addr+4], 0 ; jne vanilla (u64 id must fit the u32 EGB field)
-    code.extend_from_slice(&[0x83, 0x3D]);
-    code.extend_from_slice(&environment_addr.wrapping_add(4).to_le_bytes());
-    code.push(0x00);
-    emit_jcc_rel32(code, 0x85, vanilla_jumps);
-    // mov eax, [esi+3D4h] ; cmp eax, [environment_addr] ; jne vanilla
+    // mov eax, [esi+3D4h] ; mov [city_environment], eax ; mov byte [known], 1
     code.extend_from_slice(&[0x8B, 0x86]);
     code.extend_from_slice(&ECO_GAME_ENVIRONMENT_OFFSET.to_le_bytes());
+    code.push(0xA3);
+    code.extend_from_slice(&gate.city_environment.to_le_bytes());
+    code.extend_from_slice(&[0xC6, 0x05]);
+    code.extend_from_slice(&gate.city_environment_known.to_le_bytes());
+    code.push(0x01);
+    // pushfd ; push eax ; push ecx ; push edx ; call sync_callback ; pop edx ; pop ecx ;
+    // pop eax ; popfd
+    code.extend_from_slice(&[0x9C, 0x50, 0x51, 0x52, 0xE8]);
+    let rel_call_operand = code.len();
+    code.extend_from_slice(&[0, 0, 0, 0]);
+    code.extend_from_slice(&[0x5A, 0x59, 0x58, 0x9D]);
+    // Patch the cdecl call once its site is known relative to the emitted body.
+    let call_site = rel_call_operand as i64 + 4;
+    let rel = (sync_callback_va as i64 - call_site) as i32;
+    code[rel_call_operand..rel_call_operand + 4].copy_from_slice(&rel.to_le_bytes());
+    // cmp byte ptr [custom_active], 0 ; je vanilla
+    code.extend_from_slice(&[0x80, 0x3D]);
+    code.extend_from_slice(&gate.custom_active.to_le_bytes());
+    code.push(0x00);
+    emit_jcc_rel32(code, 0x84, vanilla_jumps);
+    // cmp dword ptr [environment+4], 0 ; jne vanilla (u64 id must fit the u32 EGB field)
+    code.extend_from_slice(&[0x83, 0x3D]);
+    code.extend_from_slice(&gate.environment.wrapping_add(4).to_le_bytes());
+    code.push(0x00);
+    emit_jcc_rel32(code, 0x85, vanilla_jumps);
+    // cmp eax, [environment] ; jne vanilla
     code.extend_from_slice(&[0x3B, 0x05]);
-    code.extend_from_slice(&environment_addr.to_le_bytes());
+    code.extend_from_slice(&gate.environment.to_le_bytes());
     emit_jcc_rel32(code, 0x85, vanilla_jumps);
 }
 
@@ -79,11 +153,11 @@ fn emit_instance_gate(
 pub fn emit_ecogame_grid_stub(
     code: &mut Vec<u8>,
     eco_pair_addr: u32,
-    custom_flag_addr: u32,
-    environment_addr: u32,
+    gate: GateAddresses,
+    sync_callback_va: u32,
 ) {
     let mut vanilla_jumps = Vec::new();
-    emit_instance_gate(code, custom_flag_addr, environment_addr, &mut vanilla_jumps);
+    emit_instance_gate(code, gate, sync_callback_va, &mut vanilla_jumps);
     // custom: pop eax ; popfd ; movq xmm0, qword ptr [eco_pair_addr] ; jmp common
     code.extend_from_slice(&[0x58, 0x9D]);
     code.extend_from_slice(&[0xF3, 0x0F, 0x7E, 0x05]);
@@ -127,8 +201,8 @@ pub fn emit_ecogame_grid_stub(
 pub fn emit_ecogame_bounds_stub(
     code: &mut Vec<u8>,
     bounds_addr: u32,
-    custom_flag_addr: u32,
-    environment_addr: u32,
+    gate: GateAddresses,
+    sync_callback_va: u32,
 ) {
     /// First float of the derived block the stolen `fstp` used to write.
     const DERIVED_MIN_X: u32 = 0x434;
@@ -136,7 +210,7 @@ pub fn emit_ecogame_bounds_stub(
     const PLAY_AREA_MIRROR: u32 = 0x41C;
 
     let mut vanilla_jumps = Vec::new();
-    emit_instance_gate(code, custom_flag_addr, environment_addr, &mut vanilla_jumps);
+    emit_instance_gate(code, gate, sync_callback_va, &mut vanilla_jumps);
     // custom: pop eax (restore the entry EAX) ; popfd ; push eax ; push ecx ; mov ecx, bounds_addr
     code.extend_from_slice(&[0x58, 0x9D, 0x50, 0x51, 0xB9]);
     code.extend_from_slice(&bounds_addr.to_le_bytes());
@@ -253,6 +327,10 @@ pub fn emit_read_failure_marker_stub(
 
 /// Emit `BuildMapBlockingGeometry` `0x03E421F0` shift stub replacing `shl ecx, 8; add ecx, [esp+18h]`
 /// (7 bytes at `0x00BEFECA`), preserving `EFLAGS` and all general-purpose registers.
+///
+/// The stub selects the process-wide [`super::ActiveRegionScalars::f0_shift`] stride
+/// unconditionally: the receiver exposes no `cEcoGame` context, so the two-level city gate does not
+/// apply and the site stays in the bootstrap batch.
 pub fn emit_f0_shift_stub(code: &mut Vec<u8>, shift_addr: u32) {
     let mut done_jumps = Vec::with_capacity(4);
     // pushfd
@@ -285,42 +363,251 @@ pub fn emit_f0_shift_stub(code: &mut Vec<u8>, shift_addr: u32) {
 }
 
 /// Emit `cTerrainGfx` `physicsFace` stub replacing `push 0; push 100h` (7 bytes at `0x00BF7BC9`).
+///
+/// The stub pushes the process-wide [`super::ActiveRegionScalars::physics_face`] word
+/// unconditionally. The site has no per-`cEcoGame` observation and feeds both the Bullet terrain
+/// and the `UpdatePhysicsMap` divisors, so the two-level city gate does not apply and the region
+/// map view reads the same process-wide value; the site stays in the bootstrap batch.
 pub fn emit_physics_face_stub(code: &mut Vec<u8>, physics_face_addr: u32) {
     code.extend_from_slice(&[0x6A, 0x00]);
     code.extend_from_slice(&[0xFF, 0x35]);
     code.extend_from_slice(&physics_face_addr.to_le_bytes());
 }
 
-/// Emit `cTerrainPage::StampTheMaps` `stampWidth` stub replacing `divss xmm0, [esp+50h]`
-/// (6 bytes at `0x00C0A6D9`), dividing by `side_meters_addr` when `custom_flag_addr` is set.
-pub fn emit_stamp_width_stub(
+/// Append the shared two-level custom-path gate and return the `rel8` operand offsets of its jumps
+/// to the vanilla branch.
+///
+/// The gate is the machine-code form of
+/// [`super::RegionEnvironmentRegistry::is_city_custom_active`]:
+/// `pushfd ; push eax`, then the profile-level flag, the city-environment-known flag, the profile
+/// id high half, and finally the profile id against the published city environment; every failed
+/// comparison jumps to the caller's vanilla replay. Both the custom and the vanilla branch of every
+/// caller pop the saved `EAX` and `EFLAGS` before doing work whose registers or flags the retail
+/// continuation could observe, so the gate is invisible to the surrounding retail code.
+fn emit_city_gate(code: &mut Vec<u8>, gate: GateAddresses) -> [usize; 4] {
+    // pushfd ; push eax
+    code.extend_from_slice(&[0x9C, 0x50]);
+    // cmp byte ptr [custom_active], 0 ; je vanilla
+    code.extend_from_slice(&[0x80, 0x3D]);
+    code.extend_from_slice(&gate.custom_active.to_le_bytes());
+    code.push(0x00);
+    let active_jump = emit_jcc_rel8(code, 0x74);
+    // cmp byte ptr [city_environment_known], 0 ; je vanilla
+    code.extend_from_slice(&[0x80, 0x3D]);
+    code.extend_from_slice(&gate.city_environment_known.to_le_bytes());
+    code.push(0x00);
+    let known_jump = emit_jcc_rel8(code, 0x74);
+    // cmp dword ptr [environment+4], 0 ; jne vanilla (u64 id must fit the u32 EGB field)
+    code.extend_from_slice(&[0x83, 0x3D]);
+    code.extend_from_slice(&gate.environment.wrapping_add(4).to_le_bytes());
+    code.push(0x00);
+    let high_half_jump = emit_jcc_rel8(code, 0x75);
+    // mov eax, [city_environment] ; cmp eax, [environment] ; jne vanilla
+    code.push(0xA1);
+    code.extend_from_slice(&gate.city_environment.to_le_bytes());
+    code.extend_from_slice(&[0x3B, 0x05]);
+    code.extend_from_slice(&gate.environment.to_le_bytes());
+    let environment_jump = emit_jcc_rel8(code, 0x75);
+    [active_jump, known_jump, high_half_jump, environment_jump]
+}
+
+/// Emit the `cTerrainPage::StampTheMaps` page-unit stub replacing
+/// `mulss xmm2, dword ptr ds:[00D23738h]` (8 bytes at `0x0080_A64E`; the next instruction is
+/// `movaps xmm0, xmm2`).
+///
+/// The retail instruction multiplies the `1 << mip` page scale by the `2048.0f` control extent to
+/// form the region-page tile world width. While the two-level city gate holds the stub multiplies
+/// by the profile's `side_meters` from `side_meters_addr`, so the page covers the full city and the
+/// untouched retail `1 / (1 << mip)` write-back width normalises it back to exactly `side_meters`;
+/// every other context replays the retail cell read, whose relocated disp32 is `retail_disp`.
+pub fn emit_stamp_page_unit_stub(
     code: &mut Vec<u8>,
     side_meters_addr: u32,
-    custom_flag_addr: u32,
+    retail_disp: u32,
+    gate: GateAddresses,
 ) {
-    // pushfd
-    code.push(0x9C);
-    // cmp byte ptr [custom_flag_addr], 0
-    code.extend_from_slice(&[0x80, 0x3D]);
-    code.extend_from_slice(&custom_flag_addr.to_le_bytes());
-    code.push(0x00);
-    // je vanilla_branch
-    let je_pos = code.len();
-    code.extend_from_slice(&[0x74, 0x00]);
-    // custom: popfd ; divss xmm0, dword ptr [side_meters_addr] ; jmp done
-    code.push(0x9D);
-    code.extend_from_slice(&[0xF3, 0x0F, 0x5E, 0x05]);
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd ; mulss xmm2, dword ptr [side_meters_addr] ; jmp done
+    code.extend_from_slice(&[0x58, 0x9D, 0xF3, 0x0F, 0x59, 0x15]);
     code.extend_from_slice(&side_meters_addr.to_le_bytes());
-    let jmp_pos = code.len();
+    let jmp_operand = code.len() + 1;
     code.extend_from_slice(&[0xEB, 0x00]);
-    // vanilla: popfd ; divss xmm0, dword ptr [esp+50h]
+    // vanilla: pop eax ; popfd ; mulss xmm2, dword ptr [retail_disp]
     let vanilla_pos = code.len();
-    code[je_pos + 1] = (vanilla_pos - (je_pos + 2)) as u8;
-    code.push(0x9D);
-    code.extend_from_slice(&[0xF3, 0x0F, 0x5E, 0x44, 0x24, 0x50]);
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D, 0xF3, 0x0F, 0x59, 0x15]);
+    code.extend_from_slice(&retail_disp.to_le_bytes());
     // done:
     let done_pos = code.len();
-    code[jmp_pos + 1] = (done_pos - (jmp_pos + 2)) as u8;
+    code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
+}
+
+/// Emit the `cTerrainPage::StampTheMaps` half-extent stub replacing
+/// `movss xmm7, dword ptr ds:[00D037FCh]` (8 bytes at `0x0080_A68A`; the next instruction is
+/// `movaps xmm4, xmm0`).
+///
+/// The value is the `mPosInRegion - half` lower-left corner of the write-back. While the two-level
+/// city gate holds the stub loads the profile's `side_meters / 2` from `half_extent_addr`; every
+/// other context replays the retail `1024.0f` cell read with its relocated `retail_disp`.
+pub fn emit_stamp_half_stub(
+    code: &mut Vec<u8>,
+    half_extent_addr: u32,
+    retail_disp: u32,
+    gate: GateAddresses,
+) {
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd ; movss xmm7, dword ptr [half_extent_addr] ; jmp done
+    code.extend_from_slice(&[0x58, 0x9D, 0xF3, 0x0F, 0x10, 0x3D]);
+    code.extend_from_slice(&half_extent_addr.to_le_bytes());
+    let jmp_operand = code.len() + 1;
+    code.extend_from_slice(&[0xEB, 0x00]);
+    // vanilla: pop eax ; popfd ; movss xmm7, dword ptr [retail_disp]
+    let vanilla_pos = code.len();
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D, 0xF3, 0x0F, 0x10, 0x3D]);
+    code.extend_from_slice(&retail_disp.to_le_bytes());
+    // done:
+    let done_pos = code.len();
+    code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
+}
+
+/// Emit one `cTerrainPage::StampTheMaps` ortho-align width stub replacing
+/// `fld dword ptr ds:[00D23738h]` (6 bytes at `0x0080_A7DF` and `0x0080_A814`).
+///
+/// Both sites feed the width argument of the two `GetOrthoOffset` (`0x0067_E440`) calls of the
+/// write-back. While the two-level city gate holds the stub pushes the profile's `side_meters`
+/// from `side_meters_addr`; every other context replays the retail `2048.0f` cell read.
+pub fn emit_stamp_align_stub(
+    code: &mut Vec<u8>,
+    side_meters_addr: u32,
+    retail_disp: u32,
+    gate: GateAddresses,
+) {
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd ; fld dword ptr [side_meters_addr] ; jmp done
+    code.extend_from_slice(&[0x58, 0x9D, 0xD9, 0x05]);
+    code.extend_from_slice(&side_meters_addr.to_le_bytes());
+    let jmp_operand = code.len() + 1;
+    code.extend_from_slice(&[0xEB, 0x00]);
+    // vanilla: pop eax ; popfd ; fld dword ptr [retail_disp]
+    let vanilla_pos = code.len();
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D, 0xD9, 0x05]);
+    code.extend_from_slice(&retail_disp.to_le_bytes());
+    // done:
+    let done_pos = code.len();
+    code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
+}
+
+/// Byte offset from the verified terrain bounds `MapBounds` reader (`0x001F_AFC7`) to the
+/// two-`int32` property pair copy [`emit_map_bounds_terrain_bounds_stub`] replaces.
+///
+/// The reader at the seam RVA only obtains the `0x0D4AE7FE` property array; the pair copy two
+/// instructions further on is the smallest window that can substitute both values.
+pub const MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET: u32 = 0x0000_001C;
+
+/// Retail bytes stolen by [`emit_map_bounds_terrain_bounds_stub`]: `mov edx, [eax]` (2) plus
+/// `mov [ebp+14Ch], edx` (6).
+pub const MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN: usize = 8;
+
+/// Byte offset from the verified terrain mip-size `MapBounds` reader (`0x002F_179D`) to the
+/// two-`int32` property pair copy [`emit_map_bounds_terrain_mip_stub`] replaces.
+pub const MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET: u32 = 0x0000_001E;
+
+/// Retail bytes stolen by [`emit_map_bounds_terrain_mip_stub`]: `mov ecx,[eax]` (2),
+/// `mov edx,[eax+4]` (3), and the two stack stores (4 + 4).
+pub const MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN: usize = 13;
+
+/// Emit the terrain bounds-stage `MapBounds` pair stub replacing
+/// `mov edx,[eax] ; mov [ebp+14Ch],edx` (8 bytes at `VA 0x005FAFE3`).
+///
+/// The retail reader has just returned the script `MapBounds` property (`[esp+3Ch]` points at its
+/// `[128,128]` array) and the stage copies the pair into `[ebp+14Ch]`/`[ebp+150h]`. The custom
+/// branch stores the profile's `eco_side` (first dword of `pair_addr`) into `[ebp+14Ch]` and leaves
+/// `eax = pair_addr - 4`; the untouched retail fall-through then performs `mov eax,[eax+4]` and the
+/// store of `[ebp+150h]`, so both slots become the profile's `eco_side`. The vanilla branch replays
+/// the stolen bytes byte-for-byte so a region/default build keeps the stock `[128,128]` pair.
+pub fn emit_map_bounds_terrain_bounds_stub(
+    code: &mut Vec<u8>,
+    pair_addr: u32,
+    gate: GateAddresses,
+) {
+    /// `cTerrainGfx`-family field receiving the first `mMapBounds` value.
+    const PAIR_FIRST: u32 = 0x0000_014C;
+
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd ; mov ecx, [pair_addr] ; mov [ebp+14Ch], ecx ;
+    //         mov eax, pair_addr - 4 ; jmp done
+    code.extend_from_slice(&[0x58, 0x9D]);
+    code.extend_from_slice(&[0x8B, 0x0D]);
+    code.extend_from_slice(&pair_addr.to_le_bytes());
+    code.extend_from_slice(&[0x89, 0x8D]);
+    code.extend_from_slice(&PAIR_FIRST.to_le_bytes());
+    code.push(0xB8);
+    code.extend_from_slice(&pair_addr.wrapping_sub(4).to_le_bytes());
+    let jmp_operand = code.len() + 1;
+    code.extend_from_slice(&[0xEB, 0x00]);
+    // vanilla: pop eax ; popfd ; mov edx, [eax] ; mov [ebp+14Ch], edx
+    let vanilla_pos = code.len();
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D]);
+    code.extend_from_slice(&[0x8B, 0x10, 0x89, 0x95]);
+    code.extend_from_slice(&PAIR_FIRST.to_le_bytes());
+    // done:
+    let done_pos = code.len();
+    code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
+}
+
+/// Emit the terrain mip-size stage `MapBounds` pair stub replacing
+/// `mov ecx,[eax] ; mov edx,[eax+4] ; mov [esp+2Ch],ecx ; mov [esp+1Ch],edx` (13 bytes at
+/// `VA 0x006F17BB`).
+///
+/// The retail reader has just returned the script `MapBounds` property (`[esp+4Ch]` points at its
+/// `[128,128]` array); the stage keeps the pair in two stack slots and in `edi`, which the following
+/// instructions pass to the terrain map builder as its width/height. The custom branch stores the
+/// profile's `eco_side` into both slots and, because the untouched continuation begins with
+/// `mov edi, ecx`, loads it into `ecx`; the vanilla branch replays the stolen bytes byte-for-byte.
+pub fn emit_map_bounds_terrain_mip_stub(
+    code: &mut Vec<u8>,
+    pair_addr: u32,
+    gate: GateAddresses,
+) {
+    /// First stack slot of the pair relative to the entry `ESP`.
+    const PAIR_FIRST_STACK: u8 = 0x2C;
+    /// Second stack slot of the pair relative to the entry `ESP`.
+    const PAIR_SECOND_STACK: u8 = 0x1C;
+
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd ; mov ecx,[pair_addr] ; mov [esp+2Ch],ecx ; mov [esp+1Ch],ecx ;
+    //         jmp done
+    code.extend_from_slice(&[0x58, 0x9D]);
+    code.extend_from_slice(&[0x8B, 0x0D]);
+    code.extend_from_slice(&pair_addr.to_le_bytes());
+    code.extend_from_slice(&[0x89, 0x4C, 0x24, PAIR_FIRST_STACK]);
+    code.extend_from_slice(&[0x89, 0x4C, 0x24, PAIR_SECOND_STACK]);
+    let jmp_operand = code.len() + 1;
+    code.extend_from_slice(&[0xEB, 0x00]);
+    // vanilla: pop eax ; popfd ; mov ecx,[eax] ; mov edx,[eax+4] ; mov [esp+2Ch],ecx ;
+    //          mov [esp+1Ch],edx
+    let vanilla_pos = code.len();
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D]);
+    code.extend_from_slice(&[0x8B, 0x08, 0x8B, 0x50, 0x04]);
+    code.extend_from_slice(&[0x89, 0x4C, 0x24, PAIR_FIRST_STACK]);
+    code.extend_from_slice(&[0x89, 0x54, 0x24, PAIR_SECOND_STACK]);
+    // done:
+    let done_pos = code.len();
+    code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
 }
 
 /// Emit `CreatePixelShaderCache` stub replacing `call 004224E0` (5 bytes at `0x00548EBB`).
@@ -330,29 +617,20 @@ pub fn emit_stamp_width_stub(
 /// The five stolen bytes are a `call`, which neither rotates the stack nor modifies `EFLAGS`, so
 /// the retail `0x004224E0` observes the caller's `EFLAGS` and register state at entry. That
 /// routine (verified on the exported live `.text`) reads only its two stack arguments and
-/// overwrites `EDX` immediately, so it has no register input contract; `EFLAGS`, `ECX`, and
+/// overwrites `EDX` immediately, so it has no register input contract; `EFLAGS`, `EAX`, `ECX`, and
 /// `EDX` are still saved and restored so the detour stays invisible to callers that rely on a
 /// `call` preserving flags. `EAX` carries the selected bytecode, which replaces the first stack
-/// argument when the custom flag is set; `ESP` returns to its entry value on both branches.
+/// argument when the two-level city gate holds; `ESP` returns to its entry value on both branches.
 pub fn emit_create_pixel_shader_stub(
     code: &mut Vec<u8>,
     stub_base_va: u32,
     orig_create_ps_va: u32,
     selector_fn_va: u32,
-    custom_flag_addr: u32,
+    gate: GateAddresses,
 ) {
-    // pushfd
-    code.push(0x9C);
-    // cmp byte ptr [custom_flag_addr], 0
-    code.extend_from_slice(&[0x80, 0x3D]);
-    code.extend_from_slice(&custom_flag_addr.to_le_bytes());
-    code.push(0x00);
-    // je vanilla_branch
-    let je_pos = code.len();
-    code.extend_from_slice(&[0x74, 0x00]);
-    // push ecx ; push edx  (volatiles clobbered by the selector call)
-    code.push(0x51);
-    code.push(0x52);
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax (restore the entry EAX) ; push ecx ; push edx
+    code.extend_from_slice(&[0x58, 0x51, 0x52]);
     // push dword ptr [esp+0Ch]  (orig_bytecode; three words now sit above it)
     code.extend_from_slice(&[0xFF, 0x74, 0x24, 0x0C]);
     // push ebx                  (shader_name_ptr, the first cdecl argument)
@@ -370,13 +648,15 @@ pub fn emit_create_pixel_shader_stub(
     code.push(0x5A);
     code.push(0x59);
     code.push(0x9D);
-    // jmp orig_call (skip the vanilla popfd)
+    // jmp orig_call (skip the vanilla pop eax/popfd)
     let jmp_pos = code.len();
     code.extend_from_slice(&[0xEB, 0x00]);
-    // vanilla_branch: popfd
+    // vanilla_branch: pop eax ; popfd
     let vanilla_pos = code.len();
-    code[je_pos + 1] = (vanilla_pos - (je_pos + 2)) as u8;
-    code.push(0x9D);
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D]);
     // orig_call:
     let orig_pos = code.len();
     code[jmp_pos + 1] = (orig_pos - (jmp_pos + 2)) as u8;

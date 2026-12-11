@@ -17,6 +17,16 @@
 //! `begin`) keeps the untouched fast path. Stage coverage is reported to the loader as
 //! `hooks::RegionEngineHooks`; the architecture is described in
 //! `docs/architecture/region-engine.md`.
+//!
+//! # Two-level custom-dimension gate
+//!
+//! Every site that substitutes a custom dimension consults one predicate,
+//! [`RegionEnvironmentRegistry::is_city_custom_active`]: a non-vanilla profile is selected **and**
+//! its `environment_id` matches the EGB environment of the most recently initialized `cEcoGame`
+//! instance (published by the shared `cEcoGame::InitGame` instance gate). The region map view runs
+//! the same terrain stages without a custom city, so a profile applies to the loaded city only;
+//! `docs/architecture/region-engine.md` lists which sites are per-instance, which are process-wide
+//! with the city guard, and which are deliberately ungated process-wide scalar values.
 
 #[cfg(all(windows, target_arch = "x86", not(test)))]
 #[allow(unsafe_code)]
@@ -24,6 +34,7 @@ pub mod hooks;
 #[cfg(all(windows, target_arch = "x86", not(test)))]
 pub mod zoning_override;
 pub mod activation;
+pub mod environment_cells;
 pub mod profile;
 pub mod region_apply;
 pub mod region_declaration_loader;
@@ -52,6 +63,11 @@ use std::sync::OnceLock;
 
 pub use {
     activation::{EnvironmentAdoption, adopt_city_environment},
+    environment_cells::{
+        CONTROL_EXTENT_CELL_RVA, CONTROL_EXTENT_CELL_VA, CellWords, EnvironmentDataPatch,
+        HALF_EXTENT_CELL_RVA, HALF_EXTENT_CELL_VA, RETAIL_CONTROL_EXTENT_BITS,
+        RETAIL_HALF_EXTENT_BITS, RETAIL_HALF_EXTENT_METERS, desired_cells,
+    },
     // The catalogue's canonical home is `crate::hooks::domains::region` (`crate::hooks::seams` is a
     // legacy re-export alias). Region-engine docs/tests address it through this module.
     crate::hooks::domains::region::{RegionSeam, ResolvedRegionSeams},

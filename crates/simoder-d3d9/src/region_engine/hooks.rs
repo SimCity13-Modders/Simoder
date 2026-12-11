@@ -8,31 +8,38 @@
 //!
 //! # Installed surface
 //!
-//! The installer writes exactly these 20 `.text` patches, and
+//! The installer writes exactly these 24 bootstrap patches, and
 //! [`RegionEngineHooks::installed`] is accumulated from the patches that actually
 //! succeed, so the loader report cannot drift from this list:
 //!
 //! - nine detours that own process state: `cZoningGrid::Init` / `cZoningGrid::Shutdown`
 //!   (RAII external chunk buffer), the `cTerrainGfx` `flatScale` / `maxScale` setters, and the
 //!   five `cZoningGrid` inner consumers;
-//! - five `imm32` operand patches: `StampTheMaps` `stampHalf`, `controlExtentX`,
-//!   `controlExtentY`, shader slot `730`, and the camera glide constraint;
-//! - six mid-function stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the `cTerrainGfx`
-//!   physics face, the `BuildMapBlockingGeometry` `f0` stride, `StampTheMaps` `stampWidth`, and
-//!   `CreatePixelShaderCache` (the `4 km`..`32 km` `ps_3_0` substitution).
+//! - two `imm32` operand patches: shader slot `730` and the camera glide constraint;
+//! - eleven mid-function stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the `cTerrainGfx`
+//!   physics face, the `BuildMapBlockingGeometry` `f0` stride, the two terrain `MapBounds`
+//!   property-pair readers, the three `cTerrainPage::StampTheMaps` write-back geometry sites
+//!   (page unit, half extent, ortho align X/Y) and `CreatePixelShaderCache` (the `4 km`..`32 km`
+//!   `ps_3_0` substitution);
+//! - two environment-scoped **data cells** owned by one [`EnvironmentDataPatch`]:
+//!   `[0x00D23738] = 2048.0f` (control-map ortho extent / page unit) and
+//!   `[0x00D037FC] = 1024.0f` (terrain-page half extent). The pair is read from live memory and
+//!   verified at install, written with the active city profile's extents and restored to retail
+//!   for the region map view or a vanilla city.
 //!
 //! # Verified but not patched
 //!
-//! The other 6 of the 26 [`RegionSeam`] entries are resolved and prefix-checked only. They are
+//! The other 9 of the 33 [`RegionSeam`] entries are resolved and prefix-checked only. They are
 //! inventory and verification anchors, not silent no-ops: `TerrainSlot658` (a constant-buffer
 //! slot id, not a dimension), `UpdatePhysicsMap`, `TerrainGfxFillFromProps`, `CollisionAddTerrain`,
-//! `ZoningGameInitCall`, and `CombineEcomapsForActiveLayer`. See
-//! `docs/architecture/region-engine.md` for the split.
+//! `ZoningGameInitCall`, `CombineEcomapsForActiveLayer`, the two `controlExtent` code readers
+//! (covered by the data cell) and `StampTheMaps` `stampWidth` (the retail divide is correct once
+//! the page unit scales). See `docs/architecture/region-engine.md` for the split.
 
 use std::ffi::c_void;
 use std::ptr::{copy_nonoverlapping, write_unaligned};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
@@ -42,9 +49,16 @@ use crate::hooks::spec::{InstallKind, TargetProfile, TargetSpec, resolve_target}
 use super::shader_ps30::{
     COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, is_copy_control_map_shader,
 };
+use super::environment_cells::{
+    CellWords, EnvironmentDataPatch, HALF_EXTENT_CELL_RVA, CONTROL_EXTENT_CELL_RVA,
+};
 use super::stubs::{
+    GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
+    MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
     emit_create_pixel_shader_stub, emit_ecogame_bounds_stub, emit_ecogame_grid_stub,
-    emit_f0_shift_stub, emit_physics_face_stub, emit_stamp_width_stub,
+    emit_f0_shift_stub, emit_map_bounds_terrain_bounds_stub, emit_map_bounds_terrain_mip_stub,
+    emit_physics_face_stub, emit_stamp_align_stub, emit_stamp_half_stub,
+    emit_stamp_page_unit_stub,
 };
 #[cfg(feature = "engine-hook-probe")]
 use super::stubs::{emit_caller_capture_stub, emit_read_failure_marker_stub};
@@ -54,14 +68,141 @@ use super::zoning_grid_probe::{self, Consumer};
 use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
 #[cfg(feature = "zoning-grid-probe")]
 use std::time::{Duration, Instant};
-use crate::win32_memory::{PAGE_EXECUTE_READWRITE, PageProtectGuard};
+use crate::win32_memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE, PageProtectGuard};
 use crate::win32_pointer_slot::with_slot_protection;
 
 static INSTALL_MUTEX: Mutex<()> = Mutex::new(());
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
-/// `.text` detours and `imm32` operand patches written by the first successful installation.
+/// `.text` detours, mid-function stubs and `imm32` operand patches written by the first successful
+/// installation.
 static INSTALLED_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static RESOLVED_SEAMS: OnceLock<ResolvedRegionSeams> = OnceLock::new();
+
+/// Number of retail environment data cells owned by the single [`EnvironmentDataPatch`].
+const ENVIRONMENT_DATA_CELLS: usize = 2;
+
+/// Single owner of the environment-scoped retail dimension cells (`[0x00D23738]`, `[0x00D037FC]`).
+///
+/// `None` until [`install_environment_data_patch`] verified the live retail words; a second install
+/// is refused, so no other patch writer can ever take over the pair. The state machine decides when
+/// the pair changes (city-custom active ⇄ vanilla/region context) and the writer below is the only
+/// code that touches the two cells.
+static ENVIRONMENT_CELLS: Mutex<Option<EnvironmentDataPatch>> = Mutex::new(None);
+
+/// Live virtual addresses of the two verified dimension cells (`0` until installed).
+static ENVIRONMENT_CELL_VAS: [AtomicU32; ENVIRONMENT_DATA_CELLS] =
+    [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Read one live 32-bit cell through `ReadProcessMemory` without dereferencing it.
+fn read_cell_bits(image_base: u32, rva: u32) -> Result<u32, String> {
+    let va = image_base
+        .checked_add(rva)
+        .ok_or_else(|| format!("environment cell RVA 0x{rva:08X} overflows the image base"))?;
+    let mut bytes = [0u8; 4];
+    if !read_bytes_exact(va as usize, &mut bytes) {
+        return Err(format!(
+            "environment cell at VA 0x{va:08X} is unreadable; refusing to patch an unverified cell"
+        ));
+    }
+    Ok(u32::from_le_bytes(bytes))
+}
+
+/// Verify the two live retail cells and take ownership of the environment data patch.
+///
+/// The live values are read, never assumed: [`EnvironmentDataPatch::install`] fails closed unless
+/// `[0x00D23738]` is exactly `2048.0f` and `[0x00D037FC]` exactly `1024.0f`. This runs before the
+/// first `.text` patch so a build whose cells moved installs nothing at all.
+fn install_environment_data_patch(image_base: u32) -> Result<(), String> {
+    let observed = CellWords::from_live(
+        read_cell_bits(image_base, CONTROL_EXTENT_CELL_RVA)?,
+        read_cell_bits(image_base, HALF_EXTENT_CELL_RVA)?,
+    );
+    let patch = EnvironmentDataPatch::install(observed)
+        .map_err(|error| format!("environment data patch refused: {error}"))?;
+    let control_va = image_base
+        .checked_add(CONTROL_EXTENT_CELL_RVA)
+        .ok_or_else(|| "control-extent cell address overflow".to_string())?;
+    let half_va = image_base
+        .checked_add(HALF_EXTENT_CELL_RVA)
+        .ok_or_else(|| "half-extent cell address overflow".to_string())?;
+    let mut guard = ENVIRONMENT_CELLS.lock();
+    if guard.is_some() {
+        return Err("environment data patch is already installed; refusing a second owner".into());
+    }
+    ENVIRONMENT_CELL_VAS[0].store(control_va, Ordering::Release);
+    ENVIRONMENT_CELL_VAS[1].store(half_va, Ordering::Release);
+    *guard = Some(patch);
+    Ok(())
+}
+
+/// Write the verified cells to `words` through the crate's single memory-protection owner.
+///
+/// # Errors
+///
+/// Fails closed when the cells are not installed or a page protection change is refused; the state
+/// machine then keeps the previous recorded pair so the next sync retries.
+fn write_environment_cells(words: CellWords) -> Result<(), String> {
+    let values = [words.control_extent_bits, words.half_extent_bits];
+    with_slot_protection(|| {
+        for (index, value) in values.into_iter().enumerate() {
+            let va = ENVIRONMENT_CELL_VAS[index].load(Ordering::Acquire);
+            if va == 0 {
+                return Err("environment data cells are not installed".to_string());
+            }
+            let ptr = va as *mut u8;
+            // SAFETY: `va` is the verified retail module data cell; the guard makes exactly four
+            // bytes writable for the duration of the store and restores the original protection.
+            let _guard = unsafe { PageProtectGuard::enter(ptr.cast(), 4, PAGE_READWRITE) }?;
+            // SAFETY: the page is writable under `SLOT_PROTECTION` and the range was verified.
+            unsafe { write_unaligned(ptr.cast::<u32>(), value) };
+        }
+        Ok(())
+    })
+}
+
+/// Re-evaluate the environment-scoped data cells from the shared two-level city context.
+///
+/// Called from the registry's data sink (profile activation / replacement / clear) and from every
+/// `cEcoGame::InitGame` instance gate (city ⇄ region map view transitions). Idempotent: the state
+/// machine writes only on a real transition.
+fn sync_environment_data_cells() {
+    let desired = global_region_registry().environment_cell_target();
+    let mut guard = ENVIRONMENT_CELLS.lock();
+    let Some(patch) = guard.as_mut() else {
+        return;
+    };
+    if let Err(error) = patch.sync(desired, &mut write_environment_cells) {
+        crate::win32_loader::emit_log(
+            simoder_core::LogLevel::Warning,
+            simoder_core::LogSourceType::Loader,
+            "simoder.region.data",
+            &format!("environment-scoped dimension cells could not be updated: {error}"),
+        );
+    }
+}
+
+/// Registry sink installed by the bootstrap: every profile mutation re-evaluates the data cells.
+fn registry_data_sink(_registry: &super::RegionEnvironmentRegistry) {
+    sync_environment_data_cells();
+}
+
+/// The cdecl entry called by the emitted `cEcoGame::InitGame` instance gate after publishing the
+/// city context, so the region map view restores the retail cells and a custom city re-applies its
+/// extents even when no profile mutation happens between loads.
+extern "C" fn on_city_environment_published() {
+    sync_environment_data_cells();
+}
+
+/// Count the two environment data cells as installed patches after a successful ownership step.
+fn apply_data_patch(
+    installed: &mut usize,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    result?;
+    *installed += ENVIRONMENT_DATA_CELLS;
+    INSTALLED_HOOK_COUNT.store(*installed, Ordering::Release);
+    Ok(())
+}
 
 /// Process-lifetime W^X trampoline batch builder (`PAGE_READWRITE` -> `PAGE_EXECUTE_READ`).
 ///
@@ -1275,14 +1416,17 @@ unsafe extern "thiscall" fn hook_zoning_grid_parcel_query(
 
 /// `cTerrainGfx` `flatScale` setter detour: substitute the active profile half-extent.
 ///
+/// The substitution goes through [`super::RegionEnvironmentRegistry::terrain_scale_override`], i.e. the
+/// shared two-level custom-dimension predicate: a custom profile applies only while the loaded
+/// city's EGB environment matches the profile, so the region map view keeps the retail `1024.0`
+/// terrain scale instead of the city's custom value.
+///
 /// # Safety
 ///
 /// Only reachable through the emitted `E9` detour, which preserves the verified `thiscall`
 /// layout `ECX = this` plus one `f32` stack argument at `0x00BF2BE0`.
 unsafe extern "thiscall" fn hook_terrain_scale_setter(this: usize, scale: f32) {
-    let effective = global_region_registry()
-        .active_profile()
-        .map_or(scale, |p| p.half_extent_meters());
+    let effective = global_region_registry().terrain_scale_override(scale);
     if let Some(orig) = ORIG_TERRAIN_SCALE.get().copied() {
         // SAFETY: Forwards `ECX` and `f32` scale to `0x00BF2BE0` trampoline.
         unsafe { orig(this, effective) };
@@ -1291,14 +1435,16 @@ unsafe extern "thiscall" fn hook_terrain_scale_setter(this: usize, scale: f32) {
 
 /// `cTerrainGfx` `maxScale` setter detour: substitute the active profile side length.
 ///
+/// Like [`hook_terrain_scale_setter`], this consults the single two-level predicate through
+/// [`super::RegionEnvironmentRegistry::terrain_max_scale_override`] so a region map view never receives
+/// the city's max scale.
+///
 /// # Safety
 ///
 /// Only reachable through the emitted `E9` detour, which preserves the verified `thiscall`
 /// layout `ECX = this` plus one `f32` stack argument at `0x00BF2C00`.
 unsafe extern "thiscall" fn hook_terrain_max_scale_setter(this: usize, max_scale: f32) {
-    let effective = global_region_registry()
-        .active_profile()
-        .map_or(max_scale, |p| p.side_meters() as f32);
+    let effective = global_region_registry().terrain_max_scale_override(max_scale);
     if let Some(orig) = ORIG_TERRAIN_MAX_SCALE.get().copied() {
         // SAFETY: Forwards `ECX` and `f32` extent to `0x00BF2C00` trampoline.
         unsafe { orig(this, effective) };
@@ -1342,9 +1488,13 @@ unsafe extern "cdecl" fn select_pixel_shader_bytecode(
 /// Process-lifetime region-engine hook installation report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionEngineHooks {
-    /// Number of `.text` detours and `imm32` operand patches written in this process.
+    /// Number of bootstrap patches written in this process: `.text` detours, mid-function stubs,
+    /// `imm32` operand patches and the two environment-scoped data cells.
     pub installed: usize,
     /// Number of fail-closed `10.3.6.0` seams verified before the first patch was written.
+    ///
+    /// Includes the two environment data cells whose live `2048.0f` / `1024.0f` values are verified
+    /// before any write.
     pub verified_seams: usize,
     /// Whether `cZoningGrid` inner consumers dispatch to the external chunk buffer.
     ///
@@ -1395,6 +1545,15 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
     let registry = global_region_registry();
     let scalars = registry.active_scalars();
     let mut installed = 0usize;
+
+    // Environment-scoped retail data cells. The live `2048.0f` / `1024.0f` pair is verified before
+    // any `.text` byte changes, so a build whose cells moved installs nothing at all; the registry
+    // sink then keeps the cells in step with every profile mutation.
+    apply_data_patch(
+        &mut installed,
+        install_environment_data_patch(snapshot.as_view().image_base),
+    )?;
+    registry.set_data_sync_sink(registry_data_sink);
 
     let va = |s: RegionSeam| seams.va(s).ok_or_else(|| format!("missing {s} seam"));
 
@@ -1463,17 +1622,28 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         >(parcel_query_tramp));
 
         let eco_va = va(RegionSeam::EcoGameGrid)?;
-        let eco_flag_ptr = (&raw const *registry.custom_active_flag()) as usize as u32;
+        // The two-level custom-dimension gate: the profile-level flag, the active profile id, and
+        // the EGB environment of the most recently initialized `cEcoGame` (published by the shared
+        // instance gate below). Every gated site reads this one state through one predicate.
+        let gate = GateAddresses {
+            custom_active: (&raw const *registry.custom_active_flag()) as usize as u32,
+            environment: (&raw const scalars.environment_id) as usize as u32,
+            city_environment: (&raw const scalars.city_environment) as usize as u32,
+            city_environment_known: (&raw const scalars.city_environment_known) as usize as u32,
+        };
         // Instance gate: `cEcoGame::InitGame` may only take the custom dimensions when the
         // instance is the city game; `cEcoGame::Read` stores the EGB environment at
-        // `[this+0x3D4]` before InitGame, so the stub compares it with the active profile id.
-        let eco_environment_ptr = (&raw const scalars.environment_id) as usize as u32;
+        // `[this+0x3D4]` before InitGame, so the stub compares it with the active profile id and
+        // publishes it as the city context every process-wide site consults. The same gate calls
+        // `on_city_environment_published` so a city ⇄ region-map-view transition moves the
+        // environment-scoped data cells with it.
+        let context_callback = on_city_environment_published as *const () as usize as u32;
         let eco_stub = prepare_mid_stub(&mut page, eco_va, 12, |code| {
             emit_ecogame_grid_stub(
                 code,
                 scalars.eco_side_pair.as_ptr() as u32,
-                eco_flag_ptr,
-                eco_environment_ptr,
+                gate,
+                context_callback,
             );
         })?;
 
@@ -1482,8 +1652,8 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
             emit_ecogame_bounds_stub(
                 code,
                 scalars.play_area_bounds.as_ptr() as u32,
-                eco_flag_ptr,
-                eco_environment_ptr,
+                gate,
+                context_callback,
             );
         })?;
 
@@ -1497,13 +1667,60 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
             emit_f0_shift_stub(code, (&raw const scalars.f0_shift) as u32);
         })?;
 
-        let stamp_width_va = va(RegionSeam::StampWidth)?;
-        let stamp_width_stub = prepare_mid_stub(&mut page, stamp_width_va, 6, |code| {
-            emit_stamp_width_stub(
-                code,
-                (&raw const scalars.side_meters_f32_bits) as u32,
-                eco_flag_ptr,
-            );
+        let eco_pair_ptr = scalars.eco_side_pair.as_ptr() as u32;
+        let bounds_pair_va = va(RegionSeam::MapBoundsTerrainBoundsStage)?;
+        let bounds_pair_site = bounds_pair_va.wrapping_add(MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET);
+        let bounds_pair_stub = prepare_mid_stub(
+            &mut page,
+            bounds_pair_site,
+            MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
+            |code| {
+                emit_map_bounds_terrain_bounds_stub(code, eco_pair_ptr, gate);
+            },
+        )?;
+
+        let mip_pair_va = va(RegionSeam::MapBoundsTerrainMipStage)?;
+        let mip_pair_site = mip_pair_va.wrapping_add(MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET);
+        let mip_pair_stub = prepare_mid_stub(
+            &mut page,
+            mip_pair_site,
+            MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
+            |code| {
+                emit_map_bounds_terrain_mip_stub(code, eco_pair_ptr, gate);
+            },
+        )?;
+
+        // `cTerrainPage::StampTheMaps` write-back geometry. The three fixed-former constants are
+        // cell reads in retail (`2048.0f` page unit / align width and `1024.0f` half extent), so
+        // each site becomes a city-gated stub: custom profile → profile extent from the scalars,
+        // every other context → the exact relocated retail cell read. The write-back width site
+        // (`divss xmm0, [esp+50h]`) stays retail, which normalises the scaled page unit back to
+        // `side_meters` of covered world width.
+        let side_meters_ptr = (&raw const scalars.side_meters_f32_bits) as u32;
+        let half_extent_ptr = (&raw const scalars.half_extent_bits) as u32;
+        let stamp_page_unit_va = va(RegionSeam::StampPageUnit)?;
+        let page_unit_disp =
+            std::ptr::read_unaligned((stamp_page_unit_va.wrapping_add(4)) as *const u32);
+        let stamp_page_unit_stub = prepare_mid_stub(&mut page, stamp_page_unit_va, 8, |code| {
+            emit_stamp_page_unit_stub(code, side_meters_ptr, page_unit_disp, gate);
+        })?;
+        let stamp_half_va = va(RegionSeam::StampHalf)?;
+        let stamp_half_disp =
+            std::ptr::read_unaligned((stamp_half_va.wrapping_add(4)) as *const u32);
+        let stamp_half_stub = prepare_mid_stub(&mut page, stamp_half_va, 8, |code| {
+            emit_stamp_half_stub(code, half_extent_ptr, stamp_half_disp, gate);
+        })?;
+        let stamp_align_x_va = va(RegionSeam::StampAlignX)?;
+        let stamp_align_x_disp =
+            std::ptr::read_unaligned((stamp_align_x_va.wrapping_add(2)) as *const u32);
+        let stamp_align_x_stub = prepare_mid_stub(&mut page, stamp_align_x_va, 6, |code| {
+            emit_stamp_align_stub(code, side_meters_ptr, stamp_align_x_disp, gate);
+        })?;
+        let stamp_align_y_va = va(RegionSeam::StampAlignY)?;
+        let stamp_align_y_disp =
+            std::ptr::read_unaligned((stamp_align_y_va.wrapping_add(2)) as *const u32);
+        let stamp_align_y_stub = prepare_mid_stub(&mut page, stamp_align_y_va, 6, |code| {
+            emit_stamp_align_stub(code, side_meters_ptr, stamp_align_y_disp, gate);
         })?;
 
         let ps_cache_va = va(RegionSeam::CreatePixelShaderCache)?;
@@ -1517,14 +1734,14 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
                 ps_stub_va as u32,
                 orig_create_ps_va,
                 select_pixel_shader_bytecode as *const () as usize as u32,
-                eco_flag_ptr,
+                gate,
             );
         })?;
 
         // `engine-hook-probe` only: entry observers for `cEcoGame::Read` and the per-map
         // serialized-cell-count check, plus one marker stub per conditional `Read` failure branch.
         // Their trampolines/stubs live in the same sealed W^X page and are never part of the
-        // counted bootstrap batch, so the release surface and its 20-patch guard are unchanged.
+        // counted bootstrap batch, so the release surface and its 22-patch guard are unchanged.
         #[cfg(feature = "engine-hook-probe")]
         let probe_patches = {
             use crate::region_engine::bounds_probe;
@@ -1767,27 +1984,6 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         apply_hook(
             &mut installed,
             patch_imm32(
-                va(RegionSeam::StampHalf)? + 4,
-                (&raw const scalars.half_extent_bits) as u32,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            patch_imm32(
-                va(RegionSeam::ControlExtentX)? + 2,
-                (&raw const scalars.side_meters_f32_bits) as u32,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            patch_imm32(
-                va(RegionSeam::ControlExtentY)? + 2,
-                (&raw const scalars.side_meters_f32_bits) as u32,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            patch_imm32(
                 va(RegionSeam::FlatteningSlot730)? + 1,
                 scalars.flattening_slot_730_bits.as_ptr() as u32,
             ),
@@ -1806,7 +2002,35 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         apply_hook(&mut installed, write_detour_jump(f0_va, 7, f0_stub))?;
         apply_hook(
             &mut installed,
-            write_detour_jump(stamp_width_va, 6, stamp_width_stub),
+            write_detour_jump(
+                bounds_pair_site,
+                MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
+                bounds_pair_stub,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
+                mip_pair_site,
+                MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
+                mip_pair_stub,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(stamp_page_unit_va, 8, stamp_page_unit_stub),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(stamp_half_va, 8, stamp_half_stub),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(stamp_align_x_va, 6, stamp_align_x_stub),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(stamp_align_y_va, 6, stamp_align_y_stub),
         )?;
         apply_hook(&mut installed, write_detour_jump(ps_cache_va, 5, ps_stub))?;
 

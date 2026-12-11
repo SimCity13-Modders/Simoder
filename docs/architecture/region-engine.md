@@ -21,6 +21,12 @@ mod concerns (`Simoder-OpenSCP`, `Simoder-Mod-Examples`).
 - Every mutation re-derives the lock-free `ActiveRegionScalars` and `custom_active` flag from the
   stored state (`refresh_active`), so the x86 fast-path flag can never disagree with the active
   profile after a replace, prune, or unregister.
+- Every custom-dimension decision goes through one predicate,
+  `RegionEnvironmentRegistry::is_city_custom_active`: a non-vanilla profile is active **and** its
+  `environment_id` equals the EGB environment of the most recently initialized `cEcoGame`
+  instance (`ActiveRegionScalars::city_environment`, published through the
+  `cEcoGame::InitGame` instance gate). The region map view therefore keeps the retail terrain
+  constants; see [Two-level custom-dimension gate](#two-level-custom-dimension-gate).
 - `replace_owner_profiles(owner, entries)` validates the whole post-replacement set under one
   lock before mutating, prunes the profiles a new generation no longer registers, collapses
   duplicate `environment_id` entries to the last value, and restores vanilla scalars when the
@@ -361,16 +367,23 @@ jumps written (`with_slot_protection` + `PageProtectGuard`).
 | detour | `EcoGameBounds` | `cEcoGame` `PlayArea` mirror feeding the derived `PlayCell` fields |
 | detour | `TerrainPhysicsFace` | Bullet `physicsFace` push |
 | detour | `BuildMapBlockingF0Reader` | `f0` stride `shl ecx, 8..12` |
-| detour | `StampWidth` | `StampTheMaps` `divss` width |
+| detour | `MapBoundsTerrainBoundsStage` | terrain bounds-stage `mMapBounds` `[128,128]` pair → profile `(eco_side, eco_side)` |
+| detour | `MapBoundsTerrainMipStage` | terrain mip-size `mMapBounds` pair → profile `(eco_side, eco_side)` terrain map dimensions |
+| detour | `StampPageUnit` | `StampTheMaps` page unit `mulss xmm2, [0xD23738]` → profile `side_meters` |
+| detour | `StampHalf` | `StampTheMaps` half extent `movss xmm7, [0xD037FC]` → profile `side_meters / 2` |
+| detour | `StampAlignX` / `StampAlignY` | `StampTheMaps` `GetOrthoOffset` width arguments → profile `side_meters` |
 | detour | `CreatePixelShaderCache` | `copyControlMapToHeightMap` `ps_3_0` substitution |
-| `imm32` | `StampHalf`, `ControlExtentX`, `ControlExtentY` | `stampHalf` / `controlExtent` operands |
+| data cell | `ControlExtentCell` (`0x00D23738`) | environment-scoped `2048.0f` → `side_meters` (ortho extents, terrain-page unit) |
+| data cell | `StampHalfCell` (`0x00D037FC`) | environment-scoped `1024.0f` → `side_meters / 2` (half extent) |
 | `imm32` | `FlatteningSlot730` | `[1.0, 0.0, 1/side, 0.5]` shader constant |
 | `imm32` | `CameraConstrainTarget` | `cCameraControllerGlide` constraint (`CAMERA_CONSTRAIN_SCALE`) |
 
 `hooks::install_region_engine_hooks` counts the patches it actually writes, so the loader report
-in `win32_loader` cannot drift from the installed set. Installation is not transactional: a
-mid-sequence failure keeps the already-written patches and a later attempt in the same process
-fails closed with the partial count instead of rebuilding trampolines from redirected `.text`.
+in `win32_loader` cannot drift from the installed set. The batch is **24** patches: nine detours,
+eleven mid-function stubs, two `imm32` operands and two environment-scoped data cells. Installation
+is not transactional: a mid-sequence failure keeps the already-written patches and a later attempt
+in the same process fails closed with the partial count instead of rebuilding trampolines from
+redirected `.text`.
 
 The `.text` writes are not atomic. The installer runs lazily from `Direct3DCreate9` /
 `Direct3DCreate9Ex` on a live game thread, so the effective precondition is that the game has not
@@ -381,8 +394,8 @@ the runtime-validation stage.
 `select_pixel_shader_bytecode` never dereferences the game-owned shader name: it reads exactly
 `COPY_CONTROL_MAP_SHADER_NAME.len()` bytes through `win32_hook_util::read_bytes_exact` (address
 floor plus `ReadProcessMemory`), and keeps the original bytecode for any unreadable or
-non-matching name. The `CreatePixelShaderCache` stub preserves `EFLAGS`, `ECX` and `EDX` across
-the flag test and the selector call, and restores `ESP` on both branches.
+non-matching name. The `CreatePixelShaderCache` stub preserves `EFLAGS`, `EAX`, `ECX` and `EDX`
+across the gate and the selector call, and restores `ESP` on both branches.
 
 ### `PlayArea` and the derived play cell
 
@@ -432,6 +445,110 @@ model-world readouts themselves — the `16 m` `mPlayCell` and `320 m` model-wor
 city should show instead of `4 m`/`80 m`. Loadability is what the runtime pass proves; those two
 numbers still need a live read.
 
+#### Two-level custom-dimension gate
+
+The process-wide terrain sites have no `cEcoGame` instance, so they cannot repeat the instance
+comparison above. They consult the **same decision** instead: one predicate,
+`RegionEnvironmentRegistry::is_city_custom_active`, implemented once in
+`region_engine/profile.rs`. It is true only when both levels hold:
+
+1. a non-vanilla `CityDimensionProfile` is selected (`is_custom_active`), and
+2. the profile's `environment_id` equals `ActiveRegionScalars::city_environment` — the EGB
+   environment of the most recently initialized `cEcoGame` instance — with the profile id's high
+   half zero (`u32` EGB field) and `city_environment_known` set (no `InitGame` yet fails closed).
+
+The shared `cEcoGame::InitGame` instance gate is the single writer of that context: on **every**
+`InitGame` it stores `[esi+0x3D4]` into `city_environment`, sets `city_environment_known`, and then
+calls `on_city_environment_published` so the environment-scoped data cells follow the same
+transition. `cEcoGame::Read` stores the loaded state's EGB environment in that field
+(`0x005EDA99`..`0x005EDAA8`) and then calls `InitGame` (`0x005EDB32`), so the city instance publishes
+the city environment (`0xE11F2425`, measured) and the region game publishes its own authored
+environment (`0x6BEC5DFF`, measured). The emitted stub gate compares exactly these four words, which
+makes it the machine-code copy of the same predicate; the two setter detours and the registry's
+data sink call the Rust predicate directly. The region map view, which runs the same terrain
+stages, therefore reads the retail `1024.0` flat/max scale, the retail `1 / (1 << mip)` stamp width,
+the retail `[128,128]` terrain `MapBounds` pairs, the retail `copyControlMapToHeightMap` bytecode and
+the restored retail dimension cells.
+
+| Gate shape | Sites | Region map view |
+| --- | --- | --- |
+| per-instance (`cEcoGame` environment) | `EcoGameGrid`, `EcoGameBounds` | keeps retail `128×128` / `±1024` |
+| process-wide, city-guarded | `TerrainScaleSetter`, `TerrainMaxScaleSetter`, `StampPageUnit`, `StampHalf`, `StampAlignX`, `StampAlignY`, `CreatePixelShaderCache`, `MapBoundsTerrainBoundsStage`, `MapBoundsTerrainMipStage`, `ControlExtentCell`, `StampHalfCell` | reads retail values |
+| process-wide scalar value (no city guard) | `TerrainPhysicsFace`, `BuildMapBlockingF0Reader`, `FlatteningSlot730`, `CameraConstrainTarget` | still reads the city-scaled scalar word |
+
+The four remaining ungated sites are deliberately process-wide: the physics face (`side / 4`), the
+F0 stride and the flattening/camera shader slots are scalar values the loaded city's GPU and physics
+pipeline consume, and the region map view was measured to keep working with them (see
+[Runtime validation](#runtime-validation-4-km-8-km-32-km)). They are the last process-wide residuals;
+a runtime region-view pass still has to prove no visible regression.
+
+The added compare instructions and the data context callback grew the reviewed stub byte images;
+every size is pinned by the byte-image tests in `tests/region_engine.rs`: `EcoGameGrid` 100 bytes,
+`EcoGameBounds` 159, `StampPageUnit` 66, `StampHalf` 66, `StampAlignX`/`StampAlignY` 62,
+`MapBoundsTerrainBoundsStage` 73, `MapBoundsTerrainMipStage` 75, `CreatePixelShaderCache` 74. Both
+branches of every stub still pop the gate's `EAX`/`EFLAGS` (and the callback pops its own saved
+`EAX`/`ECX`/`EDX`/`EFLAGS`) and replay the stolen retail bytes exactly when either level is false.
+What stays unverifiable offline is ordering: the gate assumes the city's
+`cEcoGame::Read`/`InitGame` runs before the terrain stages that consume it, which the runtime cold
+start in the frame-contract plan has to measure.
+
+#### Environment-scoped dimension cells and the frame write-back
+
+The remaining frame defects are not code branches with a dimension operand: two retail **data
+cells** define the world extent every terrain path reads, and the `cTerrainPage::StampTheMaps`
+write-back derives its geometry from them.
+
+| Value | Cell | Readers used by the frame path | Custom value |
+| --- | --- | --- | --- |
+| control-map extent / page unit / align width | `0x00D23738` (`2048.0f`) | `0x006824E3` / `0x00682501` ortho extents; `0x00C0A64E` page unit; `0x00C0A7DF` / `0x00C0A814` `GetOrthoOffset` widths | `side_meters` |
+| half extent | `0x00D037FC` (`1024.0f`) | `0x00C0A68A` `mPosInRegion - half` lower-left; terrain-page base offset | `side_meters / 2` |
+
+`region_engine/environment_cells.rs` owns the decision as a pure state machine:
+`EnvironmentDataPatch::install` verifies the live pair against `2048.0f` / `1024.0f` and fails
+closed on any mismatch (the installer reads the two cells through `ReadProcessMemory` before the
+first `.text` byte, so a moved cell installs nothing at all), and `EnvironmentDataPatch::sync` writes
+the pair only on a real context transition. A duplicate request is a no-op, which matters because
+both the registry's data sink and the `cEcoGame::InitGame` context callback request the sync; a
+region-map or vanilla context writes the verified retail pair back, so a custom city's extents can
+never leak into a later vanilla session. `region_engine/hooks.rs` is the single caller that writes
+the cells (through the shared page-protection owner) and refuses a second install.
+
+The write-back geometry itself is gated at its three fixed-former sites, all verified byte-for-byte
+against the live `10.3.6.0` image: `StampPageUnit` (`0x00C0A64E`, `f3 0f 59 15 38 37 d2 00`) scales
+the page unit by the profile `side_meters`, `StampHalf` (`0x00C0A68A`,
+`f3 0f 10 3d fc 37 d0 00`) moves the lower-left corner to `mPosInRegion - side / 2`, and
+`StampAlignX`/`StampAlignY` (`0x00C0A7DF` / `0x00C0A814`, `d9 05 38 37 d2 00`) pass `side_meters` to
+the two `GetOrthoOffset` calls. The retail `divss xmm0, [esp+50h]` stays untouched: it normalises the
+write-back to `1 / (1 << mip)`, so the covered world width is `side_meters * (1 << mip) / (1 << mip)`
+= `side_meters` instead of the fixed `2048 m` centre. The previous build overrode that divisor with
+`divss xmm0, side_meters`, which is why `StampWidth` is now a verified-but-unpatched anchor rather
+than an installed patch.
+
+The cells and the write-back are checked by `tests/region_engine.rs`:
+`environment_data_cells_fail_closed_and_track_the_city_context` covers the mismatched-anchor refusal,
+the single write per transition, the duplicate-apply no-op and the retail restore;
+`profile_mutations_republish_the_environment_cell_targets` covers the registry sink and the
+region-map/pre-`InitGame` retail context; `stamp_write_back_seams_and_cells_match_the_checked_in_live_image_slice`
+pins every authored RVA, prefix and emitted vanilla replay to
+[`tests/fixtures/simcity-10.3.6.0-probe-slices.txt`](../../crates/simoder-d3d9/tests/fixtures/simcity-10.3.6.0-probe-slices.txt).
+
+What still remains after this increment:
+
+- **`[0x00D229EC] = -1024.0f`** is *not* read by `StampTheMaps`. The only live-image reference is a
+  separate terrain-page vertex builder (`0x00C0BCF1`/`0x00C0BCF9`/`0x00C0BD01` loads
+  `-1024.0f`/`1024.0f`/`2048.0f` together); it is not part of this patch set and its world-space
+  vertex quad is a residual frame question. The `-1024` written back by `StampTheMaps` is the
+  `[0x00D037FC]` half, which is covered.
+- **The seven `cTerrainPage::StampTheMaps` call sites / winding** are not re-measured live: the
+  covered world width and half extent are derived from the verified geometry, not observed in a
+  rendered frame.
+- **Compiled RenderScript resources** (`0x0469A3F7` groups) still carry retail `controlMap*`
+  dimensions; the runtime `copyControlMapToHeightMap` substitution is the only resource-side fix.
+- **The region map view while a custom city is active** must be exercised live, in particular the
+  four ungated scalar sites and the twenty-odd terrain-page readers of the patched data cells.
+- **Physics/collision read-back** (`UpdatePhysicsMap`) has not been re-measured against the widened
+  data cells.
+
 ### `PlayCell`, `mMapBounds`, and the EcoMap expected size
 
 The play-cell derivation inside `cEcoGame::InitGame` consumes the **stored pair** at
@@ -450,13 +567,26 @@ compares the stream count against `[map+8] * [map+0Ch]` on the primary `cEcoGame
 (flag 0; the retry path at `0x005EDD18` passes flag 1 and skips it), so for a custom profile the
 expected size is the patched `eco_side²` and the check agrees with the authored `512²` maps rather
 than being a second 2048-derived input. The `MapBounds` property (`0x0D4AE7FE = [128,128]`) is
-still read directly by terrain-side code (`0x005FAFC7`, `0x006F179D`); whether those sites run
-before a city load completes is an open runtime question.
+still read directly by two terrain-side readers, `0x005FAFC7` (inside the terrain bounds stage at
+`0x005FAD20`) and `0x006F179D` (the mip-size stage that derives the terrain map dimensions). Both
+seams resolve the property-id read and patch the following pair copy with a mid-function stub
+gated by the two-level [custom-dimension gate](#two-level-custom-dimension-gate), so a custom
+**city** builds its terrain bounds and terrain map dimensions from
+`CityDimensionProfile::eco_side` instead of the shared script property; the vanilla `2048 m`
+fast-path and the region map view both replay the retail `[128,128]` copy byte-for-byte. Whether
+those stages run before the city load publishes its context remains the runtime question described
+above.
+
+The frame-contract analysis also listed `BuildMapBlockingGeometry` as a `MapBounds` reader. That
+candidate is **not** a script-property reader in this build: the `0x0D4AE7FE` dword occurs exactly
+twice in the live `10.3.6.0` image, at the two readers above, and the function containing the
+already-patched `f0` stride seam (`0x007E_FDD0`..`0x007E_FF53`) obtains its map from its receiver's
+map table instead of the property. No third seam is installed for it.
 
 ## Dev-only runtime probe (`engine-hook-probe`)
 
 A probe build (`--features engine-hook-probe`, off in every release profile) installs, beside the
-20 bootstrap patches, one `cEcoGame::Read` entry/exit observer, one observer on the per-EcoMap
+24 bootstrap patches, one `cEcoGame::Read` entry/exit observer, one observer on the per-EcoMap
 count check (`0x00618030`), an observer on the big-endian stream reader (`0x008F15A0`) filtered to
 the count check's read, 16 conditional-branch markers covering every failure branch in
 `cEcoGame::Read`, and five downstream load-stage observers: `SC::cGameAppMode::SendRegionLoadResult`
@@ -554,22 +684,67 @@ Consequences, all now evidenced rather than assumed:
 4. `add esp,14h` after the call is the caller's own stack cleanup for its pending pushes; the
    wrapper itself ends with a plain `ret`, so the stub's stack shape is unchanged.
 
+### Compiled surface resources (`0x0469A3F7` binary lane)
+
+The `CreatePixelShaderCache` substitution above only covers the one `ps_3_0` program the region
+engine intercepts. The **compiled** `0x0469A3F7` resources stay retail-sized in stock SimCity:
+the compiled runtime RenderScript `0x40212005`, compiled authored RenderScript `0x40212015`, and
+the compiled D3D9 pixel cache `0x40212004` (each in four quality instances `0..=3`). With those
+payloads unpatched, `controlMap*` keeps its retail side, so `UpdatePhysicsMap` divides
+`controlMap / physicsFace` to a stride of `1` instead of `2` and road footprints stair-step every
+`16 m`. This is a resource-space gap, not a `.text` seam, so it is implemented in
+`crates/simoder-d3d9/src/resource_bridge/surface_targets.rs` rather than as a new seam.
+
+A Schema 3 `simoder.raw-resources` mod may deliver the **retail** compiled payload for one of the
+twelve accepted identities (`TYPE 0x0469A3F7`; groups `0x40212004`, `0x40212005`, `0x40212015`;
+instances `0..=3`). `build_in_memory_dbpf_bytes_for_profile` copies every payload verbatim without
+an active custom profile and, with one, routes those identities through the digest-pinned lane:
+
+- Each identity pins the retail SHA-256 revisions upstream verified
+  (`Simoder-OpenSCP/crates/sc-map/src/runtime_targets.rs`, local commit `ee140d46`); an unlisted
+  digest is rejected, so an unknown game build fails closed before a byte is transformed.
+- The RenderScript transform rewrites the seventeen named render targets to the profile sides,
+  sets control-map mips to `control / 2..32`, switches sampler `s14` in
+  `bindCurrentHeightMapAsTarget` from `D3DTEXF_LINEAR` to `D3DTEXF_POINT`, and validates the
+  `UpdatePhysicsMap` stride against `profile.physics_face()`.
+- The pixel-cache transform replaces the 740-byte `copyControlMapToHeightMap` slot with the 4-tap
+  `float32` body (preserving the retail `CTAB`), rewrites `controlDecalPS` to `1 / side_meters` and
+  `side_meters / 2`, and rewrites the twelve lot/overlay UV constants. The verified counts are
+  exactly one decal and twelve UV sites; anything else is rejected.
+
+The lane keeps `resource_bridge` as the single owner of resource substitution: it produces bytes
+for the existing in-memory DBPF mount and adds no second registry or bridge. Retail `2048 m` mounts
+remain byte-identical to the declared payloads. Offline proof lives in
+`crates/simoder-d3d9/tests/surface_targets.rs`; live validation of a substituted compiled family in
+a custom city is tracked in `.analysis/` and has not been performed yet.
+
 ### Verification provenance
 
 The retail executable is **packed on disk**: its `.text` has an entropy of `8.0` and none of the
-26 declared prefixes appear in the file bytes, which is why `config.rs` pins a separate
+31 declared instruction prefixes appear in the file bytes, which is why `config.rs` pins a separate
 `SUPPORTED_GAME_TEXT_SHA256` and `snapshot_loaded_module` reads live memory. Instruction-level
 verification therefore uses the exported live code image produced in the `#31` qualification
 (`simoder_export_game_code` artifact
 `dc6b7f2ff7325ad131f8206cc235024ad88351a899c0913cc2fe16654c6493a1`, live `.text` at RVA
 `0x1000`, size `0x8EC200`) disassembled with MSVC `dumpbin /disasm`.
 
-That pass confirmed 24 of 26 declared prefixes byte-for-byte and corrected two that were wrong:
+That pass confirmed 24 of the then-26 declared prefixes byte-for-byte and corrected two that were wrong:
 `ZoningGridPolyQuery` (`0x0046_0C10`) and `ZoningGridAddOrUpdateParcel` (`0x0046_1650`) open with
 `push ebp; mov ebp, esp; and esp, -16`, not `sub esp, imm8`. Because `resolve_retail` fails closed
 on any mismatch, the previous prefixes made the whole bootstrap installation abort.
 
-### Verified but not patched (6 of 26 seams)
+The five write-back/data seams added later were verified against the decrypted live image
+`.analysis/city-load-102/live-image2.bin` (SHA-256
+`f48672523a467f63eb0057163a6baced00a03347cda544ff010fe5cd1923c365`, file offset = `va - 0x400000`,
+image base `0x400000`): `StampPageUnit` `0x00C0A64E`, `StampAlignX` `0x00C0A7DF`, `StampAlignY`
+`0x00C0A814` are unpatched retail instructions in that image; `StampHalf` `0x00C0A68A` is the stock
+window recorded against the live unpatched process in `.analysis/issue31/STATUS.md` (the checked-in
+image carries the previous engine's `imm32` redirect); `ControlExtentCell` `0x00D23738` =
+`00 00 00 45` (`2048.0f`) and `StampHalfCell` `0x00D037FC` = `00 00 80 44` (`1024.0f`) are the
+unpatched live data words. All are pinned in
+[`tests/fixtures/simcity-10.3.6.0-probe-slices.txt`](../../crates/simoder-d3d9/tests/fixtures/simcity-10.3.6.0-probe-slices.txt).
+
+### Verified but not patched (9 of 33 seams)
 
 These seams are resolved and prefix-checked only. They leave the corresponding retail behaviour
 untouched and must not be reported as installed.
@@ -582,6 +757,8 @@ untouched and must not be reported as installed.
 | `CollisionAddTerrain` | Bullet `AddTerrain` call site in `cGraphicsGame::StartGame` |
 | `ZoningGameInitCall` | `cZoningGame::Init` → `cZoningGrid::Init` call site (verification anchor) |
 | `CombineEcomapsForActiveLayer` | slot `663` / textures `0..4` combination |
+| `ControlExtentX` / `ControlExtentY` | the two `fld [0xD23738]` ortho readers; covered environment-scoped by `ControlExtentCell` (a code override would be a second owner and would leak the custom value into the region map view) |
+| `StampWidth` | the retail `divss xmm0, [esp+50h]` normalises the write-back to `1 / (1 << mip)`; with `StampPageUnit` scaled to `side_meters` the covered world width is already `side_meters`, so overriding the divisor over-scaled the stamp |
 
 Slot `658` was listed in issue #32 item 4 as a site to "swap". It is a **verification anchor rather
 than a missing patch**: its retail operand is not a dimension constant, and the payload it receives
@@ -604,7 +781,7 @@ external `(side_meters / 256 - 1)²` chunk buffer (`15×15` … `127×127 = 16 1
 for a custom profile and deterministically releases it, with oversized world-space AABB queries
 clamped by `ExternalZoningGrid::query_rect_indices` instead of indexing outside the grid.
 
-Dispatched: the five inner consumers are detours in the bootstrap batch (`PATCHED_SEAMS`, 20
+Dispatched: the five inner consumers are detours in the bootstrap batch (`PATCHED_SEAMS`, 22
 patches). With no external buffer — every vanilla `2048 m` city — they forward the exact `thiscall`
 to the retail trampolines, so the stock inline `7 × 7` chunk array at `[cZoningGrid + 0x00]` keeps
 its fast path. The array base is `0x00`, not `0x14`: `49 × 36 = 1764 = 0x6E4` and the constructor
@@ -639,7 +816,7 @@ Consumers that dispatch to the external buffer:
 
 ### Runtime validation (4 km, 8 km, 32 km)
 
-Measured live on retail `10.3.6.0` with the 20-patch build (`ZONING_GRID_INNER_DISPATCH = true`,
+Measured live on retail `10.3.6.0` with the then-current 22-patch build (the release path now installs 24) (`ZONING_GRID_INNER_DISPATCH = true`,
 per-instance environment gate active) and the dev-only
 [`zoning-grid-probe`](#temporary-zoning-grid-call-counters-zoning-grid-probe) counters:
 
@@ -736,7 +913,13 @@ resolution, RenderScript/`ps_3_0` validation, and byte-exact stub emission (incl
 `CreatePixelShaderCache` register preservation and the `EcoGameBounds` profile-derived
 `PlayArea` box, its exact reviewed stub byte image with per-branch stack balance, its
 custom-active guard, its scalar recomputation on activation/clearing, and its byte-identical
-retail vanilla replay). `crates/simoder-d3d9/src/region_engine/save_environments`
+retail vanilla replay). `crates/simoder-d3d9/tests/surface_targets.rs` covers the compiled
+`0x0469A3F7` surface lane: the twelve-identity table and its pinned retail digests, rejection of an
+unpinned payload, byte-exact RenderScript dimension/sampler rewriting for `4 km`, `8 km`, and
+`32 km`, `UpdatePhysicsMap` stride divisibility, and the byte-exact pixel-cache slot, decal, and
+twelve UV substitutions together with their fail-closed count checks. Its `resource_bridge`
+unit tests keep the vanilla mount byte-identical and the mount fingerprint sensitive to every
+substituted dimension. `crates/simoder-d3d9/src/region_engine/save_environments`
 unit tests cover the observation-first scope order, the city-scoped and region-wide scans, and the
 rule that only one unanimous environment is adopted. The `region_slots` and
 `region_slot_assignment` unit tests cover the reserved predicate over `1026..=1041`, a preferred slot

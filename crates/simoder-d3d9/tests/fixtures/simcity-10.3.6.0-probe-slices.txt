@@ -17,6 +17,17 @@
 #
 # entry <name> va=<hex> bytes=<hex>
 # branch <id> va=<hex> target=<hex> bytes=<6-byte 0F 8x rel32>
+#
+# Region-engine write-back additions (verified 2026-12-11):
+# - `stamppageunit`, `stampalignx`, `stampaligny`: unpatched `cTerrainPage::StampTheMaps`
+#   instructions in the same live image (the previous 22-patch engine did not touch them).
+# - `stamphalf`: the live image was captured with the previous engine's `imm32` redirect installed
+#   at `0x00C0A68A+4`, so the fixture bytes are the retail stock window recorded against the live
+#   unpatched process in `.analysis/issue31/STATUS.md` (`0xC03D3A` 10.1 equivalent,
+#   `f30f103dfc37d000`), reconstructed with the retail `[0x00D037FC]` disp32.
+# - `controlextentcell` / `stamphalfcell`: the two environment-scoped data cells. Their `bytes`
+#   window is the little-endian `f32` value in live memory (`2048.0f` / `1024.0f`); the installer
+#   reads and verifies it before any write.
 entry read va=0x005ED820 bytes=81EC8C0300005556578BF1E8
 entry mapcheck va=0x00618030 bytes=5355578B7C24106A008D4424145057
 entry sendresult va=0x00631F80 bytes=8B44240485C0751DE8533CDDFF8B106A00681D
@@ -26,6 +37,14 @@ entry terrainstage va=0x005FAD20 bytes=83EC685355568BE957896C242CE83EAFE0FF85
 entry terrainmap va=0x006EF430 bytes=6AFF68F8CFC40064A100000000506489250000
 entry readbe32 va=0x008F15A0 bytes=8B4C24048B018B5030568B74240C6A0456FFD2
 entry initgame va=0x005E8EF0 bytes=8B44240C8B54240481ECD40000005356578BF1
+entry mapboundsterrainbounds va=0x005FAFC7 bytes=FEE74A0D50E89F68E3FF83C41084C07462837C2438027C5B8B44243C8B1089954C010000
+entry mapboundsterrainmip va=0x006F179D bytes=FEE74A0DFFD050E8C700D4FF83C41084C0741A837C2448027C138B44244C8B088B5004894C242C8954241C
+entry stamppageunit va=0x00C0A64E bytes=F30F59153837D200
+entry stamphalf va=0x00C0A68A bytes=F30F103DFC37D000
+entry stampalignx va=0x00C0A7DF bytes=D9053837D200
+entry stampaligny va=0x00C0A814 bytes=D9053837D200
+entry controlextentcell va=0x00D23738 bytes=00000045
+entry stamphalfcell va=0x00D037FC bytes=00008044
 branch id=1 va=0x005EDB39 target=0x005EE456 bytes=0F8417090000
 branch id=2 va=0x005EDBDB target=0x005EE456 bytes=0F8775080000
 branch id=3 va=0x005EDD68 target=0x005EE456 bytes=0F87E8060000

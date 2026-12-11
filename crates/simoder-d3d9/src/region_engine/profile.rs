@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
+use super::environment_cells::{CellWords, desired_cells};
+
 pub use simoder_formats::region_profile::{
     CityDimensionProfile, MAX_CUSTOM_CITY_SIDE_METERS, RegionProfileError,
     VANILLA_CITY_SIDE_METERS, ZONING_CHUNK_WIDTH_METERS,
@@ -91,6 +93,20 @@ pub struct ActiveRegionScalars {
     /// half is compared to zero in the stub because the EGB field is only 32 bits, so an id that
     /// does not fit a `u32` fails closed to the vanilla path.
     pub environment_id: AtomicU64,
+    /// EGB environment of the most recently initialized `cEcoGame` instance (`[cEcoGame+0x3D4]`).
+    ///
+    /// The shared instance gate writes this field on **every** `cEcoGame::InitGame` (city and
+    /// region game alike), which is what makes the city context observable to the process-wide
+    /// terrain sites: they have no `cEcoGame` instance to read. The city instance publishes the
+    /// profile's city environment and the region game publishes its own authored environment, so
+    /// comparing this value with [`Self::environment_id`] is the second level of the two-level
+    /// custom-dimension gate described on [`RegionEnvironmentRegistry::is_city_custom_active`].
+    pub city_environment: AtomicU32,
+    /// Whether [`Self::city_environment`] was published by at least one `cEcoGame::InitGame`.
+    ///
+    /// Guards the two-level gate against a profile whose `environment_id` is `0`: before any
+    /// `cEcoGame` initialized, `city_environment` is `0` too, and that must not count as a match.
+    pub city_environment_known: AtomicBool,
 }
 
 impl ActiveRegionScalars {
@@ -117,6 +133,8 @@ impl ActiveRegionScalars {
                 AtomicU32::new(PLAY_AREA_HALF_EXTENT.to_bits()),
             ],
             environment_id: AtomicU64::new(0),
+            city_environment: AtomicU32::new(0),
+            city_environment_known: AtomicBool::new(false),
         }
     }
 
@@ -176,10 +194,17 @@ pub struct OwnerProfileSnapshot {
 ///
 /// Tracks whether a non-vanilla profile is currently active in an [`AtomicBool`] so
 /// vanilla `2048 m` hook fast-paths avoid taking the mutex.
+///
+/// Every registry mutation re-derives the lock-free scalars and then asks the installed
+/// environment-data sink to re-evaluate the [`super::environment_cells::EnvironmentDataPatch`] (see
+/// [`Self::set_data_sync_sink`]). The sink is a plain function pointer so this module stays
+/// `#![forbid(unsafe_code)]` and the native cell writer is owned by `region_engine::hooks`.
 pub struct RegionEnvironmentRegistry {
     custom_active: AtomicBool,
     scalars: ActiveRegionScalars,
     state: Mutex<RegistryState>,
+    /// Native environment-data sync hook, installed once by `region_engine::hooks`.
+    data_sync_sink: Mutex<Option<fn(&RegionEnvironmentRegistry)>>,
 }
 
 impl Default for RegionEnvironmentRegistry {
@@ -198,7 +223,29 @@ impl RegionEnvironmentRegistry {
                 profiles: BTreeMap::new(),
                 active_env: None,
             }),
+            data_sync_sink: Mutex::new(None),
         }
+    }
+
+    /// Install the native environment-data sink (called once by the region-engine installer).
+    ///
+    /// The sink receives this registry after every active-state refresh, so an activated,
+    /// replaced or cleared profile moves the environment-scoped data cells with the same decision
+    /// the emitted x86 gate uses. A `None`-like absence (before installation) is a no-op.
+    pub fn set_data_sync_sink(&self, sink: fn(&RegionEnvironmentRegistry)) {
+        *self.data_sync_sink.lock() = Some(sink);
+    }
+
+    /// The two environment-scoped retail cell words for the current city context.
+    ///
+    /// Lock-free: it reads the same atomics the x86 gate reads, so the native sink may call it from
+    /// `cEcoGame::InitGame` without taking the registry state lock.
+    pub fn environment_cell_target(&self) -> CellWords {
+        desired_cells(
+            self.is_city_custom_active(),
+            self.scalars.side_meters_f32_bits.load(Ordering::Acquire),
+            self.scalars.half_extent_bits.load(Ordering::Acquire),
+        )
     }
 
     /// Borrow the lock-free [`ActiveRegionScalars`] block read by x86 detours.
@@ -217,6 +264,67 @@ impl RegionEnvironmentRegistry {
     #[inline]
     pub fn is_custom_active(&self) -> bool {
         self.custom_active.load(Ordering::Acquire)
+    }
+
+    /// The single two-level custom-dimension decision every gated site consults.
+    ///
+    /// A custom `CityDimensionProfile` may only scale the **city** it was authored for. The first
+    /// level is [`Self::is_custom_active`] (a non-vanilla profile is selected); the second is the
+    /// `cEcoGame` context: the profile's `environment_id` must equal the EGB environment of the
+    /// most recently initialized `cEcoGame` instance ([`ActiveRegionScalars::city_environment`]).
+    ///
+    /// `cEcoGame::Read` stores the loaded state's EGB environment in `[cEcoGame+0x3D4]` and then
+    /// calls `cEcoGame::InitGame`, which the shared instance gate observes: the city instance
+    /// publishes the city environment (`0xE11F2425` for the measured custom city) and the region
+    /// game publishes its own authored environment (`0x6BEC5DFF`, measured). Consequently a custom
+    /// profile is active for the city and inactive for the region map view, whose terrain paths
+    /// run through the same process-wide sites without ever seeing a `cEcoGame` instance.
+    ///
+    /// The high half of the profile id must be zero because the EGB field is `u32`, and a profile
+    /// whose id is `0` never matches before the first `InitGame` publishes a real environment
+    /// ([`ActiveRegionScalars::city_environment_known`]). This is the exact decision the emitted
+    /// x86 gate in [`super::stubs`] reproduces, so no site carries its own variant.
+    #[inline]
+    pub fn is_city_custom_active(&self) -> bool {
+        if !self.is_custom_active() {
+            return false;
+        }
+        if !self.scalars.city_environment_known.load(Ordering::Acquire) {
+            return false;
+        }
+        let environment_id = self.scalars.environment_id.load(Ordering::Acquire);
+        u32::try_from(environment_id)
+            .is_ok_and(|id| self.scalars.city_environment.load(Ordering::Acquire) == id)
+    }
+
+    /// The active custom profile, but only while [`Self::is_city_custom_active`] holds.
+    ///
+    /// Native sites that substitute a dimension value (the two terrain setter detours) use this
+    /// accessor instead of [`Self::active_profile`], so they fall back to the retail argument in
+    /// the region map view and every other non-city context.
+    pub fn active_city_profile(&self) -> Option<CityDimensionProfile> {
+        if !self.is_city_custom_active() {
+            return None;
+        }
+        self.active_profile()
+    }
+
+    /// `flatScale` value the `TerrainScaleSetter` detour forwards to the retail setter.
+    ///
+    /// The profile half extent applies only when the two-level gate holds; every other context
+    /// (no profile, vanilla profile, region map view) forwards the retail argument unchanged so
+    /// the retail terrain scale is what the game already asked for.
+    pub fn terrain_scale_override(&self, retail: f32) -> f32 {
+        self.active_city_profile()
+            .map_or(retail, |profile| profile.half_extent_meters())
+    }
+
+    /// `maxScale` value the `TerrainMaxScaleSetter` detour forwards to the retail setter.
+    ///
+    /// Mirrors [`Self::terrain_scale_override`] with the profile's full side length.
+    pub fn terrain_max_scale_override(&self, retail: f32) -> f32 {
+        self.active_city_profile()
+            .map_or(retail, |profile| profile.side_meters() as f32)
     }
 
     /// Currently selected `environment_id` (`None` when no environment is activated).
@@ -257,6 +365,14 @@ impl RegionEnvironmentRegistry {
         self.scalars
             .environment_id
             .store(state.active_env.unwrap_or(0), Ordering::Release);
+        // The environment-scoped data cells follow the same state as the scalars, so an activation,
+        // replacement, prune or clear can never leave `[0x00D23738]` / `[0x00D037FC]` on the wrong
+        // dimensions. The sink runs under the state lock and only reads lock-free scalars plus the
+        // data-patch mutex, so it cannot re-enter this registry.
+        let sink = *self.data_sync_sink.lock();
+        if let Some(sink) = sink {
+            sink(self);
+        }
     }
 
     /// Register or replace the [`CityDimensionProfile`] for `environment_id` under `owner`.

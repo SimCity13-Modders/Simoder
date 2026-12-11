@@ -4,80 +4,25 @@
 //! (`SimCity.exe 10.3.6.0`, `i686-pc-windows-msvc`).
 //!
 //! Serves validated Schema 3 `simoder.raw-resources` entries directly from RAM with zero `.package`
-//! files written to disk.
+//! files written to disk. Payload assembly (including the custom-dimension transforms) lives in
+//! the crate-private `assembly` module; the compiled `0x0469A3F7` surface lane is
+//! [`surface_targets`].
 
-use std::collections::BTreeMap;
+mod assembly;
+mod surface_shader_cache;
+pub mod surface_targets;
 
-use simoder_core::Tgi;
-use simoder_formats::build_resource_overlay;
-use simoder_mods::{ActiveRawResource, PACKAGE_INFO_GROUP_ID, PROP_TYPE_ID};
-
-/// Assemble a deterministic DBPF v3 byte buffer in RAM from active raw resources.
-///
-/// Deduplicates by canonical uppercase `TYPE:GROUP:16-HEX-INSTANCE` ID in activation order
-/// (last-enabled wins), rejects 64-bit instances exceeding `u32::MAX`, and rejects reserved
-/// package-info metadata TGIs `(0x00B1B104, 0x40404000, *)`.
-pub fn build_in_memory_dbpf_bytes(resources: &[ActiveRawResource]) -> Result<Vec<u8>, String> {
-    let mut deduped: BTreeMap<String, &ActiveRawResource> = BTreeMap::new();
-    for res in resources {
-        deduped.insert(res.id.to_ascii_uppercase(), res);
-    }
-
-    let mut entries = Vec::with_capacity(deduped.len());
-    for (canonical_id, res) in deduped {
-        if canonical_id.len() != 34
-            || canonical_id.as_bytes()[8] != b':'
-            || canonical_id.as_bytes()[17] != b':'
-        {
-            return Err(format!("invalid raw resource ID '{canonical_id}'"));
-        }
-        let type_id = u32::from_str_radix(&canonical_id[0..8], 16)
-            .map_err(|_| format!("invalid type ID in '{canonical_id}'"))?;
-        let group = u32::from_str_radix(&canonical_id[9..17], 16)
-            .map_err(|_| format!("invalid group ID in '{canonical_id}'"))?;
-        let instance64 = u64::from_str_radix(&canonical_id[18..34], 16)
-            .map_err(|_| format!("invalid instance ID in '{canonical_id}'"))?;
-        let instance = u32::try_from(instance64).map_err(|_| {
-            format!("raw resource '{canonical_id}' 64-bit instance exceeds 32-bit DBPF v3 index")
-        })?;
-        if type_id == PROP_TYPE_ID && group == PACKAGE_INFO_GROUP_ID {
-            return Err(format!(
-                "refusing package-info metadata TGI '{canonical_id}' in in-memory DBPF"
-            ));
-        }
-        let bytes = if instance == crate::region_engine::TERRAIN_RENDERSCRIPT_INSTANCE_ID
-            && let Some(profile) = crate::region_engine::global_region_registry().active_profile()
-            && profile.control_rt_side() != 1024
-        {
-            // A custom `controlMap*` profile changes the resource contract, so an unreadable or
-            // unpatched RenderScript must surface as an error instead of silently shipping the
-            // stock `1024²` variant (which is what produces terrain spikes under expansion).
-            let text = std::str::from_utf8(&res.bytes).map_err(|error| {
-                format!(
-                    "RenderScript resource '{canonical_id}' is not UTF-8 under a {} px controlMap profile: {error}",
-                    profile.control_rt_side()
-                )
-            })?;
-            crate::region_engine::patch_control_map_renderscript(text, profile.control_rt_side())
-                .map(|(patched, _)| patched.into_bytes())
-                .map_err(|error| {
-                    format!("RenderScript patch failed for '{canonical_id}': {error}")
-                })?
-        } else {
-            res.bytes.clone()
-        };
-        entries.push((
-            Tgi {
-                type_id,
-                group,
-                instance,
-            },
-            bytes,
-        ));
-    }
-
-    build_resource_overlay(&entries).map_err(|e| format!("DBPF v3 overlay build failed: {e}"))
-}
+pub use {
+    assembly::{build_in_memory_dbpf_bytes, build_in_memory_dbpf_bytes_for_profile},
+    surface_shader_cache::{RETAIL_COPY_CONTROL_INSTRUCTIONS, patch_surface_shader_library},
+    surface_targets::{
+        AUTHORED_RENDERSCRIPT_GROUP_ID, RUNTIME_RENDERSCRIPT_GROUP_ID, SHADER_LIBRARY_GROUP_ID,
+        SURFACE_QUALITY_INSTANCES, SURFACE_RENDERSCRIPT_TYPE_ID, SURFACE_RESOURCE_ENTRIES,
+        SurfaceResourceEntry, SurfaceResourceKind, patch_surface_renderscript,
+        substitute_surface_resource, surface_resource_entry, validate_render_target_strides,
+        verify_surface_source_digest,
+    },
+};
 
 #[cfg(any(test, all(windows, target_pointer_width = "32")))]
 enum MountedDbState {
@@ -144,11 +89,14 @@ mod native {
     use std::ptr::{null, null_mut};
 
     use parking_lot::Mutex;
-    use simoder_core::{Digest, ResolutionStrategy, Sha256, resolve_symbol};
+    use simoder_core::{ResolutionStrategy, resolve_symbol};
     use simoder_mods::ActiveRawResource;
 
-    use super::{MountedDbState, build_in_memory_dbpf_bytes, retire_mount};
+    use super::assembly::{
+        build_in_memory_dbpf_bytes_for_profile, compute_resources_fingerprint,
+    };
     use super::istream::{InMemoryIStream, istream_release};
+    use super::{MountedDbState, retire_mount};
     use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
 
     const DBPF_OBJECT_SIZE: u32 = 0x378;
@@ -338,21 +286,6 @@ mod native {
         RESOLVED_BRIDGE.lock().is_some()
     }
 
-    fn compute_resources_fingerprint(resources: &[ActiveRawResource]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        let active_rt_side = crate::region_engine::global_region_registry()
-            .active_profile()
-            .map_or(1024u32, |p| p.control_rt_side());
-        hasher.update(active_rt_side.to_le_bytes());
-        hasher.update((resources.len() as u64).to_le_bytes());
-        for r in resources {
-            hasher.update((r.id.len() as u64).to_le_bytes());
-            hasher.update(r.id.as_bytes());
-            hasher.update(r.sha256.as_bytes());
-        }
-        hasher.finalize().into()
-    }
-
     unsafe fn read_resource_manager(bridge: &ResolvedResourceBridge) -> Result<*mut c_void, String> {
         let global_ptr = bridge.resource_manager_global;
         if !is_readable(global_ptr, size_of::<usize>()) {
@@ -437,7 +370,10 @@ mod native {
         let Some(bridge) = *RESOLVED_BRIDGE.lock() else {
             return Err("Resource bridge not initialized".into());
         };
-        let fp = compute_resources_fingerprint(resources);
+        // Resolve the profile once so the fingerprint and the substituted payloads can never
+        // disagree about which dimensions produced this mount.
+        let profile = crate::region_engine::global_region_registry().active_profile();
+        let fp = compute_resources_fingerprint(resources, profile.as_ref());
         let mut guard = MOUNTED_STATE.lock();
         match guard.as_ref() {
             Some(MountedDbState::Uncertain { .. }) => {
@@ -451,7 +387,7 @@ mod native {
         let dbpf_bytes = if resources.is_empty() {
             None
         } else {
-            Some(build_in_memory_dbpf_bytes(resources)?)
+            Some(build_in_memory_dbpf_bytes_for_profile(resources, profile.as_ref())?)
         };
 
         // SAFETY: Validated `IResourceManager` global pointer and `RegisterDatabase` vtable slot.

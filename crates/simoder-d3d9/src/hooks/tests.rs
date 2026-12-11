@@ -507,7 +507,7 @@ fn uninstall_owner_reports_each_removed_hook() {
 
 #[test]
 fn the_bootstrap_catalogue_matches_the_installed_batch() {
-    assert_eq!(PATCHED_SEAMS.len(), 20, "region engine installs 20 patches");
+    assert_eq!(PATCHED_SEAMS.len(), 24, "region engine installs 24 patches");
     let mut unique = PATCHED_SEAMS.to_vec();
     unique.sort();
     unique.dedup();
@@ -515,7 +515,13 @@ fn the_bootstrap_catalogue_matches_the_installed_batch() {
     for seam in PATCHED_SEAMS {
         let (rva, prefix) = seam.retail_spec();
         assert!(rva != 0, "{seam} has no RVA");
-        assert!(prefix.len() >= 5, "{seam} prefix is too short");
+        if seam.is_environment_cell() {
+            // Data cells carry the expected f32 value; the installer verifies it against live
+            // memory before writing, and a mismatch refuses the whole batch.
+            assert_eq!(prefix.len(), 4, "{seam} must declare one verified f32 word");
+        } else {
+            assert!(prefix.len() >= 5, "{seam} prefix is too short");
+        }
     }
 
     // Once recorded, no mod can claim or detach a bootstrap seam.

@@ -18,10 +18,10 @@ for the region-expansion consumer.
    The `RegionSeam` enum declares every qualified `SimCity.exe 10.3.6.0` seam as data:
    `retail_spec()` returns the verified `(rva, prefix)` pair, `is_procedure_entry()` selects the
    entry seams a `Pre`/`Post` hook can wrap, and `install_kind()` gives the registry classification
-   (`EntryDetour` for a procedure entry, `OperandPatch` for every other seam). That kind is the
+   (`EntryDetour` for a procedure entry, `DataSlot` for the two environment dimension cells, `OperandPatch` for every other seam). That kind is the
    registry record, not the bytes written: the region engine also installs non-entry seams as
    mid-function E9 stubs with their own stolen-byte prefix (e.g. `EcoGameBounds` at `0x001E_90C4`).
-   `PATCHED_SEAMS` lists the twenty loader bootstrap patches;
+   `PATCHED_SEAMS` lists the twenty-four loader bootstrap patches;
    `ResolvedRegionSeams::resolve_retail` resolves the whole catalogue fail-closed against the
    loaded module's SHA-256. `hooks/domains/mod.rs` is where future `clock`, `ui` and `resources`
    catalogues land beside `region`.
@@ -81,8 +81,8 @@ template).
   `DataSlot`, `PointerSlot`, `IatSlot`, `VtableSlot` — and the resolution layer handles all of
   them: code/data kinds resolve to a [`ResolvedLocation::Address`], while the three slot kinds
   resolve to a [`ResolvedLocation::Slot`] (slot address plus the expected original target, verified
-  by compare-and-exchange at install time). The region catalogue still produces only
-  `EntryDetour` and `OperandPatch`; the installer dispatch that turns a `Slot` into a patched
+  by compare-and-exchange at install time). The region catalogue produces
+  `EntryDetour`, `OperandPatch` and the two `DataSlot` dimension cells; the installer dispatch that turns a `Slot` into a patched
   vtable/IAT pointer and the first cross-module seam (`EAWebKit.dll` clock, `#68`) are the next
   boundary.
 - The memory primitives are consolidated behind `win32_memory` (`#61`): one
