@@ -12,8 +12,8 @@
 //! (`region_engine::hooks`, x86 host builds) resolves it through the same build-pinned
 //! [`TargetProfile::pinned_hint`](crate::hooks::TargetProfile::pinned_hint) resolver the bootstrap
 //! patches use and refuses to install the probe on any mismatch, but it never writes these bytes.
-//! The release bootstrap batch therefore stays exactly the 26 `.text` patches of the seam catalogue;
-//! the probe build installs those same 26 and only verifies these sites.
+//! The release bootstrap batch therefore stays exactly the 27 `.text` patches of the seam catalogue;
+//! the probe build installs those same 27 and only verifies these sites.
 //!
 //! # `mUnplacedParcels` layout at `[cZoningGrid + 0x6E4]`
 //!

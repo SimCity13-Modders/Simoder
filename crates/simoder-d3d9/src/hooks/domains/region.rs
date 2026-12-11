@@ -48,7 +48,20 @@ pub enum RegionSeam {
     TerrainMaxScaleSetter,
     /// `cTerrainGfx` shader slot `658` (`0x292`) push.
     TerrainSlot658,
-    /// `SC::cGraphicsGame::StartGame` Bullet `AddTerrain` call site.
+    /// `SC::cGraphicsGame` Bullet `AddTerrain` collision-bounds call site (`0x0028_ABF1`,
+    /// `add esp, 18h; lea eax, [esp+28h]`).
+    ///
+    /// The containing start path reads the terrain-config extents/centre `vec3` properties
+    /// (`0x094C1884` / `0x094C1885`; retail `(1024, 1024, 2048)` and `(0, 0, -1024)`) and passes
+    /// them to `cPhysicsWorld::AddTerrain`, which builds the Bullet height field the cursor, road
+    /// and RCI placement raycasts hit. The field samples the extents box at
+    /// `2 * half_extent / face_size` (retail `8 m`), so the retail `±1024 m` extents limit the
+    /// blocking/physics map to the centre of a widened city. Gated mid-function stub: while the
+    /// two-level city gate holds it stores `side_meters / 2`
+    /// ([`crate::region_engine::ActiveRegionScalars::half_extent_bits`]) into the horizontal
+    /// extents and executes the stolen stack cleanup plus `lea`; every other context replays the
+    /// retail window byte-for-byte. The `z` extent and the centre stay retail because the vertical
+    /// play area is the fixed `±1024 m` box.
     CollisionAddTerrain,
     /// `cTerrainPage::StampTheMaps` `stampHalf` (`1024.0f` load).
     ///
@@ -339,6 +352,7 @@ pub const PATCHED_SEAMS: &[RegionSeam] = &[
     RegionSeam::EcoGameGrid,
     RegionSeam::EcoGameBounds,
     RegionSeam::TerrainPhysicsFace,
+    RegionSeam::CollisionAddTerrain,
     RegionSeam::BuildMapBlockingF0Reader,
     RegionSeam::OriginalHeightSamplerCall,
     RegionSeam::MapBoundsTerrainBoundsStage,

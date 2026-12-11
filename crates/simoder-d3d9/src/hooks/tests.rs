@@ -507,7 +507,7 @@ fn uninstall_owner_reports_each_removed_hook() {
 
 #[test]
 fn the_bootstrap_catalogue_matches_the_installed_batch() {
-    assert_eq!(PATCHED_SEAMS.len(), 26, "region engine installs 26 patches");
+    assert_eq!(PATCHED_SEAMS.len(), 27, "region engine installs 27 patches");
     let mut unique = PATCHED_SEAMS.to_vec();
     unique.sort();
     unique.dedup();

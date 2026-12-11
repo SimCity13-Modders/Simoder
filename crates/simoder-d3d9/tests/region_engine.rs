@@ -9,9 +9,10 @@ use simoder_d3d9::region_engine::{
     copy_control_map_float32_ps30_bytes, global_region_registry, is_copy_control_map_shader,
     original_height_sample_index, patch_control_map_renderscript, play_area_bounds,
     stubs::{
-        GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
-        MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
-        ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN, emit_create_pixel_shader_stub,
+        COLLISION_TERRAIN_BOUNDS_STOLEN_LEN, GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET,
+        MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN, MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET,
+        MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN, ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN,
+        emit_collision_terrain_bounds_stub, emit_create_pixel_shader_stub,
         emit_ecogame_bounds_stub, emit_ecogame_grid_stub, emit_f0_shift_stub,
         emit_map_bounds_terrain_bounds_stub, emit_map_bounds_terrain_mip_stub,
         emit_original_height_sampler_stub, emit_physics_face_stub, emit_stamp_align_stub,
@@ -376,6 +377,25 @@ fn seam_resolver_fails_closed_on_unknown_build_and_verifies_retail_prefixes() {
         rdata: &[],
     };
     assert!(ResolvedRegionSeams::resolve_retail(RETAIL_SIMCITY_EXE_SHA256, &view_bad).is_err());
+
+    // The newly installed Bullet `AddTerrain` bounds seam is fail-closed as well: a drifted first
+    // byte at RVA `0x0028_ABF1` refuses the whole batch and names the seam.
+    text[(0x001E_8F57 - text_rva) as usize] = RegionSeam::EcoGameGrid.retail_spec().1[0];
+    let original = RegionSeam::CollisionAddTerrain.retail_spec().1[0];
+    text[(0x0028_ABF1 - text_rva) as usize] = original.wrapping_add(1);
+    let view_collision = LoadedModuleView {
+        image_base: 0x0040_0000,
+        text_rva,
+        text: &text,
+        rdata_rva: 0x0090_0000,
+        rdata: &[],
+    };
+    let error = ResolvedRegionSeams::resolve_retail(RETAIL_SIMCITY_EXE_SHA256, &view_collision)
+        .expect_err("a drifted collision-bounds prefix must fail closed");
+    assert!(
+        error.contains("collisionAddTerrain"),
+        "the fail-closed diagnostic names the seam: {error}"
+    );
 }
 
 #[test]
@@ -1380,16 +1400,16 @@ fn the_process_owned_side_meters_follow_the_active_profile() {
     assert_eq!(cull(), 1.0f32.to_bits(), "clearing restores the retail bound");
 }
 
-/// The installed batch is exactly 26 patches: nine detours, twelve mid-function stubs and five
+/// The installed batch is exactly 27 patches: nine detours, thirteen mid-function stubs and five
 /// `imm32` operand redirects, and **no retail data cell**. The two control-map ortho readers are the
 /// only new `imm32` sites; `TerrainHeightCellUnit` keeps the retail F0 tile extent. The F0
 /// original-height sampler pair (`OriginalHeightSamplerCall` + the gated `BuildMapBlockingF0Reader`
-/// row stride) is the new mid-function stub. The `cTerrainPage::StampTheMaps` page-unit site
-/// (`0x0080_A64E`) is deliberately **not** installed: the destination page rect is the fixed
-/// `2048 m` page lattice, and the source-side half extent, align widths and width bound are the
-/// sites that carry the city dimension.
+/// row stride) and the gated `CollisionAddTerrain` bounds are the new mid-function stubs. The
+/// `cTerrainPage::StampTheMaps` page-unit site (`0x0080_A64E`) is deliberately **not** installed:
+/// the destination page rect is the fixed `2048 m` page lattice, and the source-side half extent,
+/// align widths and width bound are the sites that carry the city dimension.
 #[test]
-fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
+fn the_installed_batch_is_27_text_patches_and_no_retail_data_cell() {
     /// The retail environment cells the terrain-page lattice reads; none may be patched.
     const RETAIL_CELL_RVAS: [u32; 3] = [0x0092_3738, 0x0090_37FC, 0x0092_29EC];
     /// The five `imm32` operand redirects.
@@ -1400,11 +1420,12 @@ fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
         RegionSeam::ControlExtentX,
         RegionSeam::ControlExtentY,
     ];
-    /// The twelve mid-function `E9` stubs.
+    /// The thirteen mid-function `E9` stubs.
     const MID_FUNCTION_STUBS: &[RegionSeam] = &[
         RegionSeam::EcoGameGrid,
         RegionSeam::EcoGameBounds,
         RegionSeam::TerrainPhysicsFace,
+        RegionSeam::CollisionAddTerrain,
         RegionSeam::BuildMapBlockingF0Reader,
         RegionSeam::OriginalHeightSamplerCall,
         RegionSeam::MapBoundsTerrainBoundsStage,
@@ -1416,7 +1437,7 @@ fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
         RegionSeam::CreatePixelShaderCache,
     ];
 
-    assert_eq!(PATCHED_SEAMS.len(), 26, "installed bootstrap batch");
+    assert_eq!(PATCHED_SEAMS.len(), 27, "installed bootstrap batch");
     let detours = PATCHED_SEAMS
         .iter()
         .filter(|seam| seam.is_procedure_entry())
@@ -1429,11 +1450,26 @@ fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
         .iter()
         .filter(|seam| MID_FUNCTION_STUBS.contains(seam))
         .count();
-    assert_eq!((detours, stubs, imm32), (9, 12, 5), "mechanism split");
+    assert_eq!((detours, stubs, imm32), (9, 13, 5), "mechanism split");
     assert_eq!(
         detours + stubs + imm32,
         PATCHED_SEAMS.len(),
         "every installed patch is one of the three mechanism shapes"
+    );
+    // The physics map derives both strides from runtime fields the catalogue already feeds:
+    // `physicsFace` from the `TerrainPhysicsFace` raster and the control-map side from the compiled
+    // surface lane. `UpdatePhysicsMap` itself has no substitutable constant, so it stays an anchor.
+    assert!(
+        PATCHED_SEAMS.contains(&RegionSeam::TerrainPhysicsFace),
+        "the physics raster side is profile-driven"
+    );
+    assert!(
+        !PATCHED_SEAMS.contains(&RegionSeam::UpdatePhysicsMap),
+        "UpdatePhysicsMap derives both divisors; it needs no patch site"
+    );
+    assert!(
+        PATCHED_SEAMS.contains(&RegionSeam::CollisionAddTerrain),
+        "the gated Bullet AddTerrain extents are installed"
     );
     // The page-unit site is an unpatched retail anchor: installing it would scale the destination
     // page rect off the fixed lattice and squeeze the city surface into a page (the ghost).
@@ -1899,7 +1935,7 @@ fn zoning_grid_probe_anchors_are_never_installed_seams() {
         0x0046_2520,
     ];
 
-    assert_eq!(PATCHED_SEAMS.len(), 26, "release bootstrap batch");
+    assert_eq!(PATCHED_SEAMS.len(), 27, "release bootstrap batch");
     for rva in PROBE_ANCHOR_RVAS {
         assert!(
             PATCHED_SEAMS
@@ -2177,4 +2213,219 @@ fn original_height_sampler_is_invisible_for_vanilla_and_the_region_view() {
         "clearing restores the retail half extent"
     );
     assert_eq!(reg.active_scalars().f0_shift.load(Ordering::Acquire), 8);
+}
+
+/// The gated `cPhysicsWorld::AddTerrain` extents stub replaces a verified live-image window: two
+/// retail instructions (`add esp, 18h ; lea eax, [esp+28h]`) at RVA `0x0028_ABF1`, whose next
+/// instruction is `push eax` of the extents vector argument. The custom branch stores the profile
+/// half extent into the extents vector's `x`/`y` slots (`[esp+58h]`/`[esp+5Ch]` at stub entry), and
+/// the shared tail executes the stolen window byte-for-byte.
+#[test]
+fn collision_terrain_bounds_stub_matches_the_checked_in_live_image_slice() {
+    let record = fixture_entry("collisionaddterrain");
+    let (rva, prefix) = RegionSeam::CollisionAddTerrain.retail_spec();
+    assert_eq!(rva, record.va - PROBE_IMAGE_BASE, "collision-bounds RVA drift");
+    assert_eq!(
+        prefix,
+        &[0x83, 0xC4, 0x18, 0x8D, 0x44, 0x24, 0x28],
+        "retail window is `add esp,18h ; lea eax,[esp+28h]`"
+    );
+    assert_eq!(&record.bytes[..prefix.len()], prefix, "fixture prefix drift");
+    assert_eq!(
+        record.bytes.len(),
+        COLLISION_TERRAIN_BOUNDS_STOLEN_LEN,
+        "the seam steals exactly two complete retail instructions"
+    );
+
+    const HALF_EXTENT_WORD: u32 = 0x1122_3344;
+    let mut code = Vec::new();
+    emit_collision_terrain_bounds_stub(&mut code, HALF_EXTENT_WORD, GATE);
+    let gate = city_gate_targets(&code);
+    assert_eq!(gate[0], gate[1]);
+    assert_eq!(gate[0], gate[2]);
+    assert_eq!(gate[0], gate[3]);
+    let gate_len = 42;
+    assert_eq!(gate[0], gate_len + 17, "all four conditions jump to vanilla");
+    // Custom branch: pop eax ; popfd ; mov eax, [half extent] ; store x/y ; jmp shared tail.
+    assert_eq!(&code[gate_len..gate_len + 3], &[0x58, 0x9D, 0xA1]);
+    assert_eq!(
+        &code[gate_len + 3..gate_len + 7],
+        &HALF_EXTENT_WORD.to_le_bytes(),
+        "the custom branch reads the process-owned half-extent word"
+    );
+    assert_eq!(
+        &code[gate_len + 7..gate_len + 11],
+        &[0x89, 0x44, 0x24, 0x58],
+        "extents vector x is at [esp+58h] before the stolen `add esp, 18h`"
+    );
+    assert_eq!(
+        &code[gate_len + 11..gate_len + 15],
+        &[0x89, 0x44, 0x24, 0x5C],
+        "extents vector y is at [esp+5Ch]"
+    );
+    assert_eq!(code[gate_len + 15], 0xEB, "custom branch jumps to the shared tail");
+    let vanilla = gate[0];
+    assert_eq!(&code[vanilla..vanilla + 2], &[0x58, 0x9D]);
+    assert_eq!(
+        &code[vanilla + 2..],
+        &record.bytes[..],
+        "the vanilla replay is the checked-in retail window"
+    );
+    assert_eq!(&code[vanilla + 2..], &[0x83, 0xC4, 0x18, 0x8D, 0x44, 0x24, 0x28]);
+    assert_eq!(code.len(), vanilla + 2 + COLLISION_TERRAIN_BOUNDS_STOLEN_LEN);
+    assert_eq!(code.iter().filter(|&&byte| byte == 0x9C).count(), 1);
+    assert_eq!(code.iter().filter(|&&byte| byte == 0x9D).count(), 2);
+}
+
+/// The collision extents are published from the active profile and cleared back to retail:
+/// `4096 m` -> `2048.0f` (`0x45000000`), `8192 m` -> `4096.0f` (`0x45800000`) and `32768 m` ->
+/// `16384.0f` (`0x46800000`). The emitted stub reads the process-owned word; the vanilla replay
+/// contains no scalar operand at all.
+#[test]
+fn collision_terrain_bounds_publish_the_profile_half_extent_for_4096_8192_and_32768_m() {
+    use std::sync::atomic::Ordering;
+
+    let reg = RegionEnvironmentRegistry::new();
+    assert_eq!(
+        reg.active_scalars()
+            .half_extent_bits
+            .load(Ordering::Acquire),
+        1024.0f32.to_bits(),
+        "no profile: retail half extent"
+    );
+    let cases = [
+        (
+            CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap(),
+            0x4500_0000u32,
+        ),
+        (
+            CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap(),
+            0x4580_0000,
+        ),
+        (
+            CityDimensionProfile::new(32_768, 512, 4096, 1024, 4096).unwrap(),
+            0x4680_0000,
+        ),
+    ];
+    for (index, (profile, half_bits)) in cases.into_iter().enumerate() {
+        let environment = u64::from(CITY_ENVIRONMENT + index as u32);
+        reg.register_profile("mod.city", environment, profile).unwrap();
+        assert!(reg.activate_environment(environment).is_some());
+        assert_eq!(
+            reg.active_scalars()
+                .half_extent_bits
+                .load(Ordering::Acquire),
+            half_bits,
+            "{side} m half extent bits",
+            side = profile.side_meters()
+        );
+        publish_city_environment(&reg, environment as u32);
+        assert!(reg.is_city_custom_active());
+
+        // `ActiveRegionScalars` is `#[repr(C)]` with `half_extent_bits` first, so the stub's
+        // operand is the scalars block address.
+        assert_eq!(
+            std::mem::offset_of!(
+                simoder_d3d9::region_engine::ActiveRegionScalars,
+                half_extent_bits
+            ),
+            0
+        );
+        let addr = std::ptr::from_ref(reg.active_scalars()) as usize as u32;
+        let mut code = Vec::new();
+        emit_collision_terrain_bounds_stub(&mut code, addr, GATE);
+        let gate_len = 42;
+        assert_eq!(
+            &code[gate_len + 3..gate_len + 7],
+            &addr.to_le_bytes(),
+            "the custom branch reads the published half-extent word"
+        );
+        let occurrences = code
+            .windows(4)
+            .filter(|window| *window == addr.to_le_bytes())
+            .count();
+        assert_eq!(occurrences, 1, "no scalar read on the vanilla replay");
+
+        reg.clear_active_environment();
+        assert!(!reg.is_city_custom_active());
+        assert_eq!(
+            reg.active_scalars()
+                .half_extent_bits
+                .load(Ordering::Acquire),
+            1024.0f32.to_bits(),
+            "clearing restores the retail half extent"
+        );
+    }
+}
+
+/// `UpdatePhysicsMap` (`0x00BEC1B0`) has no city constant of its own: its cell count is the physics
+/// height raster side the `TerrainPhysicsFace` site stores, and its two integer strides are
+/// `physicsFace / ecoSide` and `controlMap4Cpu.width / physicsFace`. The compiled surface lane
+/// mounts `controlMap4Cpu` at `profile.control_rt_side()`, so the profile validates the exact same
+/// divisibility rules; the derived `8192 m` city keeps the retail `8 m` physics cell, and the
+/// `MAX_DERIVED_PHYSICS_FACE` clamp is what keeps the `32768 m` cell at `16 m` instead of `8 m`.
+#[test]
+fn update_physics_map_contract_follows_the_profile_cells_and_control_stride() {
+    /// Retail `controlMap4Cpu` side (the CPU readback texture the physics map samples).
+    const RETAIL_CONTROL_MAP_CPU_SIDE: u32 = 512;
+
+    let vanilla = CityDimensionProfile::vanilla();
+    assert_eq!(
+        RETAIL_CONTROL_MAP_CPU_SIDE / vanilla.physics_face(),
+        2,
+        "retail control samples per physics cell"
+    );
+    assert_eq!(
+        vanilla.physics_face() / vanilla.eco_side(),
+        2,
+        "retail physics cells per Eco cell"
+    );
+    assert_eq!(
+        vanilla.side_meters() / vanilla.physics_face(),
+        8,
+        "retail physics cell size in meters"
+    );
+
+    // (profile, control-map side the compiled lane mounts, cell size in meters)
+    let cases = [
+        (
+            CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap(),
+            2048u32,
+            8u32,
+        ),
+        (
+            CityDimensionProfile::new(8192, 512, 1024, 1024, 2048).unwrap(),
+            2048,
+            8,
+        ),
+        // `MAX_DERIVED_PHYSICS_FACE = 2048` clamps the `32768 m` derivation: the cell is 16 m.
+        (
+            CityDimensionProfile::new(32_768, 512, 4096, 2048, 4096).unwrap(),
+            4096,
+            16,
+        ),
+    ];
+    for (profile, control_map_cpu_side, cell_meters) in cases {
+        let side = profile.side_meters();
+        let physics = profile.physics_face();
+        // The two `idiv` operands at `0x00BEC1D5` and `0x00BEC1F2` must stay positive integers.
+        assert_eq!(physics % profile.eco_side(), 0, "{side} m: physicsFace % ecoSide");
+        assert_eq!(
+            control_map_cpu_side % physics,
+            0,
+            "{side} m: control width % physicsFace"
+        );
+        assert!(physics / profile.eco_side() >= 1);
+        assert!(control_map_cpu_side / physics >= 1);
+        // The physics raster side is the cell count, and the collision extents the
+        // `CollisionAddTerrain` stub writes make the Bullet sample spacing equal the cell size:
+        // `2 * half_extent / physicsFace == side / physicsFace`.
+        assert_eq!(physics, profile.physics_face());
+        assert_eq!(side / physics, cell_meters);
+        assert_eq!(
+            2.0 * profile.half_extent_meters() / physics as f32,
+            cell_meters as f32,
+            "{side} m: AddTerrain spacing follows the same half extent"
+        );
+    }
 }

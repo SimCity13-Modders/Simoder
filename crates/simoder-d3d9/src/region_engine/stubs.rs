@@ -374,10 +374,68 @@ pub fn emit_f0_shift_stub(code: &mut Vec<u8>, shift_addr: u32, gate: GateAddress
 /// unconditionally. The site has no per-`cEcoGame` observation and feeds both the Bullet terrain
 /// and the `UpdatePhysicsMap` divisors, so the two-level city gate does not apply and the region
 /// map view reads the same process-wide value; the site stays in the bootstrap batch.
+///
+/// This is the *only* site that sizes the physics height raster the caller's
+/// `cPhysicsWorld::AddTerrain`/`SCBvhHeightField::Update` pair consumes: `0x00BEC970` stores the
+/// side at `[raster+0xC]` and resizes the `u16` field at `[raster+0x14]` to `side² * 2` bytes.
+/// `UpdatePhysicsMap` (`0x00BEC1B0`) then derives its two integer strides from that stored side
+/// (`physicsFace / ecoSide` and `controlMap4Cpu.width / physicsFace`), so no further city
+/// dimension reaches its arithmetic.
 pub fn emit_physics_face_stub(code: &mut Vec<u8>, physics_face_addr: u32) {
     code.extend_from_slice(&[0x6A, 0x00]);
     code.extend_from_slice(&[0xFF, 0x35]);
     code.extend_from_slice(&physics_face_addr.to_le_bytes());
+}
+
+/// Retail bytes stolen by [`emit_collision_terrain_bounds_stub`]: `add esp, 18h` plus the
+/// `lea eax, [esp+28h]` that produces the extents-vector argument of the following
+/// `cPhysicsWorld::AddTerrain` call (7 bytes at RVA `0x0028_ABF1`).
+pub const COLLISION_TERRAIN_BOUNDS_STOLEN_LEN: usize = 7;
+
+/// Emit the `cPhysicsWorld::AddTerrain` collision-bounds stub replacing
+/// `add esp, 18h; lea eax, [esp+28h]` (7 bytes at RVA `0x0028_ABF1`).
+///
+/// The containing `cGraphicsGame` start path reads two `vec3` terrain-config properties
+/// (`0x094C1884` extents, `0x094C1885` centre; retail values `(1024, 1024, 2048)` and
+/// `(0, 0, -1024)` from the shared `SimCity_Game.package`) and hands them to
+/// `cPhysicsWorld::AddTerrain`, which builds the Bullet height field the cursor, road and RCI
+/// placement raycasts hit. The field samples the extents box at `2 × half_extent / faceSize`
+/// (the retail `8 m`: `2 × 1024 / 256`), so the retail `±1024 m` box only covers the centre of a
+/// widened city and there is no ground to pick or validate against outside it.
+///
+/// While the two-level city gate holds the stub stores the profile's `side_meters / 2`
+/// ([`super::ActiveRegionScalars::half_extent_bits`]) into the extents vector's `x`/`y` slots,
+/// which sit at `[esp+0x58]` / `[esp+0x5Ch]` at stub entry and at `[esp+0x40]` / `[esp+0x44]` after
+/// the stolen `add esp, 18h`. The shared tail then executes the stolen stack cleanup and `lea`
+/// byte-for-byte. The `z` extent
+/// and the centre vector stay retail: the vertical play area is the fixed `±1024 m` box, so only
+/// the horizontal extents are a city dimension. Every other context — vanilla `2048 m`, the region
+/// map view, and a city whose EGB environment is not the active profile — replays only the retail
+/// window and writes nothing.
+pub fn emit_collision_terrain_bounds_stub(
+    code: &mut Vec<u8>,
+    half_extent_addr: u32,
+    gate: GateAddresses,
+) {
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd ; mov eax, [half_extent_addr] ;
+    //         mov [esp+58h], eax ; mov [esp+5Ch], eax ; jmp done
+    code.extend_from_slice(&[0x58, 0x9D, 0xA1]);
+    code.extend_from_slice(&half_extent_addr.to_le_bytes());
+    code.extend_from_slice(&[0x89, 0x44, 0x24, 0x58]);
+    code.extend_from_slice(&[0x89, 0x44, 0x24, 0x5C]);
+    let jmp_operand = code.len() + 1;
+    code.extend_from_slice(&[0xEB, 0x00]);
+    // vanilla: pop eax ; popfd
+    let vanilla_pos = code.len();
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D]);
+    // done: add esp, 18h ; lea eax, [esp+28h] (the stolen retail instructions, shared by both)
+    let done_pos = code.len();
+    code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
+    code.extend_from_slice(&[0x83, 0xC4, 0x18, 0x8D, 0x44, 0x24, 0x28]);
 }
 
 /// Append the shared two-level custom-path gate and return the `rel8` operand offsets of its jumps

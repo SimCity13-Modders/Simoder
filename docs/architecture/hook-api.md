@@ -41,15 +41,17 @@ them through a region profile, not a hook. The loader applies a profile's dimens
 city `cEcoGame` instance only; the same `InitGame` run for the region-level instance keeps its
 authored vanilla dimensions (see
 [region-engine.md](region-engine.md#instance-gate-city-cecogame-only)). The loader itself patches a
-wider batch (26 patches: nine detours, twelve mid-function stubs and five `imm32` operand redirects,
-no retail data cell), which is recorded as `bootstrap`; nine of those are
-entry seams, so a mod colliding with them sees a plain conflict, while the seventeen non-entry
+wider batch (27 patches: nine detours, thirteen mid-function stubs and five `imm32` operand
+redirects, no retail data cell), which is recorded as `bootstrap`; nine of those are
+entry seams, so a mod colliding with them sees a plain conflict, while the eighteen non-entry
 seams are refused on shape first. The `StampTheMaps` write-back is the current example of the split:
 the four source-side extents are gated stubs, while the destination page rect (`StampPageUnit`) is a
 verified-but-unpatched retail anchor and is neither installed nor hookable. The F0 original-height
-sampler pair (`OriginalHeightSamplerCall` and the gated row stride) is call-site/mid-function-only
-for the same reason: it carries the city's height-field dimensions, so a mod changes it through a
-region profile, never a hook.
+sampler pair (`OriginalHeightSamplerCall` and the gated row stride) and the physics/blocking map
+pair (`TerrainPhysicsFace`, which sizes the raster `UpdatePhysicsMap` samples, and the gated
+`CollisionAddTerrain` extents) are call-site/mid-function-only for the same reason: they carry the
+city's height-field/physics dimensions, so a mod changes them through a region profile, never a
+hook.
 Both checks are fail-closed: an unqualified name, a non-entry seam, or an unsupported kind is
 rejected before any code is touched.
 

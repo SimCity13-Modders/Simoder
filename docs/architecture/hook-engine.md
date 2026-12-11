@@ -21,9 +21,13 @@ for the region-expansion consumer.
    (`EntryDetour` for a procedure entry, `OperandPatch` for every other seam). That kind is the
    registry record, not the bytes written: the region engine also installs non-entry seams as
    mid-function E9 stubs with their own stolen-byte prefix (e.g. `EcoGameBounds` at `0x001E_90C4`).
-   `PATCHED_SEAMS` lists the twenty-six loader bootstrap patches;
+   `PATCHED_SEAMS` lists the twenty-seven loader bootstrap patches;
    `ResolvedRegionSeams::resolve_retail` resolves the whole catalogue fail-closed against the
-   loaded module's SHA-256. A catalogue entry is not necessarily installed: verified-but-unpatched
+   loaded module's SHA-256. The count and the three installation shapes are pinned by
+   `the_bootstrap_catalogue_matches_the_installed_batch` and
+   `the_installed_batch_is_27_text_patches_and_no_retail_data_cell`; the newest mid-function stub is
+   the gated `CollisionAddTerrain` Bullet extents seam (see
+   [region-engine.md](region-engine.md#the-physicsblocking-map)). A catalogue entry is not necessarily installed: verified-but-unpatched
    anchors (for example the `StampTheMaps` page-unit multiply `StampPageUnit`) are resolved and
    prefix-checked so their retail behaviour is covered, but they stay out of `PATCHED_SEAMS` and
    must not be reported as installed. `hooks/domains/mod.rs` is where future `clock`, `ui` and

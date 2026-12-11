@@ -117,3 +117,11 @@ entry unplaced-parcel-query-free va=0x00862520 bytes=81C1E4060000
 entry originalheightsampler va=0x00BEFEB9 bytes=E8A22E00008B4C2448F30F100D
 entry originalheightcoordinates va=0x00BF2D60 bytes=8B442404F30F1010F30F105804F30F1005DC4CD800F30F5E057CE803018B4C24080F28C8F30F59CAF30F1015BC52D800F30F59C3F30F101DA42BD000
 entry originalheightmaximum va=0x00D02BA4 bytes=00007F43
+
+# Physics/blocking map additions (verified 2026-12-11 against the same live image):
+# - `collisionaddterrain`: the `cPhysicsWorld::AddTerrain` collision-bounds call site. The two
+#   terrain-config `vec3` property reads that precede it (`push 094C1884h` / `push 094C1885h`)
+#   supply the retail extents `(1024, 1024, 2048)` and centre `(0, 0, -1024)`; the recorded window
+#   is the following seven-byte stack cleanup + extents-vector `lea` the gated stub replaces
+#   (`add esp, 18h ; lea eax, [esp+28h]`). The next instruction is `push eax` (0x50).
+entry collisionaddterrain va=0x0068ABF1 bytes=83C4188D442428

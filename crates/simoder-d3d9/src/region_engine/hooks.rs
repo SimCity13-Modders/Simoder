@@ -8,7 +8,7 @@
 //!
 //! # Installed surface
 //!
-//! The installer writes exactly these 26 bootstrap patches, and
+//! The installer writes exactly these 27 bootstrap patches, and
 //! [`RegionEngineHooks::installed`] is accumulated from the patches that actually
 //! succeed, so the loader report cannot drift from this list:
 //!
@@ -19,11 +19,13 @@
 //!   `cTerrainGfx` terrain height-cell unit (pinned to the retail F0 tile extent, see below) and
 //!   the two `SetupOrthoViewForControlMap` extent readers [`RegionSeam::ControlExtentX`] /
 //!   [`RegionSeam::ControlExtentY`] (redirected to the process-owned `side_meters` word);
-//! - twelve mid-function stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the `cTerrainGfx`
-//!   physics face, the `PointSampleOriginalHeight` coordinate converter and its F0 row stride (the
-//!   `f0_side`-column mapping, below), the two terrain `MapBounds` property-pair readers, the four
-//!   `cTerrainPage::StampTheMaps` write-back sites (half extent, ortho align X/Y and the
-//!   source-width bound) and `CreatePixelShaderCache` (the `4 km`..`32 km` `ps_3_0` substitution);
+//! - thirteen mid-function stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the `cTerrainGfx`
+//!   physics face (which sizes the raster `UpdatePhysicsMap` reads, below) and the
+//!   `cPhysicsWorld::AddTerrain` collision bounds, the `PointSampleOriginalHeight` coordinate
+//!   converter and its F0 row stride (the `f0_side`-column mapping, below), the two terrain
+//!   `MapBounds` property-pair readers, the four `cTerrainPage::StampTheMaps` write-back sites
+//!   (half extent, ortho align X/Y and the source-width bound) and `CreatePixelShaderCache` (the
+//!   `4 km`..`32 km` `ps_3_0` substitution);
 //! - **no data cells**: the retail environment cells `[0x00D23738] = 2048.0f`,
 //!   `[0x00D037FC] = 1024.0f` and `[0x00D229EC] = -1024.0f` are never written.
 //!
@@ -46,16 +48,32 @@
 //! the row stride shifts by `log2(f0_side)`; every other context calls the retail converter and
 //! executes the retail `shl ecx, 8`, i.e. the retail `256 × 256` `0x03E421F0` contract.
 //!
+//! # The physics/blocking map
+//!
+//! Two sites carry the city dimension into the physics chain, and both read profile scalars:
+//!
+//! - `TerrainPhysicsFace` (`0x007F_7BC9`) sizes the `u16` physics height raster: `0x00BEC970`
+//!   stores the side at `[raster+0xC]` and allocates `side² * 2` bytes at `[raster+0x14]`.
+//!   `UpdatePhysicsMap` (`0x00BE_C1B0`) reads that stored side and derives its two integer strides
+//!   from it — `physicsFace / ecoSide` (cells per Eco cell) and `controlMap4Cpu.width /
+//!   physicsFace` (control-map samples per cell) — so the map's cell count and stride follow the
+//!   profile without any further `.text` constant.
+//! - `CollisionAddTerrain` (`0x0028_ABF1`) sets the `cPhysicsWorld::AddTerrain` extents box from
+//!   the terrain-config properties; the gated stub widens its horizontal half extent to
+//!   `side_meters / 2`, so the Bullet height field the placement raycasts hit covers the whole
+//!   custom city instead of the retail `±1024 m` square.
+//!
 //! # Verified but not patched
 //!
-//! The other 7 of the 33 [`RegionSeam`] entries are resolved and prefix-checked only. They are
+//! The other 6 of the 33 [`RegionSeam`] entries are resolved and prefix-checked only. They are
 //! inventory and verification anchors, not silent no-ops: `TerrainSlot658` (a constant-buffer
-//! slot id, not a dimension), `UpdatePhysicsMap`, `TerrainGfxFillFromProps`, `CollisionAddTerrain`,
-//! `ZoningGameInitCall`, `CombineEcomapsForActiveLayer` and `StampTheMaps` `StampPageUnit` (the
-//! destination page rect is the fixed `2048 m` lattice, so the site must always execute the retail
-//! `mulss xmm2, [0xD23738]`; the ghost diagnosis in `.analysis/ghost-roadbed.md` shows the city-side
-//! substitution squeezed the city surface into a page). See `docs/architecture/region-engine.md`
-//! for the split.
+//! slot id, not a dimension), `UpdatePhysicsMap` (both divisors are derived from patched runtime
+//! fields, so it needs no site), `TerrainGfxFillFromProps`, `ZoningGameInitCall`,
+//! `CombineEcomapsForActiveLayer` and `StampTheMaps` `StampPageUnit` (the destination page rect is
+//! the fixed `2048 m` lattice, so the site must always execute the retail
+//! `mulss xmm2, [0xD23738]`; the ghost diagnosis in `.analysis/ghost-roadbed.md` shows the
+//! city-side substitution squeezed the city surface into a page). See
+//! `docs/architecture/region-engine.md` for the split.
 
 use std::ffi::c_void;
 use std::ptr::{copy_nonoverlapping, write_unaligned};
@@ -72,13 +90,13 @@ use super::shader_ps30::{
 };
 use super::terrain_page::terrain_height_cell_extent_va;
 use super::stubs::{
-    GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
-    MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
-    ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN, emit_create_pixel_shader_stub, emit_ecogame_bounds_stub,
+    COLLISION_TERRAIN_BOUNDS_STOLEN_LEN, GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET,
+    MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN, MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET,
+    MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN, ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN,
+    emit_collision_terrain_bounds_stub, emit_create_pixel_shader_stub, emit_ecogame_bounds_stub,
     emit_ecogame_grid_stub, emit_f0_shift_stub, emit_map_bounds_terrain_bounds_stub,
-    emit_map_bounds_terrain_mip_stub, emit_original_height_sampler_stub,
-    emit_physics_face_stub, emit_stamp_align_stub, emit_stamp_half_stub,
-    emit_stamp_width_stub,
+    emit_map_bounds_terrain_mip_stub, emit_original_height_sampler_stub, emit_physics_face_stub,
+    emit_stamp_align_stub, emit_stamp_half_stub, emit_stamp_width_stub,
 };
 #[cfg(feature = "engine-hook-probe")]
 use super::stubs::{emit_caller_capture_stub, emit_read_failure_marker_stub};
@@ -1709,6 +1727,24 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
             emit_stamp_align_stub(code, side_meters_ptr, stamp_align_y_disp, gate);
         })?;
 
+        // `cPhysicsWorld::AddTerrain` collision bounds (`0x0028_ABF1`): the retail terrain-config
+        // extents vector is `(1024, 1024, 2048)` over the `2048 m` city, so the Bullet height field
+        // the placement raycasts hit only spans `±1024 m`. A custom city's play area is wider, and
+        // the patched `TerrainPhysicsFace` already sizes the source height raster for it, so the
+        // extents must scale with the same profile: the gated stub writes `side_meters / 2` into the
+        // extents vector's `x`/`y` and replays the stolen stack cleanup + `lea` for every other
+        // context. The `z` extent and the centre vector stay retail (the vertical play area is the
+        // fixed `±1024 m` box).
+        let collision_va = va(RegionSeam::CollisionAddTerrain)?;
+        let collision_stub = prepare_mid_stub(
+            &mut page,
+            collision_va,
+            COLLISION_TERRAIN_BOUNDS_STOLEN_LEN,
+            |code| {
+                emit_collision_terrain_bounds_stub(code, half_extent_ptr, gate);
+            },
+        )?;
+
         let ps_cache_va = va(RegionSeam::CreatePixelShaderCache)?;
         // `0x00548EBB` is `E8 rel32` calling `0x004224E0` (`(ps_cache_va + 5) + rel32`).
         let orig_rel = std::ptr::read_unaligned((ps_cache_va + 1) as *const i32);
@@ -1727,7 +1763,7 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         // `engine-hook-probe` only: entry observers for `cEcoGame::Read` and the per-map
         // serialized-cell-count check, plus one marker stub per conditional `Read` failure branch.
         // Their trampolines/stubs live in the same sealed W^X page and are never part of the
-        // counted bootstrap batch, so the release surface and its 26-patch guard are unchanged.
+        // counted bootstrap batch, so the release surface and its 27-patch guard are unchanged.
         #[cfg(feature = "engine-hook-probe")]
         let probe_patches = {
             use crate::region_engine::bounds_probe;
@@ -1906,7 +1942,7 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         // `zoning-grid-probe` only: resolve and byte-verify the retail anchors that define the
         // oversized/unplaced semantics before any `.text` byte is written. Nothing here is patched;
         // a drifted build fails the whole install closed instead of emitting counters against a
-        // different branch. This adds zero patches, so the bootstrap batch stays the 26 seams.
+        // different branch. This adds zero patches, so the bootstrap batch stays the 27 seams.
         #[cfg(feature = "zoning-grid-probe")]
         {
             use crate::region_engine::zoning_grid_probe_sites::ZONING_GRID_PROBE_ANCHORS;
@@ -2095,6 +2131,14 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         apply_hook(
             &mut installed,
             write_detour_jump(stamp_align_y_va, 6, stamp_align_y_stub),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
+                collision_va,
+                COLLISION_TERRAIN_BOUNDS_STOLEN_LEN,
+                collision_stub,
+            ),
         )?;
         apply_hook(&mut installed, write_detour_jump(ps_cache_va, 5, ps_stub))?;
 
