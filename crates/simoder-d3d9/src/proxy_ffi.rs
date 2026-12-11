@@ -169,6 +169,12 @@ pub extern "system" fn Direct3DCreate9(sdk_version: u32) -> usize {
 
     let result = global_d3d9_forwarder().invoke_create9(sdk_version);
 
+    #[cfg(all(windows, feature = "game-automation", not(test)))]
+    if result != 0 {
+        // SAFETY: The genuine forwarder returned a live IDirect3D9 reference.
+        unsafe { crate::win32_frame_capture::attach_factory(result) };
+    }
+
     #[cfg(all(windows, not(test)))]
     if result != 0 {
         crate::win32_loader::spawn_bootstrap_once();

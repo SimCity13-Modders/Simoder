@@ -131,6 +131,10 @@ unsafe extern "system" {
 
 static PROP_NAME_W: OnceLock<Vec<u16>> = OnceLock::new();
 static CURRENT_HWND: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "game-automation")]
+static WINDOW_BINDING_REVISION: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "game-automation")]
+static FRAME_GEOMETRY_REVISION: AtomicU64 = AtomicU64::new(0);
 static CURRENT_TID: AtomicU32 = AtomicU32::new(0);
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static DISPATCH_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -172,7 +176,7 @@ fn rect_contains(rect: [f32; 4], pos: [f32; 2]) -> bool {
 static UI_TICK_CALLBACK: OnceLock<Mutex<Option<UiTickCallback>>> = OnceLock::new();
 static PENDING_JS_EVALS: OnceLock<Mutex<VecDeque<PendingJsEval>>> = OnceLock::new();
 static PENDING_MOD_ACTIONS: Mutex<VecDeque<PendingGameThreadCall<()>>> = Mutex::new(VecDeque::new());
-static PENDING_DEBUG_TOOL_OVERLAYS: Mutex<VecDeque<PendingGameThreadCall<String>>> = Mutex::new(VecDeque::new());
+static PENDING_GAME_OPERATIONS: Mutex<VecDeque<PendingGameThreadCall<String>>> = Mutex::new(VecDeque::new());
 
 /// A closure queued to run on the owning game thread with a bounded, cancellable reply.
 struct PendingGameThreadCall<R> {
@@ -186,6 +190,7 @@ fn dispatch_to_game_thread<R: Send + 'static>(
     queue: &Mutex<VecDeque<PendingGameThreadCall<R>>>,
     limit: usize,
     op_name: &str,
+    timeout: Duration,
     run: impl FnOnce() -> Result<R, String> + Send + 'static,
 ) -> Result<R, String> {
     if DISPATCH_CLOSED.load(Ordering::Acquire) || CURRENT_HWND.load(Ordering::Acquire) == 0 {
@@ -209,7 +214,7 @@ fn dispatch_to_game_thread<R: Send + 'static>(
         });
     }
     wake_ui_dispatch();
-    match rx.recv_timeout(Duration::from_secs(15)) {
+    match rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(_) if state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() => {
             Err(format!("{op_name} timed out before execution"))
@@ -239,7 +244,7 @@ fn reject_game_thread_calls<R: Send>(queue: &Mutex<VecDeque<PendingGameThreadCal
 /// Dispatch a host mod toggle to the game thread, canceling it if it has not started on timeout.
 pub(crate) fn set_mod_enabled_on_game_thread(id: &str, enabled: bool) -> Result<(), String> {
     let id = id.to_string();
-    dispatch_to_game_thread(&PENDING_MOD_ACTIONS, 32, "mod action", move || {
+    dispatch_to_game_thread(&PENDING_MOD_ACTIONS, 32, "mod action", Duration::from_secs(15), move || {
         crate::win32_ui_sync::set_mod_enabled_from_host(&id, enabled)
     })
 }
@@ -249,9 +254,93 @@ pub(crate) fn install_debug_tool_overlay_on_game_thread(
     category: u32,
     ui_category: u32,
 ) -> Result<String, String> {
-    dispatch_to_game_thread(&PENDING_DEBUG_TOOL_OVERLAYS, 8, "debug-tool overlay install", move || {
+    dispatch_to_game_thread(&PENDING_GAME_OPERATIONS, 8, "debug-tool overlay install", Duration::from_secs(15), move || {
         crate::win32_ui_sync::install_debug_tool_overlay(category, ui_category)
     })
+}
+
+/// Run a host-owned operation on the bound game thread with cancellation before execution.
+#[cfg(feature = "game-automation")]
+pub(crate) fn run_game_operation(
+    script: &'static str,
+    request: &str,
+    timeout_ms: u32,
+) -> Result<String, String> {
+    let request = request.to_owned();
+    run_game_operation_job(timeout_ms, move |view| view.evaluate(script, &request))
+}
+
+/// Exact game window generation captured by an accepted game-thread job.
+#[cfg(feature = "game-automation")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GameOperationView {
+    window: usize,
+    revision: u64,
+}
+
+#[cfg(feature = "game-automation")]
+impl GameOperationView {
+    /// Capture the current window binding and its revision for a deferred operation.
+    pub(crate) fn snapshot() -> Self {
+        Self {
+            revision: WINDOW_BINDING_REVISION.load(Ordering::Acquire),
+            window: current_bound_window(),
+        }
+    }
+
+    /// Check the exact binding without requiring the caller to own the window thread.
+    pub(crate) fn is_bound(&self) -> bool {
+        self.window != 0
+            && current_bound_window() == self.window
+            && WINDOW_BINDING_REVISION.load(Ordering::Acquire) == self.revision
+            && !DISPATCH_CLOSED.load(Ordering::Acquire)
+    }
+
+    /// Identify the current client geometry, independently of the underlying window lifetime.
+    pub(crate) fn frame_geometry_revision() -> u64 {
+        FRAME_GEOMETRY_REVISION.load(Ordering::Acquire)
+    }
+
+    /// Check that the renderer targets the currently bound window.
+    pub(crate) fn matches_window(&self, window: usize) -> bool {
+        self.window == window && self.is_bound()
+    }
+
+    /// Validate the binding and owning thread before using the live game view.
+    pub(crate) fn is_current(&self) -> bool {
+        self.is_bound()
+            // SAFETY: Reading the calling thread ID has no preconditions.
+            && unsafe { GetCurrentThreadId() } == CURRENT_TID.load(Ordering::Acquire)
+    }
+
+    /// Evaluate on the captured binding without queuing through a replacement window.
+    pub(crate) fn evaluate(&self, script: &str, request: &str) -> Result<String, String> {
+        if !self.is_current() {
+            return Err("game window binding changed before execution".into());
+        }
+        crate::eawebkit_bridge::eval_active_view_script(self.window, script, request)
+    }
+}
+
+/// Submit a bounded game operation against the current window binding.
+#[cfg(feature = "game-automation")]
+pub(crate) fn run_game_operation_job(
+    timeout_ms: u32,
+    run: impl FnOnce(GameOperationView) -> Result<String, String> + Send + 'static,
+) -> Result<String, String> {
+    let view = GameOperationView::snapshot();
+    dispatch_to_game_thread(
+        &PENDING_GAME_OPERATIONS,
+        8,
+        "game operation",
+        Duration::from_millis(u64::from(timeout_ms)),
+        move || {
+            if !view.is_current() {
+                return Err("game window binding changed before execution".into());
+            }
+            run(view)
+        },
+    )
 }
 
 struct PendingJsEval {
@@ -398,13 +487,19 @@ unsafe extern "system" fn router_wndproc(
         && unsafe { GetCurrentThreadId() } == CURRENT_TID.load(Ordering::Acquire);
 
     if attached {
+        #[cfg(feature = "game-automation")]
+        if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_SIZE
+            || msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED
+        {
+            FRAME_GEOMETRY_REVISION.fetch_add(1, Ordering::AcqRel);
+        }
         if msg == WM_DESTROY || msg == WM_NCDESTROY {
             detach_bound_window(hwnd_val);
         } else if msg == WM_APP_SIMODER_SYNC || (msg == WM_TIMER && wparam == SIMODER_UI_TIMER_ID) {
             LAST_TICK_MS.store(crate::win32_console::unix_time_ms(), Ordering::Release);
             drain_pending_js_evals(hwnd_val);
             drain_game_thread_calls(&PENDING_MOD_ACTIONS);
-            drain_game_thread_calls(&PENDING_DEBUG_TOOL_OVERLAYS);
+            drain_game_thread_calls(&PENDING_GAME_OPERATIONS);
             if let Some(cb) = *callback_slot().lock() {
                 cb(hwnd_val);
             }
@@ -742,6 +837,8 @@ pub fn bind_game_window(hwnd_val: usize) -> bool {
         }
         ORIGINAL_WNDPROC.store(prev, Ordering::Release);
         CURRENT_TID.store(tid, Ordering::Release);
+        #[cfg(feature = "game-automation")]
+        WINDOW_BINDING_REVISION.fetch_add(1, Ordering::AcqRel);
         CURRENT_HWND.store(hwnd_val, Ordering::Release);
         LAST_TICK_MS.store(crate::win32_console::unix_time_ms(), Ordering::Release);
         let _ = SetTimer(hwnd, SIMODER_UI_TIMER_ID, UI_SYNC_INTERVAL_MS, null_mut());
@@ -816,7 +913,7 @@ pub fn shutdown_window_dispatch() {
     MODAL_OVERLAY_ACTIVE.store(false, Ordering::Release);
     *callback_slot().lock() = None;
     reject_game_thread_calls(&PENDING_MOD_ACTIONS);
-    reject_game_thread_calls(&PENDING_DEBUG_TOOL_OVERLAYS);
+    reject_game_thread_calls(&PENDING_GAME_OPERATIONS);
     {
         let mut queue = pending_js_evals().lock();
         while let Some(req) = queue.pop_front() {

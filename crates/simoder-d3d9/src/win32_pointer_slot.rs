@@ -2,19 +2,31 @@
 
 //! Win32 pointer-slot writes for verified native dispatch tables.
 
+#[cfg(not(test))]
 use std::ffi::c_void;
 use std::mem::size_of;
 #[cfg(not(test))]
 use std::ptr::write_volatile;
 
 use parking_lot::Mutex;
+#[cfg(any(
+    feature = "game-automation",
+    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
+))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(any(
+    feature = "game-automation",
+    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
+))]
+use windows_sys::Win32::System::Memory::{
+    MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, VirtualProtect, VirtualQuery,
+};
 
 use crate::config::MIN_VALID_USER_ADDRESS;
 use crate::win32_memory::PAGE_READWRITE;
 #[cfg(not(test))]
 use crate::win32_memory::PageProtectGuard;
-#[cfg(all(target_arch = "x86", any(test, feature = "engine-hook-probe")))]
-use crate::win32_memory::VirtualProtect;
 
 // VirtualProtect rounds its scope to a page. Map changes by all Simoder slot writers
 // are serialized, including changes to different addresses sharing the same page.
@@ -25,14 +37,6 @@ static SLOT_PROTECTION: Mutex<()> = Mutex::new(());
 pub(crate) fn with_slot_protection<R>(f: impl FnOnce() -> R) -> R {
     let _guard = SLOT_PROTECTION.lock();
     f()
-}
-
-// SAFETY: raw Win32 import; the sole caller (`compare_exchange_pointer_slot`) passes an aligned
-// slot it owns and treats the returned previous value as data, never as a success indicator.
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    #[cfg(all(target_arch = "x86", any(test, feature = "engine-hook-probe")))]
-    fn InterlockedCompareExchange(destination: *mut i32, exchange: i32, comparand: i32) -> i32;
 }
 
 /// Update a pointer-sized slot (`vtable` or `IAT`) under a [`PageProtectGuard`], which restores
@@ -63,7 +67,10 @@ pub(crate) fn patch_pointer_slot(slot_addr: usize, value: usize) -> bool {
 }
 
 /// Outcome of an aligned native dispatch-slot exchange.
-#[cfg(all(target_arch = "x86", any(test, feature = "engine-hook-probe")))]
+#[cfg(any(
+    feature = "game-automation",
+    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
+))]
 pub(crate) struct PointerSlotExchange {
     /// Previous pointer, including the actual value if the compare rejected the update.
     pub(crate) previous: usize,
@@ -78,14 +85,17 @@ pub(crate) struct PointerSlotExchange {
 /// The caller must pass a slot in live, committed memory owned by the process and keep all
 /// reachable originals and callbacks alive independently of page-protection restoration.
 /// Other modules must respect the game's normal page protection while this writer runs.
-#[cfg(all(target_arch = "x86", any(test, feature = "engine-hook-probe")))]
+#[cfg(any(
+    feature = "game-automation",
+    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
+))]
 pub(crate) unsafe fn compare_exchange_pointer_slot(
     slot_addr: usize,
     expected: usize,
     replacement: usize,
 ) -> Result<PointerSlotExchange, &'static str> {
     if slot_addr < MIN_VALID_USER_ADDRESS as usize
-        || !slot_addr.is_multiple_of(std::mem::align_of::<i32>())
+        || !slot_addr.is_multiple_of(std::mem::align_of::<AtomicUsize>())
     {
         return Err("native dispatch slot is null or misaligned");
     }
@@ -93,23 +103,44 @@ pub(crate) unsafe fn compare_exchange_pointer_slot(
     let _protection = SLOT_PROTECTION.lock();
     let address = slot_addr as *mut usize;
     let mut previous_protection = 0;
+    let mut region = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: The caller identified a live slot. The OS validates page access and
-    // the alignment check permits an atomic pointer-sized comparison on x86.
+    // the alignment check permits an atomic pointer-sized comparison on Windows x86 and x64.
     unsafe {
+        if VirtualQuery(
+            address.cast(),
+            &mut region,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        ) != size_of::<MEMORY_BASIC_INFORMATION>()
+        {
+            return Err("could not query the dispatch slot's page protection");
+        }
+        // Some system vtables share image pages with code. Keep those pages executable
+        // throughout the exchange so another thread can continue running nearby methods.
+        let writable = match region.Protect & 0xFF {
+            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY => {
+                PAGE_EXECUTE_READWRITE
+            }
+            _ => PAGE_READWRITE,
+        };
         if VirtualProtect(
             address.cast(),
             size_of::<usize>(),
-            PAGE_READWRITE,
+            writable,
             &mut previous_protection,
         ) == 0
         {
             return Err("could not make the dispatch slot writable");
         }
-        // Use the native interlocked operation on foreign storage. Ordinary aligned
-        // 32-bit Win32 loads see one complete pointer, old or new, throughout the swap.
-        let previous =
-            InterlockedCompareExchange(address.cast(), replacement as i32, expected as i32)
-                as usize;
+        // The atomic exchange preserves other dispatch writers' updates and publishes a complete pointer.
+        let previous = match AtomicUsize::from_ptr(address).compare_exchange(
+            expected,
+            replacement,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(value) | Err(value) => value,
+        };
         let mut unused = 0;
         let protection_restored = VirtualProtect(
             address.cast(),

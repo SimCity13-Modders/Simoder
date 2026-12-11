@@ -785,6 +785,14 @@ impl IntegratedSimoderRuntime {
         f(&mut guard)
     }
 
+    /// Check native admission without waiting on shutdown that may be draining this request.
+    #[cfg(all(windows, feature = "game-automation", not(test)))]
+    pub(crate) fn native_owner_active_now(&self, owner: SdHandle) -> bool {
+        self.native_host.try_lock().is_some_and(|host| {
+            host.generation_state(owner) == Some(simoder_mods::NativeModuleScopeState::Active)
+        })
+    }
+
     /// Access the decoupled [`HostToolRegistry`] under its lock.
     pub fn with_tool_registry_mut<R>(&self, f: impl FnOnce(&mut HostToolRegistry) -> R) -> R {
         let mut guard = self.tool_registry.lock();

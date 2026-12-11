@@ -22,6 +22,48 @@ are current but not atomic. A queued action that times out before starting is
 canceled; after it starts, a timeout reports an unknown outcome and must not be
 automatically retried. Older tables remain supported without these callbacks.
 
+The diagnostic `simoder-d3d9/game-automation` feature adds a size-checked v6
+callback to the semantic table. The callback admits named operations and owns
+the EAWebKit router. It reuses the bounded owning-thread queue and returns a
+refusal for operations that lack a qualified seam or mutation scope. The
+production feature set keeps the callback disabled. The native module lifecycle
+ABI remains v2. See [the request dispatcher](../../crates/simoder-d3d9/src/game_operations.rs)
+and [the host table](../../crates/simoder-d3d9/src/win32_semantic_abi.rs).
+
+The v6 capture operation delegates to the optional
+[D3D9 adapter](../../crates/simoder-d3d9/src/d3d9_frame.c). The ordinary windowed
+device path qualifies a capture route after a successful presentation to the
+current game-window binding. The renderer copies the primary back buffer only
+for one pending request. It releases its staging surfaces before forwarding
+the original presentation, then confirms the result against the same window
+generation. The requester encodes the sampled RGB data and returns a PNG with
+a capture ID, presentation time and source and output dimensions. A stalled,
+unsupported or lost renderer returns `no_frame`. This path reads GPU contents
+and never falls back to desktop capture. Runtime qualification in the game is pending.
+
+Semantic v7 appends an owner-bound entry for front-end actions and operation
+status. The controller lends a nonblocking permission callback for the duration
+of the native call. The game-thread check requires the active native owner and
+a still-current client authorization revision. The host drops the callback
+borrow before returning, including timeout paths. After commit, host-owned
+status can record a late engine result without touching the controller borrow.
+Handles are generation-safe and scoped to the owner and client registration.
+The host guards menu entry and intro skip. It also guards loading, saving,
+tool selection, camera movement and exit in the locally configured Sandbox.
+Simoder owns the region, box and UID scope. The router checks the native mode,
+UI phase and city identity before dispatch.
+A request to return to the menu or close the game uses the retail save-and-quit
+request and checks the permit and deadline again after the engine confirms the save.
+Runtime acceptance of the city actions is pending. See the [v7 dispatch implementation](../../crates/simoder-d3d9/src/win32_game_operations.rs).
+
+Hosts advertising `ownedCaptureReceipts` also accept `capture-frame` and
+`capture-status` through the owner-bound callback. Simoder retains up to 32
+metadata receipts for 30 seconds from presentation. Each receipt belongs to a
+native owner and client registration and is invalidated by a new window binding,
+a resize or a DPI change. Status checks the binding only. Scene and camera
+continuity require separately qualified game primitives. Earlier v6 captures
+remain available for observation and do not issue a session receipt.
+
 The accepted lifecycle design combines typed events with a managed service scope.
 The 2026-10-25 [Beta script extensions](beta-script-extensions.md) additionally
 require PreHook/PostHook, OverrideFunction and named cross-mod script interception

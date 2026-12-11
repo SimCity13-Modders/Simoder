@@ -58,11 +58,19 @@ unsafe extern "system" {
 
 static PROXY_HMODULE: AtomicUsize = AtomicUsize::new(0);
 static SYSTEM_D3D9_INIT: OnceLock<()> = OnceLock::new();
+#[cfg(feature = "game-automation")]
+static SYSTEM_D3D9_MODULE: AtomicUsize = AtomicUsize::new(0);
 static BOOTSTRAP_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Return whether the game runtime bootstrap was started in this process.
 pub(crate) fn bootstrap_started() -> bool {
     BOOTSTRAP_STARTED.load(Ordering::Acquire)
+}
+
+/// Return the system D3D9 image retained by the proxy's process-lifetime load reference.
+#[cfg(feature = "game-automation")]
+pub(crate) fn system_d3d9_module() -> usize {
+    SYSTEM_D3D9_MODULE.load(Ordering::Acquire)
 }
 
 /// Resolve the exact loaded proxy DLL for its isolated compiler worker.
@@ -104,6 +112,9 @@ pub fn ensure_system_d3d9_loaded() {
                 SetLastError(prev_err);
                 return;
             }
+
+            #[cfg(feature = "game-automation")]
+            SYSTEM_D3D9_MODULE.store(h_orig as usize, Ordering::Release);
 
             let forwarder = global_d3d9_forwarder();
             for &export in crate::exports::all_d3d9_exports() {
@@ -184,7 +195,7 @@ pub fn shutdown_loaded_native_modules() {
 }
 
 /// Confirm that the DLL containing a tested native callback stays mapped until process exit.
-#[cfg(all(target_arch = "x86", feature = "engine-hook-probe"))]
+#[cfg(any(feature = "game-automation", all(target_arch = "x86", feature = "engine-hook-probe")))]
 pub(crate) fn pin_proxy_code(address: *const ()) -> bool {
     // SAFETY: The address is a callback compiled into this proxy. In FROM_ADDRESS mode
     // Windows uses the address to locate the owning module without reading a string.

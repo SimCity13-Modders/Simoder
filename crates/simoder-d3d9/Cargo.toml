@@ -8,6 +8,8 @@ license.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
+# Native DevTool game-operation table. Disabled in the production build.
+game-automation = ["dep:slotmap", "dep:cc", "dep:png", "windows-sys/Win32_UI_WindowsAndMessaging"]
 # Separate observational qualification build for the verified retail x86 build.
 engine-hook-probe = []
 # Temporary one-line loader diagnostic for the compiled `0x0469A3F7` surface lane; off in every
@@ -26,9 +28,11 @@ goblin.workspace = true
 iced-x86.workspace = true
 mlua.workspace = true
 parking_lot.workspace = true
+png = { workspace = true, optional = true }
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+slotmap = { workspace = true, optional = true }
 simoder-core = { path = "../simoder-core" }
 simoder-crash = { path = "../simoder-crash" }
 simoder-formats = { path = "../simoder-formats" }
@@ -41,6 +45,9 @@ walkdir.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[build-dependencies]
+cc = { version = "1.12", optional = true }
 
 [target.'cfg(all(target_arch = "x86", target_os = "windows"))'.dependencies]
 rquickjs = { workspace = true, features = ["bindgen"] }
