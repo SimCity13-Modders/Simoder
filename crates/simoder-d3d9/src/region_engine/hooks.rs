@@ -937,9 +937,10 @@ unsafe extern "thiscall" fn hook_zoning_grid_remove_parcel(this: usize, parcel: 
 
 /// Run the retail point query against the external chunk storage.
 ///
-/// `point` is the caller's `Vec2` (two `f32`), `out` receives up to `max_results` `u32` parcel
-/// keys, and the returned value is the collected count — the retail `PointQuery` shape
-/// (`0x4605AC`..`0x4605C8` read the point; `0x4607B2` writes the keys).
+/// `point` is the caller's `Vec2` (two `f32`), `out` receives up to `max_results` **retail lot-parcel
+/// element ids** — the `[cLotParcel + 0x10]` values captured at insert, exactly what retail writes
+/// (`0x0086_07AF`..`0x0086_07B5`) — and the returned value is the collected count, the retail
+/// `PointQuery` shape (`0x4605AC`..`0x4605C8` read the point; `0x4607B2` writes the ids).
 ///
 /// # Safety
 ///
@@ -1055,11 +1056,20 @@ unsafe fn read_f32(addr: usize) -> f32 {
 
 /// Place or move `parcel` in the external chunk storage (`AddOrUpdateParcel`).
 ///
+/// The **retail lot-parcel element id** is `[cLotParcel + 0x10]`: retail copies it verbatim into the
+/// chunk element's id word (`0x0086_1843`..`0x0086_1854`) and `PointQuery` emits it verbatim into the
+/// caller's output (`0x0086_07AF`..`0x0086_07B5`). The hover resolver then indexes
+/// `[cZoningGame + 0x54]` by `id * 0x4C` (`0x006E_3AA0`), so the store must keep this value and never
+/// substitute a cell/chunk number. The create path assigns the id as the parcel-table element index
+/// (`0x006F_0920`: `[table + slot * 0x4C + 0x10] = slot`), and every re-registration — including the
+/// save-reload parcel restore — calls this consumer again with the live value.
+///
 /// Resolves the parcel's four corner indices (`cLotParcel + 0x00..+0x0C`) through the retail
-/// container, takes their AABB, drops the previous placement, and inserts the parcel key either in
+/// container, takes their AABB, drops the previous placement, and inserts the parcel id either in
 /// the chunk that contains the AABB minimum or — when the span exceeds the grid cell size
-/// (`[this + 0x718]`, the oversized branch at `0x462098`) — in the off-grid store. The parcel's
-/// `mChunkId` / `mSlot` (`+0x44` / `+0x48`) are updated to match.
+/// (`[this + 0x718]`, the oversized branch at `0x0086_2098`) — in the off-grid store. The AABB is
+/// captured alongside the id so the point query can reject parcels that do not contain the point.
+/// The parcel's `mChunkId` / `mSlot` (`+0x44` / `+0x48`) are updated to match.
 ///
 /// # Safety
 ///
@@ -1089,14 +1099,15 @@ unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usiz
     let cell_size = unsafe { read_f32(this + 0x718) };
     // SAFETY: The live parcel; a previous placement is dropped before the new one.
     unsafe { remove_parcel_from_grid(grid, parcel) };
-    // SAFETY: The live parcel key at +0x10.
-    let key = unsafe { std::ptr::read_unaligned((parcel + 0x10) as *const u32) };
+    // SAFETY: The live parcel's retail element id at +0x10.
+    let element_id = unsafe { std::ptr::read_unaligned((parcel + 0x10) as *const u32) };
+    let footprint = [min_x, min_z, max_x, max_z];
     let oversized =
         cell_size.is_finite() && cell_size > 0.0 && (max_x - min_x > cell_size || max_z - min_z > cell_size);
     let placement = if oversized {
         None
     } else {
-        grid.insert_world(key, min_x, min_z)
+        grid.insert_world_footprint(element_id, min_x, min_z, Some(footprint))
     };
     // SAFETY: The live parcel's two 32-bit identity fields.
     unsafe {
@@ -1111,7 +1122,7 @@ unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usiz
                 }
             }
             None => {
-                let slot = grid.insert_unplaced(key);
+                let slot = grid.insert_unplaced(element_id);
                 std::ptr::write_unaligned((parcel + 0x44) as *mut i32, -1);
                 std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
                 #[cfg(feature = "zoning-grid-probe")]
@@ -1234,6 +1245,10 @@ unsafe extern "thiscall" fn hook_zoning_grid_poly_query(
 }
 
 /// Run the retail parcel query: ensure the parcel is placed, then query its own footprint.
+///
+/// The restore branch (`call 0x461650` at `0x46211C`) re-registers an unplaced parcel through
+/// [`upsert_parcel_in_grid`], which captures its current retail element id (`cLotParcel + 0x10`), so a
+/// save-reload restore puts the same id back into the external storage that retail would emit.
 ///
 /// # Safety
 ///

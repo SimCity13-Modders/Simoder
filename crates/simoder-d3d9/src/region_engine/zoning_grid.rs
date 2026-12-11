@@ -62,15 +62,20 @@ const _: () = assert!(std::mem::size_of::<ZoningChunkSlot>() == 36);
 
 /// One element of a chunk's element vector (`0x28` = 40 bytes).
 ///
-/// `AddOrUpdateParcel` (`0x461854`) writes the parcel key at `+0x00`, a zero word at `+0x04`, and
-/// `fill(slot + 8, -1, 8)` over the eight quadrant link words; `RemoveParcel` (`0x460551`) marks a
-/// free slot by writing `-1` to `+0x00`. The `0x28` element stride is what the retail walkers use
-/// (`mSlots + slot * 0x28`, `AddOrUpdateParcel` @ `0x46183D`).
+/// `AddOrUpdateParcel` (`0x0086_1843`..`0x0086_185D`) writes the **retail lot-parcel element id**
+/// at `+0x00`, a zero word at `+0x04`, and `fill(slot + 8, -1, 8)` over the eight quadrant link
+/// words; `RemoveParcel` (`0x0086_0551`) marks a free slot by writing `-1` to `+0x00`. The `0x28`
+/// element stride is what the retail walkers use (`mSlots + slot * 0x28`,
+/// `AddOrUpdateParcel` @ `0x0086_183D`).
+///
+/// The `+0x00` word is the value the `AddOrUpdateParcel` detour reads from `cLotParcel + 0x10` and
+/// the value `PointQuery` copies into the caller's output (`0x0086_07AF`..`0x0086_07B5`); see
+/// [`StoredParcel::element_id`]. It is **not** a chunk index, a cell coordinate or a zone-type code.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ZoningSlotRecord {
-    /// Parcel key at `+0x00`; `-1` marks a free slot.
-    pub key: u32,
+    /// Retail lot-parcel element id at `+0x00`; `-1` marks a free slot.
+    pub element_id: u32,
     /// Word at `+0x04`, zeroed on insert.
     pub reserved_04: u32,
     /// Eight quadrant link words at `+0x08`, initialized to `-1`.
@@ -78,6 +83,40 @@ pub struct ZoningSlotRecord {
 }
 
 const _: () = assert!(std::mem::size_of::<ZoningSlotRecord>() == 40);
+
+/// One stored parcel: the retail element mirror plus the Rust-only query metadata.
+///
+/// Retail keeps only the [`ZoningSlotRecord`] words inside the chunk element; the external store may
+/// keep additional Rust-side data because it never has to be byte-compatible with the inline array.
+/// Two facts are therefore captured at insert time and reused by the queries:
+///
+/// - [`Self::element_id`] — the retail parcel-table element index (`cLotParcel + 0x10`). `PointQuery`
+///   writes this exact `u32` into the caller's buffer, and the retail hover resolver
+///   (`0x006E_3AA0`) indexes `[cZoningGame + 0x54]` by `id * 0x4C`, so it must never be replaced by a
+///   synthetic cell or chunk number.
+/// - [`Self::bounds`] — the world-space AABB of the parcel, used as a precise point pre-filter so a
+///   query cannot report a parcel that does not contain the queried point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoredParcel {
+    /// Retail lot-parcel element id; `u32::MAX` while the slot is free.
+    pub element_id: u32,
+    /// Retail `0x28`-byte element mirror, with [`Self::element_id`] at `+0x00`.
+    pub retail: ZoningSlotRecord,
+    /// World-space `[min_x, min_z, max_x, max_z]` captured at insert; `None` keeps the raster-only
+    /// pre-filter for records inserted without a footprint (unit tests, off-grid store).
+    pub bounds: Option<[f32; 4]>,
+}
+
+/// Whether `point` lies inside the stored world-space footprint `bounds` (inclusive).
+///
+/// The external store captures the exact parcel AABB at insert, so the point query can reject a
+/// record whose conservative `-1` raster link matches but whose footprint does not contain the
+/// point. Retail's raster is a conservative pre-filter and its callers still apply a precise
+/// geometry test; this filter applies that test for the hover path, which trusts the query result.
+fn footprint_contains(bounds: [f32; 4], point: (f32, f32)) -> bool {
+    let [min_x, min_z, max_x, max_z] = bounds;
+    point.0 >= min_x && point.0 <= max_x && point.1 >= min_z && point.1 <= max_z
+}
 
 /// The six static 64-bit raster mask tables the retail zoning walkers index by quadrants.
 ///
@@ -151,10 +190,13 @@ impl RasterMasks {
 /// Retail keeps the element vector at `chunk + 0x14` (`mSlots`, `0x28`-byte [`ZoningSlotRecord`]
 /// elements) with the count at `chunk + 0x10`, and allocates/frees through the chunk helpers
 /// `0x223280` (alloc → slot index) and `0x223480` (free(chunk, slot)). A freed element keeps its
-/// slot with `key = -1` so an index stays stable (`RemoveParcel` @ `0x460551`).
+/// slot with `element_id = -1` so an index stays stable (`RemoveParcel` @ `0x0086_0551`).
+///
+/// Each slot also keeps the Rust-only [`StoredParcel`] metadata: the captured retail element id and
+/// the parcel footprint. Removing a parcel clears both the id and the footprint.
 #[derive(Debug, Clone, Default)]
 pub struct ChunkSlotStore {
-    records: Vec<ZoningSlotRecord>,
+    records: Vec<StoredParcel>,
     free: Vec<u32>,
 }
 
@@ -177,15 +219,21 @@ impl ChunkSlotStore {
         self.records.is_empty()
     }
 
-    /// Allocate a slot for `key`: reuse a freed index when available, otherwise append a fresh one.
+    /// Allocate a slot for `element_id`: reuse a freed index when available, otherwise append a fresh
+    /// one.
     ///
-    /// A new element is exactly the retail insert shape — key at `+0x00`, zero at `+0x04`, and eight
-    /// `-1` link words (`AddOrUpdateParcel` @ `0x461854` / `0x46185D`).
-    pub fn alloc(&mut self, key: u32) -> u32 {
-        let fresh = ZoningSlotRecord {
-            key,
-            reserved_04: 0,
-            links: [-1; 8],
+    /// A new element is exactly the retail insert shape — the retail element id at `+0x00`, zero at
+    /// `+0x04`, and eight `-1` link words (`AddOrUpdateParcel` @ `0x0086_1854` / `0x0086_185D`).
+    /// `bounds` is the Rust-only world AABB used by the point-query pre-filter.
+    pub fn alloc(&mut self, element_id: u32, bounds: Option<[f32; 4]>) -> u32 {
+        let fresh = StoredParcel {
+            element_id,
+            retail: ZoningSlotRecord {
+                element_id,
+                reserved_04: 0,
+                links: [-1; 8],
+            },
+            bounds,
         };
         if let Some(slot) = self.free.pop() {
             self.records[slot as usize] = fresh;
@@ -197,31 +245,43 @@ impl ChunkSlotStore {
         }
     }
 
-    /// Free `slot`, keeping its index stable and reusable (`RemoveParcel` @ `0x460551`).
+    /// Free `slot`, keeping its index stable and reusable (`RemoveParcel` @ `0x0086_0551`).
+    ///
+    /// The captured retail element id and the footprint are cleared to the free sentinel
+    /// (`u32::MAX` / `None`), so a later query can never emit a removed parcel's id.
     ///
     /// Returns `false` when the slot is absent or already free.
     pub fn free(&mut self, slot: u32) -> bool {
         let Some(record) = self.records.get_mut(slot as usize) else {
             return false;
         };
-        if record.key == u32::MAX {
+        if record.element_id == u32::MAX {
             return false;
         }
-        record.key = u32::MAX;
-        record.reserved_04 = 0;
-        record.links = [-1; 8];
+        record.element_id = u32::MAX;
+        record.retail.element_id = u32::MAX;
+        record.retail.reserved_04 = 0;
+        record.retail.links = [-1; 8];
         self.free.push(slot);
         true
     }
 
     /// Record at `slot`, if present.
-    pub fn record(&self, slot: u32) -> Option<&ZoningSlotRecord> {
+    pub fn record(&self, slot: u32) -> Option<&StoredParcel> {
         self.records.get(slot as usize)
     }
 
     /// Mutable record at `slot`, if present.
-    pub fn record_mut(&mut self, slot: u32) -> Option<&mut ZoningSlotRecord> {
+    pub fn record_mut(&mut self, slot: u32) -> Option<&mut StoredParcel> {
         self.records.get_mut(slot as usize)
+    }
+
+    /// Captured retail element id at `slot`; `None` for an absent or freed slot.
+    pub fn element_id(&self, slot: u32) -> Option<u32> {
+        self.records
+            .get(slot as usize)
+            .map(|record| record.element_id)
+            .filter(|element_id| *element_id != u32::MAX)
     }
 
     /// Number of reusable free slots.
@@ -308,44 +368,73 @@ impl ExternalZoningGrid {
         &self.unplaced_slots
     }
 
-    /// Insert `key` into the chunk store at `chunk_index`, returning its slot.
+    /// Insert the retail `element_id` into the chunk store at `chunk_index`, returning its slot.
     ///
     /// This is the retail place step: `AddOrUpdateParcel` allocates a slot in the target chunk
-    /// (`0x223280`), writes the parcel key and the eight `-1` raster links, and stores the slot in
-    /// `cLotParcel::mSlot`. `None` means `chunk_index` is outside the grid.
-    pub fn insert_at(&mut self, chunk_index: usize, key: u32) -> Option<u32> {
-        self.slot_store_mut(chunk_index)
-            .map(|store| store.alloc(key))
+    /// (`0x223280`), writes the parcel element id and the eight `-1` raster links, and stores the
+    /// slot in `cLotParcel::mSlot`. `None` means `chunk_index` is outside the grid. The record keeps
+    /// no footprint, so a point query falls back to the raster-only pre-filter.
+    pub fn insert_at(&mut self, chunk_index: usize, element_id: u32) -> Option<u32> {
+        self.insert_at_footprint(chunk_index, element_id, None)
     }
 
-    /// Insert `key` into the off-grid store used for parcels larger than one chunk.
+    /// Insert the retail `element_id` with its world-space footprint into the chunk store.
     ///
-    /// `AddOrUpdateParcel`'s oversized branch (`0x462098`) allocates on `mUnplacedParcels` instead.
-    pub fn insert_unplaced(&mut self, key: u32) -> u32 {
-        self.unplaced_slots_mut().alloc(key)
+    /// `bounds` is `[min_x, min_z, max_x, max_z]`; the point query uses it as a precise pre-filter so
+    /// the returned id always denotes a parcel whose footprint contains the queried point.
+    pub fn insert_at_footprint(
+        &mut self,
+        chunk_index: usize,
+        element_id: u32,
+        bounds: Option<[f32; 4]>,
+    ) -> Option<u32> {
+        self.slot_store_mut(chunk_index)
+            .map(|store| store.alloc(element_id, bounds))
     }
 
-    /// Place `key` at world `(x, z)` into its chunk, returning `(chunk index, slot)`.
+    /// Insert the retail `element_id` into the off-grid store used for parcels larger than one chunk.
+    ///
+    /// `AddOrUpdateParcel`'s oversized branch (`0x0086_2098`) allocates on `mUnplacedParcels` instead.
+    pub fn insert_unplaced(&mut self, element_id: u32) -> u32 {
+        self.unplaced_slots_mut().alloc(element_id, None)
+    }
+
+    /// Place the retail `element_id` at world `(x, z)` into its chunk, returning `(chunk, slot)`.
     ///
     /// The cell comes from the retail `Init` origin and `256 m` chunk width and **saturates** into
     /// `0..=grid_side - 1` like the retail write clamp (`0x0086_1794`, `cmp eax, 6`), so a parcel
     /// on the east/south edge strip lands in the last chunk and one west/north of the origin lands
     /// in chunk 0. `None` only for a degenerate grid; the off-grid store is reserved for the
-    /// oversized-AABB branch (`0x0086_2098`).
-    pub fn insert_world(&mut self, key: u32, x: f32, z: f32) -> Option<(usize, u32)> {
+    /// oversized-AABB branch (`0x0086_2098`). The record keeps no footprint.
+    pub fn insert_world(&mut self, element_id: u32, x: f32, z: f32) -> Option<(usize, u32)> {
+        self.insert_world_footprint(element_id, x, z, None)
+    }
+
+    /// Place the retail `element_id` with its world-space footprint into its chunk.
+    ///
+    /// The chunk is the one containing `(x, z)` (the retail AABB minimum); `bounds` is
+    /// `[min_x, min_z, max_x, max_z]` and is used by the point query as a precise pre-filter.
+    pub fn insert_world_footprint(
+        &mut self,
+        element_id: u32,
+        x: f32,
+        z: f32,
+        bounds: Option<[f32; 4]>,
+    ) -> Option<(usize, u32)> {
         let (cx, cz) = self.world_to_chunk_checked(x, z)?;
         let chunk = self.chunk_index(cx, cz)?;
-        let slot = self.insert_at(chunk, key)?;
+        let slot = self.insert_at_footprint(chunk, element_id, bounds)?;
         Some((chunk, slot))
     }
 
-    /// Collect up to `max` parcel keys in the chunks overlapped by the polygon's AABB.
+    /// Collect up to `max` retail parcel element ids in the chunks overlapped by the polygon's AABB.
     ///
     /// Retail `PolyQuery` (`0x460C10`) takes the polygon points (`this`, `const Vec2*`, `count`,
     /// `max_results`, `out`; `ret 16`), derives their AABB, walks the overlapped raster chunks and
     /// tests each slot against the quadrant mask. The raster is a conservative filter — retail
     /// inserts seed the links with `-1` — so this implementation returns every used record of the
-    /// overlapped chunks and the caller applies the precise polygon test.
+    /// overlapped chunks and the caller applies the precise polygon test. The emitted values are the
+    /// [retail element ids](StoredParcel::element_id) captured at insert, never chunk/cell indices.
     pub fn poly_query(&self, points: &[(f32, f32)], out: &mut Vec<u32>, max: usize) -> usize {
         out.clear();
         if points.is_empty() || max == 0 || self.grid_side == 0 {
@@ -374,10 +463,10 @@ impl ExternalZoningGrid {
                 let Some(record) = store.record(slot) else {
                     continue;
                 };
-                if record.key == u32::MAX {
+                if record.element_id == u32::MAX {
                     continue;
                 }
-                out.push(record.key);
+                out.push(record.element_id);
                 if out.len() >= max {
                     return out.len();
                 }
@@ -504,13 +593,17 @@ impl ExternalZoningGrid {
         out
     }
 
-    /// The retail `2 × 2` chunk neighbourhood around a query cell, clipped to the grid.
+    /// The retail `2 × 2` chunk neighbourhood around a query cell, in the retail visit order.
     ///
     /// Retail `PointQuery` (and `PolyQuery`) walks `cell - 1 ..= cell` on both axes — at most four
     /// chunks — and skips every index `>= 7` because the inline array has seven buckets per axis
     /// (`0x0086_0720` / `0x0086_07EA`). The external grid generalises the skip to
     /// `>= grid_side`, so the last spatial unit (`cell == grid_side`) only visits the last chunk
     /// with the odd quadrant. The query cell is clamped to `0..=grid_side` first.
+    ///
+    /// The axes are visited **X outer, Z inner** (`0x0086_0720`..`0x0086_07F5` increments the query
+    /// X at the outer loop and the Z at the inner one, adding `7` chunk indices per inner step), so
+    /// the emitted id order matches the retail walk exactly.
     pub fn chunk_neighborhood(&self, cell_x: u32, cell_z: u32) -> Vec<usize> {
         let mut out = Vec::with_capacity(4);
         if self.grid_side == 0 {
@@ -519,28 +612,33 @@ impl ExternalZoningGrid {
         let cell_x = cell_x.min(self.grid_side);
         let cell_z = cell_z.min(self.grid_side);
         let last_chunk = self.grid_side - 1;
-        for z in cell_z.saturating_sub(1)..=cell_z {
-            if z > last_chunk {
+        for x in cell_x.saturating_sub(1)..=cell_x {
+            if x > last_chunk {
                 continue;
             }
-            let row = (z as usize) * (self.grid_side as usize);
-            for x in cell_x.saturating_sub(1)..=cell_x {
-                if x > last_chunk {
+            for z in cell_z.saturating_sub(1)..=cell_z {
+                if z > last_chunk {
                     continue;
                 }
-                out.push(row + (x as usize));
+                out.push((z as usize) * (self.grid_side as usize) + (x as usize));
             }
         }
         out
     }
 
-    /// Collect up to `max` parcel keys whose quadrant raster intersects the point mask.
+    /// Collect up to `max` retail parcel element ids whose footprint contains the point.
     ///
     /// Mirrors retail `PointQuery` (`0x0086_05A0`): map the point to its spatial cell, derive the
     /// quadrant and the 64-bit mask from the **sub-cell** offset inside that chunk
     /// (`0x0086_067F`..`0x0086_06F5`), walk the `2 × 2` chunk neighbourhood, and for every used
     /// slot record test `(links[quadrant*2] & mask_a) | (links[quadrant*2+1] & mask_b)`. A non-zero
-    /// result appends the parcel key.
+    /// result appends the [retail element id](StoredParcel::element_id) captured at insert.
+    ///
+    /// The external store additionally keeps each parcel's world-space AABB, so a record whose
+    /// conservative `-1` raster link matches but whose footprint does not contain the point is
+    /// skipped. Without that filter the query would be a pure chunk superset, and the hover
+    /// resolver's nearest-visible choice (`0x007E_2C90`) could latch onto a different parcel of the
+    /// same `2 × 2` window — the reported far-from-cursor zone highlight.
     pub fn point_query(&self, x: f32, z: f32, out: &mut Vec<u32>, max: usize) -> usize {
         out.clear();
         if max == 0 || self.grid_side == 0 {
@@ -567,16 +665,22 @@ impl ExternalZoningGrid {
                 let Some(record) = store.record(slot) else {
                     continue;
                 };
-                if record.key == u32::MAX {
+                if record.element_id == u32::MAX {
                     continue;
                 }
-                let low = record.links[quadrant * 2] as u32;
-                let high = record.links[quadrant * 2 + 1] as u32;
-                if (low & mask_a) | (high & mask_b) != 0 {
-                    out.push(record.key);
-                    if out.len() >= max {
-                        return out.len();
-                    }
+                let low = record.retail.links[quadrant * 2] as u32;
+                let high = record.retail.links[quadrant * 2 + 1] as u32;
+                if (low & mask_a) | (high & mask_b) == 0 {
+                    continue;
+                }
+                if let Some(bounds) = record.bounds
+                    && !footprint_contains(bounds, (x, z))
+                {
+                    continue;
+                }
+                out.push(record.element_id);
+                if out.len() >= max {
+                    return out.len();
                 }
             }
         }
@@ -694,15 +798,15 @@ mod raster_tests {
     #[test]
     fn slot_record_matches_the_retail_element_layout() {
         assert_eq!(std::mem::size_of::<ZoningSlotRecord>(), 40);
-        assert_eq!(std::mem::offset_of!(ZoningSlotRecord, key), 0);
+        assert_eq!(std::mem::offset_of!(ZoningSlotRecord, element_id), 0);
         assert_eq!(std::mem::offset_of!(ZoningSlotRecord, reserved_04), 4);
         assert_eq!(std::mem::offset_of!(ZoningSlotRecord, links), 8);
         let record = ZoningSlotRecord {
-            key: 7,
+            element_id: 7,
             reserved_04: 0,
             links: [-1; 8],
         };
-        assert_eq!(record.key, 7);
+        assert_eq!(record.element_id, 7);
         assert!(record.links.iter().all(|link| *link == -1));
     }
 
@@ -757,25 +861,30 @@ mod raster_tests {
     #[test]
     fn slot_store_reuses_freed_indices() {
         let mut store = ChunkSlotStore::new();
-        let first = store.alloc(11);
-        let second = store.alloc(22);
+        let first = store.alloc(11, None);
+        let second = store.alloc(22, None);
         assert_eq!((first, second), (0, 1));
         assert_eq!(store.len(), 2);
-        assert_eq!(store.record(first).unwrap().key, 11);
+        assert_eq!(store.record(first).unwrap().element_id, 11);
+        assert_eq!(store.record(first).unwrap().retail.element_id, 11);
         assert!(
             store
                 .record(first)
                 .unwrap()
+                .retail
                 .links
                 .iter()
                 .all(|link| *link == -1)
         );
+        assert_eq!(store.element_id(first), Some(11));
         assert!(store.free(first));
-        assert_eq!(store.record(first).unwrap().key, u32::MAX);
+        assert_eq!(store.record(first).unwrap().element_id, u32::MAX);
+        assert_eq!(store.record(first).unwrap().retail.element_id, u32::MAX);
+        assert_eq!(store.element_id(first), None);
         assert_eq!(store.free_len(), 1);
-        let third = store.alloc(33);
+        let third = store.alloc(33, None);
         assert_eq!(third, first, "a freed index is reused");
-        assert_eq!(store.record(third).unwrap().key, 33);
+        assert_eq!(store.record(third).unwrap().element_id, 33);
         assert!(store.free(second));
         assert!(!store.free(second), "a double free is rejected");
         assert!(!store.free(9), "an absent slot is rejected");
@@ -810,7 +919,7 @@ mod raster_tests {
         assert_eq!(RasterMasks::point_mask(8, 8), (0, 0));
     }
 
-    /// The point-query neighbourhood is the retail clipped `2 × 2` of chunks.
+    /// The point-query neighbourhood is the retail clipped `2 × 2` of chunks, visited X-major.
     #[test]
     fn point_query_neighbourhood_is_the_clipped_two_by_two() {
         let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
@@ -819,10 +928,10 @@ mod raster_tests {
         // Cell 0 has no `cell - 1` predecessor: only chunk 0 is walked.
         assert_eq!(grid.chunk_neighborhood(0, 0), vec![0]);
         // An interior cell walks `cell - 1 ..= cell` on both axes (4 chunks, including the
-        // lower-left diagonal), never `cell + 1`.
+        // lower-left diagonal), never `cell + 1`, in the retail X-outer/Z-inner order.
         assert_eq!(
             grid.chunk_neighborhood(7, 7),
-            vec![6 * 15 + 6, 6 * 15 + 7, 7 * 15 + 6, 7 * 15 + 7]
+            vec![6 * 15 + 6, 7 * 15 + 6, 6 * 15 + 7, 7 * 15 + 7]
         );
         // The last spatial unit (cell 15) belongs to the odd quadrant of chunk 14; the walk skips
         // every cell index >= 15.
@@ -838,24 +947,50 @@ mod raster_tests {
         let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
         let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
         let store = grid.slot_store_mut(0).unwrap();
-        let slot = store.alloc(0x1234);
-        assert_eq!(store.record(slot).unwrap().links, [-1; 8]);
+        let slot = store.alloc(0x1234, None);
+        assert_eq!(store.record(slot).unwrap().retail.links, [-1; 8]);
         let mut out = Vec::new();
         let count = grid.point_query(-1024.0 + 10.0, -1024.0 + 10.0, &mut out, 8);
         assert_eq!(count, 1);
         assert_eq!(out, vec![0x1234]);
-        // A freed slot no longer matches.
+        // A freed slot no longer matches and its captured id is cleared.
         grid.slot_store_mut(0).unwrap().free(slot);
+        assert_eq!(grid.slot_store(0).unwrap().element_id(slot), None);
         assert_eq!(grid.point_query(-1024.0 + 10.0, -1024.0 + 10.0, &mut out, 8), 0);
         // A point beyond the grid saturates to the last spatial cell, where the sub-cell offset is
         // clamped to 8 and the retail mask is zero, so nothing is collected.
         assert_eq!(grid.point_query(1_000_000.0, 1_000_000.0, &mut out, 8), 0);
     }
 
+    /// The retail element id round-trips through insert → point query as an exact `u32`.
+    ///
+    /// The id is the value retail writes into the chunk element (`cLotParcel + 0x10`), never a chunk
+    /// or cell index. A record inserted with a footprint is filtered precisely, so the query emits
+    /// exactly the stored id.
+    #[test]
+    fn point_query_emits_the_captured_retail_element_id() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        for (id, offset) in [(0u32, 0.0f32), (0x2A1F, 37.0), (0xDEAD_BEEF, 411.0)] {
+            let x = -1024.0 + 2.0 * 256.0 + offset;
+            let z = -1024.0 + 3.0 * 256.0 + offset;
+            let bounds = [x, z, x + 20.0, z + 20.0];
+            grid.insert_world_footprint(id, x, z, Some(bounds))
+                .expect("inside the grid");
+            let mut out = Vec::new();
+            assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
+            assert_eq!(out, vec![id], "id {id:#X} must round-trip exactly");
+            // The emitted value is the retail id, not the chunk index it happens to be stored in.
+            assert_ne!(out[0], (3 * 15 + 2) as u32);
+        }
+    }
+
     /// A query in chunk column `>= 8` still matches: the mask must not use the chunk column.
     ///
     /// With the city origin at `-4096` (`8 km`) every point with `x > -2048` sits in a chunk column
     /// of 8 or more, i.e. most of the city; before the fix those queries returned no hits at all.
+    /// This also pins the cell → id mapping for those columns: the emitted `u32` is the captured
+    /// retail element id, not `chunk_index` and not `cell_x/cell_z`.
     #[test]
     fn point_query_hits_chunk_columns_past_eight() {
         let profile = CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap();
@@ -864,12 +999,15 @@ mod raster_tests {
         for column in [8u32, 15, 20, 30] {
             let x = -4096.0 + column as f32 * 256.0 + 100.0;
             let z = -4096.0 + 3.0 * 256.0 + 100.0;
-            let key = 0x1000 + column;
-            let (chunk, _) = grid.insert_world(key, x, z).expect("inside the grid");
+            let element_id = 0x1000 + column;
+            let bounds = [x, z, x + 10.0, z + 10.0];
+            let (chunk, _) = grid
+                .insert_world_footprint(element_id, x, z, Some(bounds))
+                .expect("inside the grid");
             assert_eq!(chunk, 3 * 31 + column as usize);
             let mut out = Vec::new();
             assert_eq!(grid.point_query(x, z, &mut out, 8), 1, "column {column}");
-            assert_eq!(out, vec![key], "column {column}");
+            assert_eq!(out, vec![element_id], "column {column}");
         }
     }
 
@@ -880,18 +1018,46 @@ mod raster_tests {
         let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
         let x = -1024.0 + 2.0 * 256.0 + 100.0;
         let z = -1024.0 + 3.0 * 256.0 + 100.0;
-        let (chunk, _) = grid.insert_world(0x55, x, z).expect("inside the grid");
+        let bounds = [x, z, x + 10.0, z + 10.0];
+        let (chunk, _) = grid
+            .insert_world_footprint(0x55, x, z, Some(bounds))
+            .expect("inside the grid");
         assert_eq!(chunk, 3 * 15 + 2);
         let mut out = Vec::new();
         assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
         assert_eq!(out, vec![0x55]);
     }
 
+    /// The footprint pre-filter rejects a raster-superset neighbour in the same `2 × 2` window.
+    ///
+    /// The retail insert seeds the links with `-1`, so the raster alone matches every record of the
+    /// walked chunks. Without the captured footprint the query would report the neighbouring
+    /// parcel as well and the hover resolver's nearest-visible choice could highlight it instead of
+    /// the parcel under the cursor — the reported far-from-cursor zone highlight.
+    #[test]
+    fn point_query_footprint_filter_excludes_window_neighbours() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        // Parcel A sits in cell (5, 5); parcel B in the diagonal cell (4, 4), which the walk visits.
+        let a = (-1024.0 + 5.0 * 256.0 + 10.0, -1024.0 + 5.0 * 256.0 + 10.0);
+        let b = (-1024.0 + 4.0 * 256.0 + 10.0, -1024.0 + 4.0 * 256.0 + 10.0);
+        grid.insert_world_footprint(0xA, a.0, a.1, Some([a.0, a.1, a.0 + 20.0, a.1 + 20.0]))
+            .unwrap();
+        grid.insert_world_footprint(0xB, b.0, b.1, Some([b.0, b.1, b.0 + 20.0, b.1 + 20.0]))
+            .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(grid.point_query(a.0 + 5.0, a.1 + 5.0, &mut out, 8), 1);
+        assert_eq!(out, vec![0xA]);
+        // A point in neither footprint collects nothing even though both rasters match.
+        assert_eq!(grid.point_query(a.0 + 100.0, a.1 + 100.0, &mut out, 8), 0);
+    }
+
     /// The walk is the retail `2 × 2` (`cell - 1 ..= cell`) window, never `cell + 1`.
     ///
     /// A record in the lower-left diagonal chunk is returned (retail walks it) while records in the
     /// east, south and south-east chunks are not. At cell 0 there is no lower neighbour at all, so a
-    /// record in the `(1, 1)` diagonal chunk must not be returned.
+    /// record in the `(1, 1)` diagonal chunk must not be returned. Records inserted without a
+    /// footprint keep the raster-only pre-filter.
     #[test]
     fn point_query_walks_only_the_two_by_two_window() {
         let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
@@ -906,14 +1072,15 @@ mod raster_tests {
             (5.0, 6.0),
             (6.0, 6.0),
         ];
-        for (key, (cx, cz)) in (0xA0u32..).zip(cells) {
+        for (element_id, (cx, cz)) in (0xA0u32..).zip(cells) {
             let (x, z) = point(cx, cz);
-            grid.insert_world(key, x, z).expect("inside the grid");
+            grid.insert_world(element_id, x, z)
+                .expect("inside the grid");
         }
         let (x, z) = point(5.0, 5.0);
         let mut out = Vec::new();
         assert_eq!(grid.point_query(x, z, &mut out, 16), 4);
-        out.sort_unstable();
+        // X-outer, Z-inner retail order, rising slot index inside each chunk.
         assert_eq!(out, vec![0xA0, 0xA1, 0xA2, 0xA3]);
 
         // Cell 0 has no `cell - 1` chunk: the (1, 1) diagonal is out of the walk.
@@ -975,13 +1142,17 @@ mod raster_tests {
         let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
         let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
         let slot = grid.insert_at(5, 0xAB).expect("chunk 5 is inside the grid");
-        assert_eq!(grid.slot_store(5).unwrap().record(slot).unwrap().key, 0xAB);
+        assert_eq!(
+            grid.slot_store(5).unwrap().record(slot).unwrap().element_id,
+            0xAB
+        );
         assert!(grid.insert_at(999, 0xAB).is_none());
         let unplaced = grid.insert_unplaced(0xCD);
         assert_eq!(
-            grid.unplaced_slots().record(unplaced).unwrap().key,
+            grid.unplaced_slots().record(unplaced).unwrap().element_id,
             0xCD
         );
+        assert_eq!(grid.unplaced_slots().element_id(unplaced), Some(0xCD));
     }
 
     /// `zoning-grid-probe`: the manager reports the off-grid store length and `None` when no
@@ -1009,9 +1180,9 @@ mod raster_tests {
         assert_eq!(manager.unplaced_element_count(), None);
     }
 
-    /// Placing by world position lands the key in the chunk that contains it.
+    /// Placing by world position lands the element id in the chunk that contains it.
     #[test]
-    fn insert_world_places_the_key_in_its_chunk() {
+    fn insert_world_places_the_element_id_in_its_chunk() {
         let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
         let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
         let x = -1024.0 + 2.0 * 256.0 + 10.0;
@@ -1019,7 +1190,7 @@ mod raster_tests {
         let (chunk, slot) = grid.insert_world(0x77, x, z).expect("inside the grid");
         assert_eq!(chunk, 3 * 15 + 2);
         assert_eq!(
-            grid.slot_store(chunk).unwrap().record(slot).unwrap().key,
+            grid.slot_store(chunk).unwrap().record(slot).unwrap().element_id,
             0x77
         );
         // A far point saturates into the last chunk like the retail write clamp.
@@ -1029,15 +1200,23 @@ mod raster_tests {
         assert_eq!(clamped, 14 * 15 + 14);
     }
 
-    /// The polygon query returns the used records of the overlapped chunks.
+    /// The polygon query returns the captured ids of the overlapped chunks, in the same order and
+    /// with the same count as the point queries at the parcel positions.
     #[test]
-    fn poly_query_collects_the_overlapped_chunks() {
+    fn poly_query_ordering_and_count_parity_with_point_queries() {
         let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
         let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
-        let first = grid.insert_world(0xA1, -1024.0 + 20.0, -1024.0 + 20.0).unwrap();
-        let second = grid.insert_world(0xB2, -1024.0 + 300.0, -1024.0 + 20.0).unwrap();
-        assert_eq!(first.0, 0);
-        assert_eq!(second.0, 1);
+        let first = (-1024.0 + 20.0, -1024.0 + 20.0);
+        let second = (-1024.0 + 300.0, -1024.0 + 20.0);
+        let bounds = |(x, z): (f32, f32)| [x, z, x + 10.0, z + 10.0];
+        let first_chunk = grid
+            .insert_world_footprint(0xA1, first.0, first.1, Some(bounds(first)))
+            .unwrap();
+        let second_chunk = grid
+            .insert_world_footprint(0xB2, second.0, second.1, Some(bounds(second)))
+            .unwrap();
+        assert_eq!(first_chunk.0, 0);
+        assert_eq!(second_chunk.0, 1);
         let mut out = Vec::new();
         // A polygon covering only the first chunk.
         let count = grid.poly_query(
@@ -1047,15 +1226,85 @@ mod raster_tests {
         );
         assert_eq!(count, 1);
         assert_eq!(out, vec![0xA1]);
-        // A polygon covering both chunks.
+        // A polygon covering both chunks: the count matches the union of the per-parcel point
+        // queries, and the order is deterministic across calls.
         let count = grid.poly_query(
             &[(-1024.0, -1024.0), (-1024.0 + 600.0, -1024.0 + 100.0)],
             &mut out,
             16,
         );
         assert_eq!(count, 2);
-        assert_eq!(out.len(), 2);
+        let poly_ids = out.clone();
+        let mut point_ids = Vec::new();
+        for (x, z) in [first, second] {
+            let mut hits = Vec::new();
+            assert_eq!(grid.point_query(x, z, &mut hits, 8), 1);
+            point_ids.extend(hits);
+        }
+        point_ids.sort_unstable();
+        let mut poly_sorted = poly_ids.clone();
+        poly_sorted.sort_unstable();
+        assert_eq!(poly_sorted, point_ids, "poly/point id parity");
+        let mut again = Vec::new();
+        assert_eq!(
+            grid.poly_query(
+                &[(-1024.0, -1024.0), (-1024.0 + 600.0, -1024.0 + 100.0)],
+                &mut again,
+                16
+            ),
+            2
+        );
+        assert_eq!(again, poly_ids, "poly query order is stable");
         // An empty polygon collects nothing.
         assert_eq!(grid.poly_query(&[], &mut out, 16), 0);
+    }
+
+    /// Removing a parcel clears its captured retail element id.
+    #[test]
+    fn remove_clears_the_captured_element_id() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        let x = -1024.0 + 2.0 * 256.0 + 10.0;
+        let z = -1024.0 + 3.0 * 256.0 + 10.0;
+        let (chunk, slot) = grid
+            .insert_world_footprint(0x4242, x, z, Some([x, z, x + 5.0, z + 5.0]))
+            .unwrap();
+        let mut out = Vec::new();
+        assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
+        assert_eq!(out, vec![0x4242]);
+        assert!(grid.slot_store_mut(chunk).unwrap().free(slot));
+        assert_eq!(grid.slot_store(chunk).unwrap().element_id(slot), None);
+        assert_eq!(grid.point_query(x, z, &mut out, 8), 0);
+        // Re-inserting in the same slot captures the new retail id.
+        let reused = grid.slot_store_mut(chunk).unwrap().alloc(0x5151, Some([x, z, x + 5.0, z + 5.0]));
+        assert_eq!(reused, slot);
+        assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
+        assert_eq!(out, vec![0x5151]);
+    }
+
+    /// The city-reload restore path re-registers the parcel's current retail element id.
+    ///
+    /// `ParcelQuery` re-places an unplaced parcel through `AddOrUpdateParcel` (`call 0x461650` at
+    /// `0x46211C`); the store captures `cLotParcel + 0x10` again, so the restored record emits the
+    /// same id retail would. This models that transition: the parcel starts in the off-grid store
+    /// and is re-registered into its chunk with the same id and footprint.
+    #[test]
+    fn restore_path_re_registers_the_same_element_id() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        let x = -1024.0 + 6.0 * 256.0 + 10.0;
+        let z = -1024.0 + 7.0 * 256.0 + 10.0;
+        let unplaced = grid.insert_unplaced(0x7777);
+        assert_eq!(grid.unplaced_slots().element_id(unplaced), Some(0x7777));
+        // The restore branch drops the off-grid copy and inserts into the owning chunk.
+        assert!(grid.unplaced_slots_mut().free(unplaced));
+        let (chunk, slot) = grid
+            .insert_world_footprint(0x7777, x, z, Some([x, z, x + 8.0, z + 8.0]))
+            .expect("inside the grid");
+        assert_eq!(chunk, 7 * 15 + 6);
+        let mut out = Vec::new();
+        assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
+        assert_eq!(out, vec![0x7777]);
+        assert_eq!(grid.slot_store(chunk).unwrap().element_id(slot), Some(0x7777));
     }
 }

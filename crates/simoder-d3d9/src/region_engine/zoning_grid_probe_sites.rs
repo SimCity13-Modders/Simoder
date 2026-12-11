@@ -28,8 +28,9 @@
 //! | element vector `begin` | `+0x6F8` | `0x0046_057B` (free path reads it) |
 //!
 //! Unlike a grid chunk, whose element vector holds `0x28`-byte [`super::zoning_grid::ZoningSlotRecord`]
-//! raster records, the unplaced element vector stores the `u32` parcel key at a 4-byte stride
-//! (`0x0086_20E0` stores the key through `[edx + slot*4]`). The external
+//! raster records, the unplaced element vector stores the `u32` retail parcel element id (the same
+//! `cLotParcel + 0x10` value a chunk record carries at `+0x00`) at a 4-byte stride
+//! (`0x0086_20E0` stores the id through `[edx + slot*4]`). The external
 //! [`super::ExternalZoningGrid`] mirrors the list as a Rust-owned record store, so the probe's
 //! `unplaced_now` counts records: the same element count retail keeps at `+0x6F4`.
 //!
@@ -98,7 +99,7 @@ pub const UNPLACED_LIST_OFFSET: usize = 0x6E4;
 /// `cZoningGrid` offset of the `mUnplacedParcels` element count (`Init` zeroes it).
 pub const UNPLACED_LIST_COUNT_OFFSET: usize = 0x6F4;
 
-/// `cZoningGrid` offset of the `mUnplacedParcels` element-vector `begin` (4-byte parcel keys).
+/// `cZoningGrid` offset of the `mUnplacedParcels` element-vector `begin` (4-byte retail element ids).
 pub const UNPLACED_LIST_ELEMENTS_OFFSET: usize = 0x6F8;
 
 /// Module-relative RVA of the unplaced slot allocator the oversized insert calls

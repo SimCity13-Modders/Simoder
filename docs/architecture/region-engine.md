@@ -887,7 +887,7 @@ never replace the retail path, and the summary is written to the loader log from
 
 The measured object is the retail `mUnplacedParcels` list at `[cZoningGrid + 0x6E4]`, whose recovered
 layout is the same 36-byte chunk-slot header as a grid chunk (element count `+0x6F4`, element vector
-`+0x6F8`, with `u32` parcel keys). The probe pins that derivation to ten verified `10.3.6.0` retail
+`+0x6F8`, with `u32` retail parcel element ids). The probe pins that derivation to ten verified `10.3.6.0` retail
 windows: the cell-size threshold `0x0046_1751`, the two oversized `ja` comparisons `0x0046_1760` /
 `0x0046_176D` that both branch to `0x0046_2098`, the branch body and its `+0x6E4` insert plus slot
 allocation (`0x0046_20B1` / `0x0046_20BD`), `Init`'s header/count zeroing (`0x0046_0911` /
@@ -1254,13 +1254,18 @@ per-instance environment gate active) and the dev-only
 - The vanilla `2 048 m` path stays untouched: a retail city loads with no external grid
   initialisation and its single `AddOrUpdateParcel` call forwards to the retail body
   (`update=1/0`).
-- `PolyQuery` is **not** validated at its own detour entry: its counter stayed `0` on all three
-  sizes while the internal poly query ran as the nested step of each dispatched `ParcelQuery`. The
-  detour installation is covered by the byte-level tests, but a live multi-cell selection has not
-  been exercised — the host desktop was locked, so mouse buttons never committed.
-- RCI zoning, bulldoze and a parcel crossing a chunk boundary are likewise still unvalidated; the
-  oversized/unplaced parcel path now has probe counters ready for a live run (see
-  [Still open](#still-open)).
+- `PolyQuery` is validated live through its own detour entry on the `26`-patch build: a
+  mouse-driven multi-cell selection produced `poly=1895/1895` (all calls dispatched) while the
+  counter previously stayed `0`.
+- RCI zoning, bulldoze and multi-chunk parcel placement are validated live on the `8 192 m` city:
+  real mouse input produced `inserts=557` (`update=557/557`), `removals=356` (`remove=356/356`) and
+  a touched-chunk span of `23..953` across the `961`-chunk grid, all `100 %` dispatched.
+- The oversized/unplaced parcel path is instrumented (`unplaced_calls`, `unplaced_now`,
+  `unplaced_max_span`); the exercised cities never created such a parcel, so the counters report
+  `unplaced_calls=0 unplaced_now=0 unplaced_max_span=none` rather than a reproduced case.
+- Remaining user-visible defects of the custom city are tracked outside this dispatch:
+  the zone-overlay highlight offset (`MiamiCenter/Simoder#76`) and the control-map ghost /
+  invisible blocking geometry (`MiamiCenter/Simoder#77`).
 
 Recovery notes behind the implementation (kept for the next revision of the raster refinement):
 
@@ -1304,13 +1309,36 @@ Recovery notes behind the implementation (kept for the next revision of the rast
    (`cZoningGame` dtor releases `mUnplacedParcels` slots outside `cZoningGrid`).
 5. `ParcelQuery`'s hit-limit branch, which also touches `mChunks`/`mUnplacedParcels` directly.
 
+### Parcel element ids and the query output
+
+`PointQuery`, `PolyQuery` and `ParcelQuery` emit **retail lot-parcel element ids**, never chunk or cell
+indices. Retail `AddOrUpdateParcel` copies `[cLotParcel + 0x10]` into the chunk element's id word
+(`0x0086_1843`..`0x0086_1854`), `PointQuery` copies that word into the caller's buffer
+(`0x0086_07AF`..`0x0086_07B5`), and the hover resolver (`0x006E_3AA0`) indexes
+`[cZoningGame + 0x54]` by `id * 0x4C`. The create path (`0x006F_0920`) assigns the id as the
+parcel-table element index (`[table + slot * 0x4C + 0x10] = slot`), validated against the parallel id
+vector at `[cZoningGame + 0x44]`; a save reload re-creates the table and re-registers every parcel
+through `AddOrUpdateParcel`, so each restore captures the new live id.
+
+The external store captures the id at insert (`StoredParcel::element_id`) for every dispatched path
+that receives the `cLotParcel*`: `AddOrUpdateParcel` (`0x0086_1650`), the `ParcelQuery` restore branch
+(`call 0x461650` at `0x0046_211C`) and `RemoveParcel` (which clears it). `PointQuery`/`PolyQuery` have
+no parcel pointer — they only receive the grid and query geometry — so they can only emit the value
+captured earlier; that is why the capture must happen at insert.
+
 ### Raster semantics
 
 A retail insert fills the eight link words with `-1` (`memset32` at `0x008F_1C70`) and clips them by
-subtraction from "fully occupied", so a record matches every non-zero query mask. The raster is
-therefore a **conservative pre-filter** and the caller still applies the precise geometry test. The
-Rust store keeps that initialization, which preserves query results; refining the masks with the
-insert tables is a performance optimisation, not a correctness requirement.
+subtraction from "fully occupied". The raster is a **conservative pre-filter** — it cannot select the
+parcel under the cursor by itself — and the retail callers apply a precise geometry test. The Rust
+store keeps the `-1` initialization (the insert-table span arithmetic is still unrecovered), but it
+also captures each parcel's world-space AABB at insert and uses it as an exact point pre-filter in
+`ExternalZoningGrid::point_query`. Without that filter the point query is a pure chunk superset, and
+the hover resolver's nearest-visible choice (`0x007E_2C90` over `0x006E_3AA0`) could highlight a
+different parcel of the same `2 × 2` window instead of the parcel under the cursor.
+
+The query walk visits chunks **X outer, Z inner** (`0x0086_0720`..`0x0086_07F5`), matching the retail
+order exactly; the emitted id order therefore follows the retail walk and its slot order.
 
 ### Still open
 
