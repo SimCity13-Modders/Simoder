@@ -10,7 +10,7 @@ mod surface_retail;
 use dbpf::MemoryPackage;
 use simoder_d3d9::{
     SURFACE_RENDERSCRIPT_TYPE_ID, SurfaceResourceKind, build_in_memory_dbpf_bytes_for_profile,
-    patch_surface_renderscript, patch_surface_shader_library,
+    patch_surface_renderscript, patch_surface_shader_library, patch_terrain_lod_programs,
 };
 use simoder_mods::{ActiveRawResource, RawResourceOperation};
 use surface_retail::{
@@ -46,7 +46,10 @@ fn expected_payload(
             patch_surface_renderscript(retail, profile).unwrap()
         }
         SurfaceResourceKind::ShaderLibrary => {
-            patch_surface_shader_library(retail, profile.side_meters()).unwrap()
+            let mut patched =
+                patch_surface_shader_library(retail, profile.side_meters()).unwrap();
+            patch_terrain_lod_programs(&mut patched).unwrap();
+            patched
         }
     }
 }

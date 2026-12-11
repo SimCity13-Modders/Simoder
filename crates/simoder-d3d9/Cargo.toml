@@ -10,6 +10,10 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Separate observational qualification build for the verified retail x86 build.
 engine-hook-probe = []
+# Temporary one-line loader diagnostic for the compiled `0x0469A3F7` r7 surface lane; off in every
+# release profile. Enable to record, once per raw-resource mount, whether a retail compiled surface
+# payload was declared and whether the digest-pinned r7 substitution actually ran.
+surface-lane-probe = []
 # Temporary live call counters for the five `cZoningGrid` consumers; off in every release profile.
 zoning-grid-probe = []
 

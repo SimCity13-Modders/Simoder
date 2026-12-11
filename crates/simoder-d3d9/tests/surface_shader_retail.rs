@@ -9,7 +9,7 @@ mod surface_retail;
 
 use simoder_d3d9::{
     RETAIL_COPY_CONTROL_INSTRUCTIONS, SurfaceResourceKind, patch_surface_shader_library,
-    substitute_surface_resource,
+    patch_terrain_lod_programs, substitute_surface_resource,
 };
 use surface_retail::{
     be_u32, contains, custom_profiles, dbug_programs, decal_instruction_offset, diff_within,
@@ -212,8 +212,10 @@ fn retail_shader_library_gateway_and_tamper_rejection() {
         .filter(|entry| entry.kind == SurfaceResourceKind::ShaderLibrary)
     {
         let source = retail_payload(&package, entry);
+        let mut direct = patch_surface_shader_library(&source, city).unwrap();
+        patch_terrain_lod_programs(&mut direct).unwrap();
         let gated = substitute_surface_resource(entry, &source, &profile).unwrap();
-        assert_eq!(gated, patch_surface_shader_library(&source, city).unwrap());
+        assert_eq!(gated, direct);
 
         // Unknown retail revision: the digest gate fails closed.
         let mut tampered = source.clone();

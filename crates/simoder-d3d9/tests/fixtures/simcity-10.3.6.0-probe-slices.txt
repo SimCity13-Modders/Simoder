@@ -19,15 +19,32 @@
 # branch <id> va=<hex> target=<hex> bytes=<6-byte 0F 8x rel32>
 #
 # Region-engine write-back additions (verified 2026-12-11):
-# - `stamppageunit`, `stampalignx`, `stampaligny`: unpatched `cTerrainPage::StampTheMaps`
-#   instructions in the same live image (the previous 22-patch engine did not touch them).
+# - `stamppageunit`: an unpatched `cTerrainPage::StampTheMaps` instruction in the same live image
+#   (the previous 22-patch engine did not touch it). It is the fixed `2048 m` destination
+#   page-unit multiply: the loader must never substitute the city side here, so the entry stays a
+#   verified-but-unpatched anchor (see `.analysis/ghost-roadbed.md`).
 # - `stamphalf`: the live image was captured with the previous engine's `imm32` redirect installed
 #   at `0x00C0A68A+4`, so the fixture bytes are the retail stock window recorded against the live
 #   unpatched process in `.analysis/issue31/STATUS.md` (`0xC03D3A` 10.1 equivalent,
 #   `f30f103dfc37d000`), reconstructed with the retail `[0x00D037FC]` disp32.
-# - `controlextentcell` / `stamphalfcell`: the two environment-scoped data cells. Their `bytes`
-#   window is the little-endian `f32` value in live memory (`2048.0f` / `1024.0f`); the installer
-#   reads and verifies it before any write.
+# - `stampwidth`: the live image was captured with the previous engine's `E9` detour installed at
+#   `0x00C0A6D9`, so the fixture bytes are the retail `divss xmm0,[esp+50h]` window from the
+#   catalogue prefix (`f30f5e442450`), reconstructed against the verified retail instruction.
+# - `controlextentx` / `controlextenty`: the two `SetupOrthoViewForControlMap` extent readers. The
+#   live image was captured with the previous engine's `imm32` redirect installed at their disp32
+#   (`D9 05 3C 54 11 6E` = `fld dword ptr [0x6E11543C]` at both sites), so the fixture bytes are
+#   the retail stock window reconstructed with the verified retail `[0x00D23738]` disp32. This is
+#   the exact redirect shape the current loader installs, pointing at the process-owned
+#   `side_meters` word instead of the shared retail cell.
+# - `controlextentcell` / `stamphalfcell` / `negativehalfcell`: the three environment-scoped data
+#   cells. Their `bytes` window is the little-endian `f32` value in live memory (`2048.0f` /
+#   `1024.0f` / `-1024.0f`). These cells are **never patched**: they are the fixed `2048 m` page
+#   lattice the terrain-page frame builder, vertex builder and per-page corner tests read.
+# - `createvertexshadercache`: the sibling vertex-shader cache create site
+#   (`RVA 0x0014_B8FB`). The live image was captured with the pixel seam patched but the vertex
+#   seam stock, so its ten-byte window is the verified loader tail
+#   (`lea eax,[ebx+40h] ; push eax ; push esi` = `8d43405056`) followed by the stock
+#   `E8 rel32` (`e8b06bedff`, call `0x004224B0`). It is the shape both shader-cache stubs depend on.
 entry read va=0x005ED820 bytes=81EC8C0300005556578BF1E8
 entry mapcheck va=0x00618030 bytes=5355578B7C24106A008D4424145057
 entry sendresult va=0x00631F80 bytes=8B44240485C0751DE8533CDDFF8B106A00681D
@@ -41,10 +58,16 @@ entry mapboundsterrainbounds va=0x005FAFC7 bytes=FEE74A0D50E89F68E3FF83C41084C07
 entry mapboundsterrainmip va=0x006F179D bytes=FEE74A0DFFD050E8C700D4FF83C41084C0741A837C2448027C138B44244C8B088B5004894C242C8954241C
 entry stamppageunit va=0x00C0A64E bytes=F30F59153837D200
 entry stamphalf va=0x00C0A68A bytes=F30F103DFC37D000
+entry stampwidth va=0x00C0A6D9 bytes=F30F5E442450
 entry stampalignx va=0x00C0A7DF bytes=D9053837D200
 entry stampaligny va=0x00C0A814 bytes=D9053837D200
+entry controlextentx va=0x006824E3 bytes=D9053837D200
+entry controlextenty va=0x00682501 bytes=D9053837D200
+entry createvertexshadercache va=0x0054B8FB bytes=8D43405056E8B06BEDFF
+entry terrainheightcellunit va=0x00BEF41C bytes=F30F101D3837D200
 entry controlextentcell va=0x00D23738 bytes=00000045
 entry stamphalfcell va=0x00D037FC bytes=00008044
+entry negativehalfcell va=0x00D229EC bytes=000080C4
 branch id=1 va=0x005EDB39 target=0x005EE456 bytes=0F8417090000
 branch id=2 va=0x005EDBDB target=0x005EE456 bytes=0F8775080000
 branch id=3 va=0x005EDD68 target=0x005EE456 bytes=0F87E8060000

@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
-use super::environment_cells::{CellWords, desired_cells};
-
 pub use simoder_formats::region_profile::{
     CityDimensionProfile, MAX_CUSTOM_CITY_SIDE_METERS, RegionProfileError,
     VANILLA_CITY_SIDE_METERS, ZONING_CHUNK_WIDTH_METERS,
@@ -67,7 +65,23 @@ pub struct ActiveRegionScalars {
     /// Active `flatScale` / `stampHalf` (`1024.0f` for vanilla).
     pub half_extent_bits: AtomicU32,
     /// Active `side_meters` as `f32` bits (`2048.0f` for vanilla).
+    ///
+    /// This is the process-owned city width. The `cTerrainPage::StampTheMaps` half-extent and
+    /// ortho-align stubs and the two control-map ortho readers
+    /// ([`super::RegionSeam::ControlExtentX`] / [`super::RegionSeam::ControlExtentY`]) address this
+    /// word directly, so every profile mutation re-publishes it in one atomic store and no retail
+    /// `.text`/data cell is ever written with a city dimension. The retail environment cells
+    /// themselves stay untouched at their `2048 m` page-lattice values (see
+    /// [`super::terrain_page`]).
     pub side_meters_f32_bits: AtomicU32,
+    /// Active city map width expressed in retail page units (`side_meters / 2048`).
+    ///
+    /// `1.0` for vanilla and `4.0` for the `8 km` profile. The
+    /// [`super::RegionSeam::StampWidth`] stub loads this word and then executes the untouched retail
+    /// `divss xmm0, [esp+50h]` (`1 / (1 << mip)`), so the resulting source-overlap bound is the
+    /// city map width divided by the actual `2048 << mip` page size. It is the width of the source
+    /// patch the write-back stamps, never the page-lattice unit itself (which stays `2048`).
+    pub stamp_cull_width_bits: AtomicU32,
     /// Active `physics_face` (`256` for vanilla).
     pub physics_face: AtomicU32,
     /// Active `f0_shift` (`8` for vanilla `256×256`).
@@ -78,6 +92,22 @@ pub struct ActiveRegionScalars {
     pub camera_constrain_scale_bits: AtomicU32,
     /// Active shader slot `730` (`flatteningExpansion`) `[1.0, 0.0, 1/side, 0.5]` vector.
     pub flattening_slot_730_bits: [AtomicU32; 4],
+    /// Active clip half extent the compiled control-decal / data-view overlay `ps_3_0` programs
+    /// receive in their `def` constant buffer (`1024.0f` retail, `side_meters / 2` custom).
+    ///
+    /// [`super::RegionSeam::CreatePixelShaderCache`]'s selector reads this word (and
+    /// [`Self::shader_uv_scale_bits`]) instead of deriving a dimension inside the detour, so a
+    /// profile mutation re-targets the same rewrite rule and the retail bytes stay untouched. The
+    /// vertex seam ([`super::RegionSeam::CreateVertexShaderCache`]) reads only
+    /// [`Self::shader_uv_scale_bits`]; the clip word stays published with the profile so both
+    /// selectors snapshot one coherent plan.
+    pub shader_clip_half_extent_bits: AtomicU32,
+    /// Active world-to-UV scale the compiled control-decal / data-view overlay `ps_3_0` and the
+    /// terrain control-map `vs_3_0` programs receive in their `def` constant buffer
+    /// (`1 / 2048` retail, `1 / side_meters` custom).
+    ///
+    /// Read by both compiled-shader-cache selectors; see [`Self::shader_clip_half_extent_bits`].
+    pub shader_uv_scale_bits: AtomicU32,
     /// Active `cEcoGame` `PlayArea` bounding box
     /// `[min_x, min_y, min_z, max_x, max_y, max_z]` in meters (`±1024` on every axis for vanilla).
     ///
@@ -114,6 +144,8 @@ impl ActiveRegionScalars {
         Self {
             half_extent_bits: AtomicU32::new(1024.0f32.to_bits()),
             side_meters_f32_bits: AtomicU32::new(2048.0f32.to_bits()),
+            // The vanilla city map is exactly one retail page wide, so `side / page unit` is `1.0`.
+            stamp_cull_width_bits: AtomicU32::new(1.0f32.to_bits()),
             physics_face: AtomicU32::new(256),
             f0_shift: AtomicU8::new(8),
             eco_side_pair: [AtomicU32::new(128), AtomicU32::new(128)],
@@ -124,6 +156,12 @@ impl ActiveRegionScalars {
                 AtomicU32::new((1.0f32 / 2048.0f32).to_bits()),
                 AtomicU32::new(0.5f32.to_bits()),
             ],
+            shader_clip_half_extent_bits: AtomicU32::new(
+                super::shader_constants::RETAIL_CLIP_HALF_EXTENT.to_bits(),
+            ),
+            shader_uv_scale_bits: AtomicU32::new(
+                super::shader_constants::RETAIL_UV_SCALE.to_bits(),
+            ),
             play_area_bounds: [
                 AtomicU32::new((-PLAY_AREA_HALF_EXTENT).to_bits()),
                 AtomicU32::new((-PLAY_AREA_HALF_EXTENT).to_bits()),
@@ -144,6 +182,10 @@ impl ActiveRegionScalars {
             .store(profile.half_extent_meters().to_bits(), Ordering::Release);
         self.side_meters_f32_bits
             .store((profile.side_meters() as f32).to_bits(), Ordering::Release);
+        self.stamp_cull_width_bits.store(
+            (profile.side_meters() as f32 / super::terrain_page::PAGE_LATTICE_METERS).to_bits(),
+            Ordering::Release,
+        );
         self.physics_face
             .store(profile.physics_face(), Ordering::Release);
         self.f0_shift.store(profile.f0_shift(), Ordering::Release);
@@ -154,6 +196,12 @@ impl ActiveRegionScalars {
         for (slot, val) in self.flattening_slot_730_bits.iter().zip(flat) {
             slot.store(val.to_bits(), Ordering::Release);
         }
+        self.shader_clip_half_extent_bits
+            .store(profile.half_extent_meters().to_bits(), Ordering::Release);
+        self.shader_uv_scale_bits.store(
+            (1.0f32 / profile.side_meters() as f32).to_bits(),
+            Ordering::Release,
+        );
         for (slot, val) in self.play_area_bounds.iter().zip(play_area_bounds(profile)) {
             slot.store(val.to_bits(), Ordering::Release);
         }
@@ -164,6 +212,20 @@ impl ActiveRegionScalars {
         std::array::from_fn(|index| {
             f32::from_bits(self.play_area_bounds[index].load(Ordering::Acquire))
         })
+    }
+
+    /// Snapshot the two compiled-program constants both shader-cache selectors rewrite.
+    ///
+    /// The selectors run on the game's shader-cache mount thread and read the words through this
+    /// accessor, so a profile activation (or a clear back to vanilla) is observed without taking
+    /// the registry mutex inside the detour.
+    pub fn shader_constant_plan(&self) -> super::shader_constants::ShaderConstantPlan {
+        super::shader_constants::ShaderConstantPlan {
+            clip_half_extent: f32::from_bits(
+                self.shader_clip_half_extent_bits.load(Ordering::Acquire),
+            ),
+            uv_scale: f32::from_bits(self.shader_uv_scale_bits.load(Ordering::Acquire)),
+        }
     }
 }
 
@@ -195,16 +257,12 @@ pub struct OwnerProfileSnapshot {
 /// Tracks whether a non-vanilla profile is currently active in an [`AtomicBool`] so
 /// vanilla `2048 m` hook fast-paths avoid taking the mutex.
 ///
-/// Every registry mutation re-derives the lock-free scalars and then asks the installed
-/// environment-data sink to re-evaluate the [`super::environment_cells::EnvironmentDataPatch`] (see
-/// [`Self::set_data_sync_sink`]). The sink is a plain function pointer so this module stays
-/// `#![forbid(unsafe_code)]` and the native cell writer is owned by `region_engine::hooks`.
+/// Every registry mutation re-derives the lock-free [`ActiveRegionScalars`] block, which is the
+/// single publisher of the process-owned city width the native operand redirects read.
 pub struct RegionEnvironmentRegistry {
     custom_active: AtomicBool,
     scalars: ActiveRegionScalars,
     state: Mutex<RegistryState>,
-    /// Native environment-data sync hook, installed once by `region_engine::hooks`.
-    data_sync_sink: Mutex<Option<fn(&RegionEnvironmentRegistry)>>,
 }
 
 impl Default for RegionEnvironmentRegistry {
@@ -223,29 +281,7 @@ impl RegionEnvironmentRegistry {
                 profiles: BTreeMap::new(),
                 active_env: None,
             }),
-            data_sync_sink: Mutex::new(None),
         }
-    }
-
-    /// Install the native environment-data sink (called once by the region-engine installer).
-    ///
-    /// The sink receives this registry after every active-state refresh, so an activated,
-    /// replaced or cleared profile moves the environment-scoped data cells with the same decision
-    /// the emitted x86 gate uses. A `None`-like absence (before installation) is a no-op.
-    pub fn set_data_sync_sink(&self, sink: fn(&RegionEnvironmentRegistry)) {
-        *self.data_sync_sink.lock() = Some(sink);
-    }
-
-    /// The two environment-scoped retail cell words for the current city context.
-    ///
-    /// Lock-free: it reads the same atomics the x86 gate reads, so the native sink may call it from
-    /// `cEcoGame::InitGame` without taking the registry state lock.
-    pub fn environment_cell_target(&self) -> CellWords {
-        desired_cells(
-            self.is_city_custom_active(),
-            self.scalars.side_meters_f32_bits.load(Ordering::Acquire),
-            self.scalars.half_extent_bits.load(Ordering::Acquire),
-        )
     }
 
     /// Borrow the lock-free [`ActiveRegionScalars`] block read by x86 detours.
@@ -365,14 +401,6 @@ impl RegionEnvironmentRegistry {
         self.scalars
             .environment_id
             .store(state.active_env.unwrap_or(0), Ordering::Release);
-        // The environment-scoped data cells follow the same state as the scalars, so an activation,
-        // replacement, prune or clear can never leave `[0x00D23738]` / `[0x00D037FC]` on the wrong
-        // dimensions. The sink runs under the state lock and only reads lock-free scalars plus the
-        // data-patch mutex, so it cannot re-enter this registry.
-        let sink = *self.data_sync_sink.lock();
-        if let Some(sink) = sink {
-            sink(self);
-        }
     }
 
     /// Register or replace the [`CityDimensionProfile`] for `environment_id` under `owner`.

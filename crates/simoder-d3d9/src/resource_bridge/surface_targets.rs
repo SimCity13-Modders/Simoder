@@ -18,6 +18,13 @@
 //! in-memory DBPF build. Unknown game builds therefore fail closed instead of shipping a partially
 //! patched surface.
 //!
+//! The pixel-cache group (`0x40212004`) is transformed by two passes: the control-map / lot-UV
+//! pass in [`patch_surface_shader_library`], then the r7 far-LOD terrain programs in
+//! [`patch_terrain_lod_programs`] (the region stamp height shader plus the four contour data-view
+//! programs; see the `surface_terrain_lod` module for the payload provenance). A payload that already
+//! carries the r7 programs is detected and rejected instead of being transformed twice, so the
+//! lane stays the single owner of the conversion.
+//!
 //! Without an active custom profile nothing here runs: the vanilla `2048 m` mount stays
 //! byte-identical to the declared payloads.
 //!
@@ -36,6 +43,10 @@
 use simoder_core::{Digest, Sha256};
 
 use super::surface_shader_cache::patch_surface_shader_library;
+use super::surface_terrain_lod::{
+    ALREADY_PATCHED_DIAGNOSTIC, TerrainLodProgramRevision, patch_terrain_lod_programs,
+    terrain_lod_program_revision,
+};
 use crate::region_engine::CityDimensionProfile;
 
 /// DBPF type ID of the SimCity RenderScript / shader container family (`0x0469A3F7`).
@@ -397,22 +408,42 @@ pub fn validate_render_target_strides(data: &[u8], physics_side: u32) -> Result<
 /// This is the single entry point the in-memory DBPF build uses for the compiled
 /// `0x0469A3F7` groups; it never writes to disk and never mutates the declared payload.
 ///
+/// For [`SurfaceResourceKind::ShaderLibrary`] the transform runs both pixel-cache passes: the
+/// control-map/lot-UV substitution, then [`patch_terrain_lod_programs`]. An already-r7 payload is
+/// rejected with a distinct diagnostic before the digest gate, so a package that OpenSCP already
+/// converted cannot be transformed a second time.
+///
 /// # Errors
 ///
-/// Returns [`verify_surface_source_digest`]'s error for an unknown retail revision, or the
-/// transform error when the pinned payload does not match the verified retail layout.
+/// Returns the distinct already-patched diagnostic for an r7 pixel cache, the digest gate's error
+/// for an unknown retail revision, or the transform error when the pinned payload does not match
+/// the verified retail layout.
 pub fn substitute_surface_resource(
     entry: &SurfaceResourceEntry,
     source: &[u8],
     profile: &CityDimensionProfile,
 ) -> Result<Vec<u8>, String> {
+    if entry.kind == SurfaceResourceKind::ShaderLibrary
+        && matches!(
+            terrain_lod_program_revision(source),
+            Ok(TerrainLodProgramRevision::R7)
+        )
+    {
+        return Err(format!(
+            "compiled pixel cache for {SURFACE_RENDERSCRIPT_TYPE_ID:08X}:{:08X}:{:08X} \
+             {ALREADY_PATCHED_DIAGNOSTIC}",
+            entry.group, entry.instance
+        ));
+    }
     verify_surface_source_digest(entry, source)?;
     match entry.kind {
         SurfaceResourceKind::RuntimeRenderScript | SurfaceResourceKind::AuthoredRenderScript => {
             patch_surface_renderscript(source, profile)
         }
         SurfaceResourceKind::ShaderLibrary => {
-            patch_surface_shader_library(source, profile.side_meters())
+            let mut patched = patch_surface_shader_library(source, profile.side_meters())?;
+            patch_terrain_lod_programs(&mut patched)?;
+            Ok(patched)
         }
     }
 }

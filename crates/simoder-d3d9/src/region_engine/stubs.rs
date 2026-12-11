@@ -88,12 +88,6 @@ fn patch_rel32(code: &mut [u8], operand: usize, target: usize) {
 /// environment, which is how the process-wide terrain sites tell the two apart without a
 /// `cEcoGame` instance of their own.
 ///
-/// Immediately after publishing the context the stub calls
-/// `on_city_environment_published` (`sync_callback_va`), the native entry point that re-evaluates
-/// the environment-scoped retail data cells. The call is bracketed by `pushfd`/`push eax` plus
-/// `push ecx`/`push edx` and restored in reverse order, so the cdecl call is invisible to the
-/// surrounding retail code and the gate below still compares the published environment in `EAX`.
-///
 /// The gate then takes the custom branch only when all three conditions hold: the profile's
 /// custom-active flag is set, the profile's 64-bit environment id has a zero high half (the EGB
 /// field is `u32`), and the low half equals the just-published environment. Every other case jumps
@@ -104,7 +98,6 @@ fn patch_rel32(code: &mut [u8], operand: usize, target: usize) {
 fn emit_instance_gate(
     code: &mut Vec<u8>,
     gate: GateAddresses,
-    sync_callback_va: u32,
     vanilla_jumps: &mut Vec<usize>,
 ) {
     code.extend_from_slice(&[0x9C, 0x50]); // pushfd ; push eax
@@ -116,16 +109,6 @@ fn emit_instance_gate(
     code.extend_from_slice(&[0xC6, 0x05]);
     code.extend_from_slice(&gate.city_environment_known.to_le_bytes());
     code.push(0x01);
-    // pushfd ; push eax ; push ecx ; push edx ; call sync_callback ; pop edx ; pop ecx ;
-    // pop eax ; popfd
-    code.extend_from_slice(&[0x9C, 0x50, 0x51, 0x52, 0xE8]);
-    let rel_call_operand = code.len();
-    code.extend_from_slice(&[0, 0, 0, 0]);
-    code.extend_from_slice(&[0x5A, 0x59, 0x58, 0x9D]);
-    // Patch the cdecl call once its site is known relative to the emitted body.
-    let call_site = rel_call_operand as i64 + 4;
-    let rel = (sync_callback_va as i64 - call_site) as i32;
-    code[rel_call_operand..rel_call_operand + 4].copy_from_slice(&rel.to_le_bytes());
     // cmp byte ptr [custom_active], 0 ; je vanilla
     code.extend_from_slice(&[0x80, 0x3D]);
     code.extend_from_slice(&gate.custom_active.to_le_bytes());
@@ -154,10 +137,9 @@ pub fn emit_ecogame_grid_stub(
     code: &mut Vec<u8>,
     eco_pair_addr: u32,
     gate: GateAddresses,
-    sync_callback_va: u32,
 ) {
     let mut vanilla_jumps = Vec::new();
-    emit_instance_gate(code, gate, sync_callback_va, &mut vanilla_jumps);
+    emit_instance_gate(code, gate, &mut vanilla_jumps);
     // custom: pop eax ; popfd ; movq xmm0, qword ptr [eco_pair_addr] ; jmp common
     code.extend_from_slice(&[0x58, 0x9D]);
     code.extend_from_slice(&[0xF3, 0x0F, 0x7E, 0x05]);
@@ -202,7 +184,6 @@ pub fn emit_ecogame_bounds_stub(
     code: &mut Vec<u8>,
     bounds_addr: u32,
     gate: GateAddresses,
-    sync_callback_va: u32,
 ) {
     /// First float of the derived block the stolen `fstp` used to write.
     const DERIVED_MIN_X: u32 = 0x434;
@@ -210,7 +191,7 @@ pub fn emit_ecogame_bounds_stub(
     const PLAY_AREA_MIRROR: u32 = 0x41C;
 
     let mut vanilla_jumps = Vec::new();
-    emit_instance_gate(code, gate, sync_callback_va, &mut vanilla_jumps);
+    emit_instance_gate(code, gate, &mut vanilla_jumps);
     // custom: pop eax (restore the entry EAX) ; popfd ; push eax ; push ecx ; mov ecx, bounds_addr
     code.extend_from_slice(&[0x58, 0x9D, 0x50, 0x51, 0xB9]);
     code.extend_from_slice(&bounds_addr.to_le_bytes());
@@ -411,37 +392,41 @@ fn emit_city_gate(code: &mut Vec<u8>, gate: GateAddresses) -> [usize; 4] {
     [active_jump, known_jump, high_half_jump, environment_jump]
 }
 
-/// Emit the `cTerrainPage::StampTheMaps` page-unit stub replacing
-/// `mulss xmm2, dword ptr ds:[00D23738h]` (8 bytes at `0x0080_A64E`; the next instruction is
-/// `movaps xmm0, xmm2`).
+/// Emit the `cTerrainPage::StampTheMaps` source-width stub replacing
+/// `divss xmm0, dword ptr [esp+50h]` (6 bytes at `0x0080_A6D9`; the next instruction is
+/// `movss dword ptr [esp+18h], xmm2`).
 ///
-/// The retail instruction multiplies the `1 << mip` page scale by the `2048.0f` control extent to
-/// form the region-page tile world width. While the two-level city gate holds the stub multiplies
-/// by the profile's `side_meters` from `side_meters_addr`, so the page covers the full city and the
-/// untouched retail `1 / (1 << mip)` write-back width normalises it back to exactly `side_meters`;
-/// every other context replays the retail cell read, whose relocated disp32 is `retail_disp`.
-pub fn emit_stamp_page_unit_stub(
-    code: &mut Vec<u8>,
-    side_meters_addr: u32,
-    retail_disp: u32,
-    gate: GateAddresses,
-) {
+/// The retail instruction normalises the `1.0f` loaded at `0x0080_A6C3` by the page scale
+/// (`1 << mip`) to form the width of the source map in page units: the write-back stamps a page
+/// only while its normalised coordinate `U` satisfies `U < 1.0` (right edge) and
+/// `U + width > 0` (left edge). The width is the full city extent only when the source map is one
+/// page wide (retail `2048 m`); with a `side_meters` source map the retail `1 / (1 << mip)` bound
+/// rejects every page outside the central `2048 m` page.
+///
+/// While the two-level city gate holds the stub loads the profile's `side_meters / 2048` word
+/// ([`super::ActiveRegionScalars::stamp_cull_width_bits`]) into `xmm0` and then executes the retail
+/// divide, so `xmm0` becomes `side_meters / (2048 << mip)` = the city width divided by the actual
+/// page size (`4.0` for the `8 km` profile at mip 0) and the accepted set is every page overlapping
+/// the city. Every other context replays only the retail divide on the entry `xmm0` (`1.0f`). The
+/// retail `1.0f` load at `0x0080_A6C3` stays untouched: its other use is the width-independent
+/// `U < 1.0` right-edge rejection, so widening the load would over-stamp pages on the wrong side.
+pub fn emit_stamp_width_stub(code: &mut Vec<u8>, cull_width_addr: u32, gate: GateAddresses) {
     let vanilla_jumps = emit_city_gate(code, gate);
-    // custom: pop eax ; popfd ; mulss xmm2, dword ptr [side_meters_addr] ; jmp done
-    code.extend_from_slice(&[0x58, 0x9D, 0xF3, 0x0F, 0x59, 0x15]);
-    code.extend_from_slice(&side_meters_addr.to_le_bytes());
+    // custom: pop eax ; popfd ; movss xmm0, dword ptr [cull_width_addr] ; jmp done
+    code.extend_from_slice(&[0x58, 0x9D, 0xF3, 0x0F, 0x10, 0x05]);
+    code.extend_from_slice(&cull_width_addr.to_le_bytes());
     let jmp_operand = code.len() + 1;
     code.extend_from_slice(&[0xEB, 0x00]);
-    // vanilla: pop eax ; popfd ; mulss xmm2, dword ptr [retail_disp]
+    // vanilla: pop eax ; popfd
     let vanilla_pos = code.len();
     for operand in vanilla_jumps {
         patch_rel8(code, operand, vanilla_pos);
     }
-    code.extend_from_slice(&[0x58, 0x9D, 0xF3, 0x0F, 0x59, 0x15]);
-    code.extend_from_slice(&retail_disp.to_le_bytes());
-    // done:
+    code.extend_from_slice(&[0x58, 0x9D]);
+    // done: divss xmm0, dword ptr [esp+50h] (the stolen retail instruction, shared by both paths)
     let done_pos = code.len();
     code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
+    code.extend_from_slice(&[0xF3, 0x0F, 0x5E, 0x44, 0x24, 0x50]);
 }
 
 /// Emit the `cTerrainPage::StampTheMaps` half-extent stub replacing
@@ -610,21 +595,84 @@ pub fn emit_map_bounds_terrain_mip_stub(
     code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
 }
 
-/// Emit `CreatePixelShaderCache` stub replacing `call 004224E0` (5 bytes at `0x00548EBB`).
+/// RVA of the pixel-shader device wrapper the `CreatePixelShaderCache` stub displaces
+/// (`0x0042_24E0`, which reads device vtable `+0x1A8`).
+pub const PIXEL_CREATE_WRAPPER_RVA: u32 = 0x0002_24E0;
+
+/// RVA of the vertex-shader device wrapper the `CreateVertexShaderCache` stub displaces
+/// (`0x0042_24B0`, which reads device vtable `+0x16C`).
+pub const VERTEX_CREATE_WRAPPER_RVA: u32 = 0x0002_24B0;
+
+/// Bytes the two compiled-shader-cache loaders execute immediately before the patched `call`.
+///
+/// Verified in the live image at `RVA 0x0014_8EB6` (pixel) and `RVA 0x0014_B8F6` (vertex):
+/// `lea eax,[ebx+40h] ; push eax ; push esi`. `ebx` is the game-owned 32-character program-name
+/// record, `esi` is the compiled program pointer and `[ebx+40h]` is the output shader slot, so the
+/// emitted stub's `[esp] = bytecode`, `[esp+4] = out_shader`, `ebx = name` contract is the same for
+/// both sites.
+pub const SHADER_CACHE_SITE_PREFIX: [u8; 5] = [0x8D, 0x43, 0x40, 0x50, 0x56];
+
+/// Verify one shader-cache `call` site and return the displaced device-wrapper virtual address.
+///
+/// `window` is the ten stock bytes `site_va - 5 .. site_va + 5`: the verified
+/// [`SHADER_CACHE_SITE_PREFIX`] followed by the five-byte `E8 rel32`. Both installed sites must
+/// have the shared program-name/bytecode/output shape, so the stub is only emitted when the window
+/// and the resolved call target match the catalogue; anything else fails closed before a byte of
+/// `.text` is written.
+///
+/// # Errors
+///
+/// Returns the observed mismatch (prefix bytes or wrapper target) so the installer reports why it
+/// refused to patch instead of guessing.
+pub fn shader_cache_call_target(
+    site_va: u32,
+    image_base: u32,
+    window: &[u8; 10],
+    expected_wrapper_rva: u32,
+) -> Result<u32, String> {
+    if window[..5] != SHADER_CACHE_SITE_PREFIX {
+        return Err(format!(
+            "shader-cache call site at 0x{site_va:08X} does not carry the verified \
+             `lea eax,[ebx+40h] ; push eax ; push esi` window: {:02X?}",
+            &window[..5]
+        ));
+    }
+    if window[5] != 0xE8 {
+        return Err(format!(
+            "shader-cache call site at 0x{site_va:08X} is not a five-byte `call`"
+        ));
+    }
+    let rel = i32::from_le_bytes([window[6], window[7], window[8], window[9]]);
+    let target = site_va.wrapping_add(5).wrapping_add(rel as u32);
+    let expected = image_base.wrapping_add(expected_wrapper_rva);
+    if target != expected {
+        return Err(format!(
+            "shader-cache call site at 0x{site_va:08X} calls 0x{target:08X}, expected the verified \
+             device wrapper 0x{expected:08X} (RVA 0x{expected_wrapper_rva:08X})"
+        ));
+    }
+    Ok(target)
+}
+
+/// Emit a compiled-shader-cache create stub replacing one five-byte device-wrapper `call`.
+///
+/// Installed at both `CreatePixelShaderCache` (`call 0x004224E0` at `RVA 0x0014_8EBB`) and
+/// `CreateVertexShaderCache` (`call 0x004224B0` at `RVA 0x0014_B8FB`). The two sites have the same
+/// verified shape, so the emitted byte image is identical apart from the displaced target.
 ///
 /// Stack on entry: `[esp] = orig_bytecode`, `[esp+4] = out_shader`, `ebx = shader_name_ptr`.
 ///
 /// The five stolen bytes are a `call`, which neither rotates the stack nor modifies `EFLAGS`, so
-/// the retail `0x004224E0` observes the caller's `EFLAGS` and register state at entry. That
-/// routine (verified on the exported live `.text`) reads only its two stack arguments and
-/// overwrites `EDX` immediately, so it has no register input contract; `EFLAGS`, `EAX`, `ECX`, and
-/// `EDX` are still saved and restored so the detour stays invisible to callers that rely on a
-/// `call` preserving flags. `EAX` carries the selected bytecode, which replaces the first stack
-/// argument when the two-level city gate holds; `ESP` returns to its entry value on both branches.
-pub fn emit_create_pixel_shader_stub(
+/// the retail wrapper observes the caller's `EFLAGS` and register state at entry. That routine
+/// (verified on the exported live `.text`) reads only its two stack arguments and overwrites `EDX`
+/// immediately, so it has no register input contract; `EFLAGS`, `EAX`, `ECX`, and `EDX` are still
+/// saved and restored so the detour stays invisible to callers that rely on a `call` preserving
+/// flags. `EAX` carries the selected bytecode, which replaces the first stack argument when the
+/// two-level city gate holds; `ESP` returns to its entry value on both branches.
+pub fn emit_create_shader_stub(
     code: &mut Vec<u8>,
     stub_base_va: u32,
-    orig_create_ps_va: u32,
+    orig_create_va: u32,
     selector_fn_va: u32,
     gate: GateAddresses,
 ) {
@@ -660,8 +708,8 @@ pub fn emit_create_pixel_shader_stub(
     // orig_call:
     let orig_pos = code.len();
     code[jmp_pos + 1] = (orig_pos - (jmp_pos + 2)) as u8;
-    let ps_call_va = stub_base_va.wrapping_add(code.len() as u32);
-    let ps_rel = orig_create_ps_va.wrapping_sub(ps_call_va.wrapping_add(5)) as i32;
+    let create_call_va = stub_base_va.wrapping_add(code.len() as u32);
+    let create_rel = orig_create_va.wrapping_sub(create_call_va.wrapping_add(5)) as i32;
     code.push(0xE8);
-    code.extend_from_slice(&ps_rel.to_le_bytes());
+    code.extend_from_slice(&create_rel.to_le_bytes());
 }

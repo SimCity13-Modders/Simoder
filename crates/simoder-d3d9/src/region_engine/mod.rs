@@ -34,7 +34,6 @@ pub mod hooks;
 #[cfg(all(windows, target_arch = "x86", not(test)))]
 pub mod zoning_override;
 pub mod activation;
-pub mod environment_cells;
 pub mod profile;
 pub mod region_apply;
 pub mod region_declaration_loader;
@@ -43,8 +42,10 @@ pub mod region_slots;
 pub mod renderscript;
 pub mod save_environments;
 pub mod save_root;
+pub mod shader_constants;
 pub mod shader_ps30;
 pub mod stubs;
+pub mod terrain_page;
 pub mod zoning_grid;
 // Same gate as `hooks`, which is the only caller: x86 release uses the record, and the test target
 // still compiles it so the format stays covered.
@@ -63,11 +64,6 @@ use std::sync::OnceLock;
 
 pub use {
     activation::{EnvironmentAdoption, adopt_city_environment},
-    environment_cells::{
-        CONTROL_EXTENT_CELL_RVA, CONTROL_EXTENT_CELL_VA, CellWords, EnvironmentDataPatch,
-        HALF_EXTENT_CELL_RVA, HALF_EXTENT_CELL_VA, RETAIL_CONTROL_EXTENT_BITS,
-        RETAIL_HALF_EXTENT_BITS, RETAIL_HALF_EXTENT_METERS, desired_cells,
-    },
     // The catalogue's canonical home is `crate::hooks::domains::region` (`crate::hooks::seams` is a
     // legacy re-export alias). Region-engine docs/tests address it through this module.
     crate::hooks::domains::region::{RegionSeam, ResolvedRegionSeams},
@@ -90,9 +86,23 @@ pub use {
         RegionSlotError, RegionSlotMap, RegionSlotParseError, Reassignment, SlotOutcome,
         VANILLA_SLOT_COUNT, VANILLA_SLOT_FIRST, VANILLA_SLOT_LAST, is_vanilla_slot,
     },
+    shader_constants::{
+        CONTROL_DECAL_NAME_PREFIXES, DATA_VIEW_OVERLAY_NAME_PREFIXES, DefConstant, FamilyRule,
+        MAX_COMPILED_PROGRAM_BYTES, MAX_PROGRAM_NAME_BYTES, NameEncoding,
+        PIXEL_TERRAIN_CONTROL_MAP_NAME_PREFIXES, PS30_END_TOKEN, PS30_VERSION_TOKEN, ProgramFamily,
+        ProgramRewrite, RETAIL_CLIP_HALF_EXTENT, RETAIL_UV_SCALE, RewriteError,
+        ShaderConstantPlan, VERTEX_TERRAIN_CONTROL_MAP_NAME_PREFIXES, VS30_VERSION_TOKEN,
+        compiled_program_len, decode_program_name, def_constants, is_program_version_token,
+        program_family, ps30_token_len, rewrite_program_constants, vertex_program_family,
+    },
     shader_ps30::{
         COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME,
         copy_control_map_float32_ps30_bytes, is_copy_control_map_shader, validate_ps30_token_stream,
+    },
+    terrain_page::{
+        PAGE_LATTICE_BITS, PAGE_LATTICE_METERS, TERRAIN_HEIGHT_CELL_EXTENT,
+        TERRAIN_HEIGHT_CELL_EXTENT_BITS, TERRAIN_HEIGHT_CELL_EXTENT_METERS,
+        terrain_height_cell_extent_va,
     },
     zoning_grid::{ExternalZoningGrid, ZoningChunkSlot, ZoningGridManager},
 };

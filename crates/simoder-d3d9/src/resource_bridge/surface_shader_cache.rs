@@ -12,6 +12,10 @@
 //! `STOCK_COPY_CONTROL_INSNS`, `PATCHED_COPY_CONTROL_INSNS`, and `patch_shader_library`, merged at
 //! local commit `ee140d46`); the evidence is in
 //! `docs/re/map-road-crash-and-controlmap-rg-wrap-20261202.md`.
+//!
+//! This pass covers the control-map height readback, the decal and the lot/overlay UV programs. The
+//! r7 far-LOD region stamp and contour programs are a separate, later pass applied by the surface
+//! lane (`surface_terrain_lod`); this module never touches those programs.
 
 use super::surface_targets::{contains, read_be_u32, read_u32_le};
 

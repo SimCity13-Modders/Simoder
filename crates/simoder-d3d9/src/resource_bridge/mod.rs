@@ -10,11 +10,18 @@
 
 mod assembly;
 mod surface_shader_cache;
+mod surface_terrain_lod;
 pub mod surface_targets;
 
 pub use {
     assembly::{build_in_memory_dbpf_bytes, build_in_memory_dbpf_bytes_for_profile},
     surface_shader_cache::{RETAIL_COPY_CONTROL_INSTRUCTIONS, patch_surface_shader_library},
+    surface_terrain_lod::{
+        CONTOUR_PROGRAMS_PER_QUALITY, R7_CONTOUR_CLIP, R7_CONTOUR_DEF, R7_CONTOUR_UV,
+        R7_STAMP_BODY, R7_STAMP_FNV1A64, RETAIL_CONTOUR_FNV1A64, RETAIL_STAMP_FNV1A64,
+        TerrainLodProgramRevision, fnv1a64, patch_terrain_lod_programs,
+        terrain_lod_program_revision,
+    },
     surface_targets::{
         AUTHORED_RENDERSCRIPT_GROUP_ID, RUNTIME_RENDERSCRIPT_GROUP_ID, SHADER_LIBRARY_GROUP_ID,
         SURFACE_QUALITY_INSTANCES, SURFACE_RENDERSCRIPT_TYPE_ID, SURFACE_RESOURCE_ENTRIES,
@@ -286,6 +293,86 @@ mod native {
         RESOLVED_BRIDGE.lock().is_some()
     }
 
+    /// Emit the compiled-surface lane decision for one raw-resource mount attempt.
+    ///
+    /// `surface-lane-probe` builds only: records the active profile, every declared compiled
+    /// `0x0469A3F7` identity and its outcome (substituted / already r7 / digest not pinned / no
+    /// custom profile), or the fact that no such resource was declared so the r7 lane cannot run.
+    #[cfg(feature = "surface-lane-probe")]
+    fn probe_surface_lane(
+        resources: &[ActiveRawResource],
+        profile: Option<&crate::region_engine::CityDimensionProfile>,
+    ) {
+        use super::surface_targets::{
+            SurfaceResourceKind, surface_resource_entry, verify_surface_source_digest,
+        };
+        use super::surface_terrain_lod::{TerrainLodProgramRevision, terrain_lod_program_revision};
+
+        let mut matched = 0usize;
+        let mut details = Vec::new();
+        for resource in resources {
+            let id = resource.id.to_ascii_uppercase();
+            if id.len() != 34 || id.as_bytes()[8] != b':' || id.as_bytes()[17] != b':' {
+                continue;
+            }
+            let (Ok(type_id), Ok(group), Ok(instance64)) = (
+                u32::from_str_radix(&id[0..8], 16),
+                u32::from_str_radix(&id[9..17], 16),
+                u64::from_str_radix(&id[18..34], 16),
+            ) else {
+                continue;
+            };
+            let Ok(instance) = u32::try_from(instance64) else {
+                continue;
+            };
+            let Some(entry) = surface_resource_entry(type_id, group, instance) else {
+                continue;
+            };
+            matched += 1;
+            let verdict = if profile.is_none() {
+                "skipped: no custom profile"
+            } else if entry.kind == SurfaceResourceKind::ShaderLibrary
+                && matches!(
+                    terrain_lod_program_revision(&resource.bytes),
+                    Ok(TerrainLodProgramRevision::R7)
+                )
+            {
+                "skipped: already r7"
+            } else if verify_surface_source_digest(entry, &resource.bytes).is_ok() {
+                "substituted"
+            } else {
+                "rejected: digest not pinned"
+            };
+            details.push(format!("{group:08X}:{instance:08X}={verdict}"));
+        }
+        let profile_text = profile.map_or_else(
+            || "vanilla".to_string(),
+            |profile| {
+                format!(
+                    "custom side={} control={} eco={}",
+                    profile.side_meters(),
+                    profile.control_rt_side(),
+                    profile.eco_side()
+                )
+            },
+        );
+        let lane_text = if matched == 0 {
+            "no 0x0469A3F7 compiled resource declared -> r7 lane inactive"
+        } else {
+            "per-resource verdicts follow"
+        };
+        crate::win32_loader::emit_log(
+            simoder_core::LogLevel::Info,
+            simoder_core::LogSourceType::Loader,
+            "simoder.surfaces",
+            &format!(
+                "surface-lane attempt: profile={profile_text}; declared={} compiled={matched} [{lane_text}] {}",
+                resources.len(),
+                details.join(", ")
+            ),
+        );
+    }
+
     unsafe fn read_resource_manager(bridge: &ResolvedResourceBridge) -> Result<*mut c_void, String> {
         let global_ptr = bridge.resource_manager_global;
         if !is_readable(global_ptr, size_of::<usize>()) {
@@ -373,6 +460,8 @@ mod native {
         // Resolve the profile once so the fingerprint and the substituted payloads can never
         // disagree about which dimensions produced this mount.
         let profile = crate::region_engine::global_region_registry().active_profile();
+        #[cfg(feature = "surface-lane-probe")]
+        probe_surface_lane(resources, profile.as_ref());
         let fp = compute_resources_fingerprint(resources, profile.as_ref());
         let mut guard = MOUNTED_STATE.lock();
         match guard.as_ref() {

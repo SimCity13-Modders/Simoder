@@ -57,12 +57,17 @@ pub enum RegionSeam {
     /// `movss xmm7, ds:[00D037FCh]` byte-for-byte. This is the `mPosInRegion - half` lower-left
     /// corner of the terrain/control-map write-back.
     StampHalf,
-    /// `cTerrainPage::StampTheMaps` `stampWidth` (`divss xmm0, [esp+50h]`).
+    /// `cTerrainPage::StampTheMaps` `stampWidth` (`divss xmm0, [esp+50h]` at `0x0080_A6D9`).
     ///
-    /// Verified but deliberately **not patched**: the retail divide normalises the write-back to
-    /// `1 / (1 << mip)`, and with [`Self::StampPageUnit`] replaced by the profile's `side_meters`
-    /// the covered world width is `side_meters * (1 << mip) / (1 << mip) = side_meters`. The old
-    /// unconditional divisor overrode that and produced the wrong footprint.
+    /// The retail instruction normalises the `1.0f` loaded at `0x0080_A6C3` by the page scale
+    /// (`1 << mip`) to form the source-map width bound of the write-back. Gated mid-function stub:
+    /// a custom city loads the profile's `side_meters / 2048`
+    /// ([`crate::region_engine::ActiveRegionScalars::stamp_cull_width_bits`]) and then executes the
+    /// retail divide, so the bound becomes `side_meters / (2048 << mip)` — the city width divided by
+    /// the actual page size — and every page overlapping the city is stamped. Every other context
+    /// replays the retail divide on the entry `1.0f` byte-for-byte. The `1.0f` load at
+    /// `0x0080_A6C3` is deliberately left retail: its other use is the width-independent
+    /// `U < 1.0` right-edge rejection, so it is not a substitutable width constant.
     StampWidth,
     /// `cZoningGame::Init` call to `cZoningGrid::Init`.
     ZoningGameInitCall,
@@ -95,22 +100,32 @@ pub enum RegionSeam {
     /// `(eco_side, eco_side)`, which the stage passes to the terrain map builder as `width` /
     /// `height`.
     MapBoundsTerrainMipStage,
-    /// `controlExtentX` (`2048.0f` load).
+    /// `controlExtentX` (`fld dword ptr [0x00D23738]` at `0x0028_24E3`).
     ///
-    /// Verified but not patched as a code operand: the reader is covered by the
-    /// environment-scoped [`Self::ControlExtentCell`] data patch, which also reaches every other
-    /// reader of the same cell and restores retail for a vanilla or region-map context.
+    /// The X orthographic extent argument of `SetupOrthoViewForControlMap`. The retail
+    /// instruction loads the shared `2048.0f` control extent; the loader redirects its `disp32`
+    /// (at `0x0028_24E5`) to the process-owned `side_meters` word
+    /// ([`crate::region_engine::ActiveRegionScalars::side_meters_f32_bits`]), which the active
+    /// profile publishes (`2048.0f` for vanilla). This is the only confirmed city-width reader of
+    /// the cell outside the `StampTheMaps` stubs; the shared cell itself stays retail so the
+    /// `2048 m` page lattice keeps its retail page AABBs.
     ControlExtentX,
-    /// `controlExtentY` (`2048.0f` load).
+    /// `controlExtentY` (`fld dword ptr [0x00D23738]` at `0x0028_2501`).
     ///
-    /// Same shape as [`Self::ControlExtentX`]: covered by [`Self::ControlExtentCell`].
+    /// The Y-axis twin of [`Self::ControlExtentX`]: same retail instruction, `disp32` at
+    /// `0x0028_2503`, redirected to the same process-owned `side_meters` word.
     ControlExtentY,
     /// `cTerrainPage::StampTheMaps` page unit (`mulss xmm2, ds:[00D23738h]` at `0x0080_A64E`).
     ///
-    /// The retail instruction multiplies `1 << mip` by the `2048.0f` control extent to form the
-    /// region-page tile world width. The gated stub multiplies by the profile's `side_meters` for a
-    /// custom city and replays the retail cell read otherwise, so the write-back covers the full
-    /// `side_meters` city instead of a fixed `2048 m` centre.
+    /// Verified but deliberately **not patched**: the instruction multiplies the `1 << mip` page
+    /// scale by the retail `2048.0f` page unit to form the destination SVT page rect
+    /// (`idx * pageSize - H`, with `H = [esi+0x252E8]`). The page lattice is the fixed `2048 m`
+    /// layout, so this is layout arithmetic, not a city dimension: substituting `side_meters` here
+    /// drew a `side_meters`-wide quad onto a `2048` page and squeezed the city surface (including
+    /// the control-map roadbed) into the page texture — the "double road" ghost. The source-side
+    /// extents are the sites that scale ([`Self::StampHalf`], [`Self::StampAlignX`],
+    /// [`Self::StampAlignY`], [`Self::StampWidth`]); this site must always execute the retail
+    /// multiply.
     StampPageUnit,
     /// `cTerrainPage::StampTheMaps` ortho-align X (`fld ds:[00D23738h]` at `0x0080_A7DF`).
     ///
@@ -121,25 +136,33 @@ pub enum RegionSeam {
     ///
     /// The Y-axis twin of [`Self::StampAlignX`].
     StampAlignY,
-    /// Environment-scoped data cell `0x00D23738` (`2048.0f`): control-map ortho extent, terrain-page
-    /// unit and stamp align width.
+    /// `cTerrainGfx` terrain height-cell unit (`mulss xmm3, ds:[00D23738h]` at `0x007E_F41C`).
     ///
-    /// This is a **data** seam (`InstallKind::DataSlot`), not a `.text` patch: the installer reads
-    /// the live `2048.0f`, fails closed when it is not exactly retail, and the single-owner
-    /// [`crate::region_engine::EnvironmentDataPatch`] writes `side_meters` while a custom city is the
-    /// active context and restores the verified original otherwise.
-    ControlExtentCell,
-    /// Environment-scoped data cell `0x00D037FC` (`1024.0f`): terrain-page half extent.
-    ///
-    /// The [`Self::StampHalf`] `mPosInRegion - 1024` lower-left and the terrain-page base offset
-    /// read this cell. Same `DataSlot` verification/write/restore contract as
-    /// [`Self::ControlExtentCell`]; the pair is owned by one patch so a half-second window can never
-    /// mix a custom extent with a retail half.
-    StampHalfCell,
+    /// The height-cell sampler (`0x007E_F410`) computes a word index into a `256 × 256` L16 F0
+    /// tile with a hard-coded `8 m` sample spacing and the hard-coded `1 / 2048` cell lattice of its
+    /// lookup at `0x007F_2220`; every authored `0x03E421F0` tile is `131,092` bytes in both the
+    /// retail region packages and the authored custom-city packages. The cell extent is therefore
+    /// the fixed retail `2048.0f`, never the city's `side_meters`:
+    /// letting `side_meters` reach this multiply makes the cell origin `side_meters` wide against a
+    /// `2048`-unit lattice, and the sampled word index leaves the tile (the `0x00BE_F48C` city-open
+    /// access violation). The loader redirects the absolute operand to
+    /// [`crate::region_engine::TERRAIN_HEIGHT_CELL_EXTENT`], which is exactly the retail cell value
+    /// in every vanilla and region-map context.
+    TerrainHeightCellUnit,
     /// Shader slot `730` (`flatteningExpansion`).
     FlatteningSlot730,
     /// `CreatePixelShader` cache call (`0x004224E0`).
     CreatePixelShaderCache,
+    /// `CreateVertexShader` cache call (`0x004224B0`), the vertex-shader sibling of
+    /// [`Self::CreatePixelShaderCache`].
+    ///
+    /// `RVA 0x0014_B8FB` is the five-byte `E8 rel32` calling the vertex wrapper `0x0042_24B0`
+    /// (device vtable `+0x16C`) from the compiled-shader-cache loader at `RVA 0x0014_B7E0`. The
+    /// verified call-site shape is byte-identical to the pixel sibling — the game-owned
+    /// 32-character program-name record is in `EBX`, the compiled `vs_3_0` bytecode pointer is
+    /// pushed last, and the output shader slot is `[esp+4]` — so the same mid-function stub
+    /// emitter and the same selector serve both sites; only the displaced call target differs.
+    CreateVertexShaderCache,
     /// `SC::cGraphicsDataView::CombineEcomapsForActiveLayer` (`slot 663` / textures `0..4`).
     CombineEcomapsForActiveLayer,
     /// `SC::cCameraControllerGlide` target constraint (`0.996f` scale at `+0x89`).
@@ -149,10 +172,10 @@ pub enum RegionSeam {
 impl RegionSeam {
     /// Whether this seam is a procedure entry, the only shape a `Pre`/`Post` hook can wrap.
     ///
-    /// A detour needs a call boundary to return to. Call-site seams (`CreatePixelShaderCache`,
-    /// `ZoningGameInitCall`), immediate-operand seams and data seams are patched internally
-    /// because they carry dimension scalars; a mod changes those through a region profile instead
-    /// of a hook, so they are deliberately not hookable.
+    /// A detour needs a call boundary to return to. Call-site and immediate-operand seams
+    /// (`CreatePixelShaderCache`, `ZoningGameInitCall`, the operand redirects) are patched
+    /// internally because they carry dimension scalars; a mod changes those through a region
+    /// profile instead of a hook, so they are deliberately not hookable.
     pub const fn is_procedure_entry(self) -> bool {
         matches!(
             self,
@@ -171,9 +194,8 @@ impl RegionSeam {
 
     /// Expected `SimCity.exe 10.3.6.0` `(rva, expected_bytes)` pair.
     ///
-    /// For code seams `expected_bytes` is the verified instruction prefix at `image_base + rva`.
-    /// For the two [`InstallKind::DataSlot`] seams it is the expected little-endian `f32` value of
-    /// the data cell (the installer verifies it against live memory before any write).
+    /// `expected_bytes` is the verified instruction prefix at `image_base + rva`. Every seam is a
+    /// `.text` window now: the engine no longer owns or writes any retail data cell.
     pub const fn retail_spec(self) -> (u32, &'static [u8]) {
         match self {
             Self::EcoGameGrid => (0x001E_8F57, &[0xF3, 0x0F, 0x7E, 0x00, 0x66, 0x0F, 0xD6, 0x86, 0x4C, 0x04, 0x00, 0x00]),
@@ -209,30 +231,23 @@ impl RegionSeam {
             Self::StampPageUnit => (0x0080_A64E, &[0xF3, 0x0F, 0x59, 0x15, 0x38, 0x37, 0xD2, 0x00]),
             Self::StampAlignX => (0x0080_A7DF, &[0xD9, 0x05, 0x38, 0x37, 0xD2, 0x00]),
             Self::StampAlignY => (0x0080_A814, &[0xD9, 0x05, 0x38, 0x37, 0xD2, 0x00]),
-            Self::ControlExtentCell => (0x0092_3738, &[0x00, 0x00, 0x00, 0x45]),
-            Self::StampHalfCell => (0x0090_37FC, &[0x00, 0x00, 0x80, 0x44]),
+            Self::TerrainHeightCellUnit => (
+                0x007E_F41C,
+                &[0xF3, 0x0F, 0x10, 0x1D, 0x38, 0x37, 0xD2, 0x00],
+            ),
             Self::FlatteningSlot730 => (0x0026_2A01, &[0xB8, 0x4C, 0xCB, 0xDF, 0x00]),
             Self::CreatePixelShaderCache => (0x0014_8EBB, &[0xE8, 0x20, 0x96, 0xED, 0xFF]),
+            Self::CreateVertexShaderCache => (0x0014_B8FB, &[0xE8, 0xB0, 0x6B, 0xED, 0xFF]),
             Self::CombineEcomapsForActiveLayer => (0x007F_441B, &[0x68, 0x97, 0x02, 0x00, 0x00]),
             Self::CameraConstrainTarget => (0x0025_B019, &[0xF3, 0x0F, 0x10, 0x1D, 0x28, 0x33, 0xD2, 0x00]),
         }
     }
 
-    /// Whether this seam is one of the two environment-scoped `f32` data cells.
-    ///
-    /// Data seams are installed by [`crate::region_engine::EnvironmentDataPatch`] (verify the live
-    /// retail value, then environment-scoped write/restore), never by writing `.text`.
-    pub const fn is_environment_cell(self) -> bool {
-        matches!(self, Self::ControlExtentCell | Self::StampHalfCell)
-    }
-
-    /// Installation shape of this seam: procedure entries can be detoured, the two environment
-    /// dimension cells are verified data slots, every other seam is a loader `.text` patch.
+    /// Installation shape of this seam: procedure entries can be detoured, every other seam is a
+    /// loader `.text` patch (mid-function stub or operand redirect).
     pub const fn install_kind(self) -> InstallKind {
         if self.is_procedure_entry() {
             InstallKind::EntryDetour
-        } else if self.is_environment_cell() {
-            InstallKind::DataSlot
         } else {
             InstallKind::OperandPatch
         }
@@ -292,11 +307,12 @@ pub const PATCHED_SEAMS: &[RegionSeam] = &[
     RegionSeam::TerrainScaleSetter,
     RegionSeam::TerrainMaxScaleSetter,
     RegionSeam::StampHalf,
-    RegionSeam::StampPageUnit,
+    RegionSeam::StampWidth,
     RegionSeam::StampAlignX,
     RegionSeam::StampAlignY,
-    RegionSeam::ControlExtentCell,
-    RegionSeam::StampHalfCell,
+    RegionSeam::TerrainHeightCellUnit,
+    RegionSeam::ControlExtentX,
+    RegionSeam::ControlExtentY,
     RegionSeam::FlatteningSlot730,
     RegionSeam::CameraConstrainTarget,
     RegionSeam::EcoGameGrid,
@@ -306,6 +322,7 @@ pub const PATCHED_SEAMS: &[RegionSeam] = &[
     RegionSeam::MapBoundsTerrainBoundsStage,
     RegionSeam::MapBoundsTerrainMipStage,
     RegionSeam::CreatePixelShaderCache,
+    RegionSeam::CreateVertexShaderCache,
 ];
 
 /// Fail-closed resolved virtual addresses for all [`RegionSeam`] entries on `10.3.6.0`.
@@ -330,20 +347,12 @@ impl ResolvedRegionSeams {
         let mut addresses = BTreeMap::new();
         for &seam in RegionSeam::VARIANTS {
             let (rva, _prefix) = seam.retail_spec();
-            // Environment dimension cells are verified data slots, not `.text` windows: their live
-            // value is checked by the installer before any write, so resolution only maps the RVA.
-            let va = if seam.is_environment_cell() {
-                module.image_base.checked_add(rva).ok_or_else(|| {
-                    format!("environment cell '{seam}' RVA 0x{rva:08X} overflows the image base")
-                })?
-            } else {
-                let resolved = resolve_target(module, build_sha256, &seam.target_spec())
-                    .map_err(|_| format!("region seam '{seam}' failed prefix verification at RVA 0x{rva:08X}"))?;
-                resolved
-                    .location
-                    .as_address()
-                    .ok_or_else(|| format!("region seam '{seam}' resolved to a slot"))?
-            };
+            let resolved = resolve_target(module, build_sha256, &seam.target_spec())
+                .map_err(|_| format!("region seam '{seam}' failed prefix verification at RVA 0x{rva:08X}"))?;
+            let va = resolved
+                .location
+                .as_address()
+                .ok_or_else(|| format!("region seam '{seam}' resolved to a slot"))?;
             addresses.insert(seam, va);
         }
         Ok(Self { addresses })

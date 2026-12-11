@@ -18,13 +18,16 @@ for the region-expansion consumer.
    The `RegionSeam` enum declares every qualified `SimCity.exe 10.3.6.0` seam as data:
    `retail_spec()` returns the verified `(rva, prefix)` pair, `is_procedure_entry()` selects the
    entry seams a `Pre`/`Post` hook can wrap, and `install_kind()` gives the registry classification
-   (`EntryDetour` for a procedure entry, `DataSlot` for the two environment dimension cells, `OperandPatch` for every other seam). That kind is the
+   (`EntryDetour` for a procedure entry, `OperandPatch` for every other seam). That kind is the
    registry record, not the bytes written: the region engine also installs non-entry seams as
    mid-function E9 stubs with their own stolen-byte prefix (e.g. `EcoGameBounds` at `0x001E_90C4`).
-   `PATCHED_SEAMS` lists the twenty-four loader bootstrap patches;
+   `PATCHED_SEAMS` lists the twenty-five loader bootstrap patches;
    `ResolvedRegionSeams::resolve_retail` resolves the whole catalogue fail-closed against the
-   loaded module's SHA-256. `hooks/domains/mod.rs` is where future `clock`, `ui` and `resources`
-   catalogues land beside `region`.
+   loaded module's SHA-256. A catalogue entry is not necessarily installed: verified-but-unpatched
+   anchors (for example the `StampTheMaps` page-unit multiply `StampPageUnit`) are resolved and
+   prefix-checked so their retail behaviour is covered, but they stay out of `PATCHED_SEAMS` and
+   must not be reported as installed. `hooks/domains/mod.rs` is where future `clock`, `ui` and
+   `resources` catalogues land beside `region`.
 
 3. **Target resolution and build policy** — `hooks/spec.rs`. A seam is expressed as a
    [`TargetSpec`] carrying ordered build [`TargetProfile`]s; each profile binds a
@@ -81,10 +84,11 @@ template).
   `DataSlot`, `PointerSlot`, `IatSlot`, `VtableSlot` — and the resolution layer handles all of
   them: code/data kinds resolve to a [`ResolvedLocation::Address`], while the three slot kinds
   resolve to a [`ResolvedLocation::Slot`] (slot address plus the expected original target, verified
-  by compare-and-exchange at install time). The region catalogue produces
-  `EntryDetour`, `OperandPatch` and the two `DataSlot` dimension cells; the installer dispatch that turns a `Slot` into a patched
-  vtable/IAT pointer and the first cross-module seam (`EAWebKit.dll` clock, `#68`) are the next
-  boundary.
+  by compare-and-exchange at install time). The region catalogue produces only `EntryDetour` and
+  `OperandPatch` (it writes no retail data cell); `DataSlot`, `PointerSlot`, `IatSlot` and
+  `VtableSlot` are the mechanism primitives the cross-module seams will use. The installer dispatch
+  that turns a `Slot` into a patched vtable/IAT pointer and the first cross-module seam
+  (`EAWebKit.dll` clock, `#68`) are the next boundary.
 - The memory primitives are consolidated behind `win32_memory` (`#61`): one
   `VirtualProtect`/`VirtualAlloc` import surface and one W^X [`PageProtectGuard`].
 - Mechanism primitives are not yet routed through a single installation dispatcher; the region
@@ -95,6 +99,16 @@ template).
 - Domain modules exist: `hooks/domains/{region, …}` holds per-domain seam catalogues, with
   `region` as the first. A new domain (e.g. the `clock` seam for `EAWebKit.dll`) lands as an
   additive module beside `region`, never a change to the resolution engine.
+- The compiled-shader-cache stubs' selectors rewrite the compiled `ps_3_0` / `vs_3_0` `def`
+  constants of the control-decal, data-view overlay and terrain control-map families from the
+  process-owned profile scalars. That is a data/consumer extension of already-installed stubs, not a
+  new mechanism: `region_engine::shader_constants` is the single owner of the byte transform and of
+  the pixel/vertex name lists. Both cache wrappers are now covered — the pixel seam
+  (`CreatePixelShaderCache`, `RVA 0x0014_8EBB`, `0x0042_24E0` → `+0x1A8`) and its vertex sibling
+  (`CreateVertexShaderCache`, `RVA 0x0014_B8FB`, loader `0x0014_B7E0`, `0x0042_24B0` → `+0x16C`) —
+  so the terrain vertex programs that compute the control-map UV are reachable (see
+  `docs/architecture/region-engine.md` for what remains: the non-name-keyed create call sites and
+  the unmatched cached vertex names).
 
 ## References
 

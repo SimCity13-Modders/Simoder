@@ -507,7 +507,7 @@ fn uninstall_owner_reports_each_removed_hook() {
 
 #[test]
 fn the_bootstrap_catalogue_matches_the_installed_batch() {
-    assert_eq!(PATCHED_SEAMS.len(), 24, "region engine installs 24 patches");
+    assert_eq!(PATCHED_SEAMS.len(), 26, "region engine installs 26 patches");
     let mut unique = PATCHED_SEAMS.to_vec();
     unique.sort();
     unique.dedup();
@@ -515,13 +515,27 @@ fn the_bootstrap_catalogue_matches_the_installed_batch() {
     for seam in PATCHED_SEAMS {
         let (rva, prefix) = seam.retail_spec();
         assert!(rva != 0, "{seam} has no RVA");
-        if seam.is_environment_cell() {
-            // Data cells carry the expected f32 value; the installer verifies it against live
-            // memory before writing, and a mismatch refuses the whole batch.
-            assert_eq!(prefix.len(), 4, "{seam} must declare one verified f32 word");
-        } else {
-            assert!(prefix.len() >= 5, "{seam} prefix is too short");
-        }
+        assert!(prefix.len() >= 5, "{seam} prefix is too short");
+    }
+    // The destination page rect is the fixed `2048 m` terrain-page lattice: its page-unit site must
+    // stay an unpatched retail anchor, and the city dimension reaches only the source-side sites.
+    assert!(
+        !PATCHED_SEAMS.contains(&RegionSeam::StampPageUnit),
+        "the stamp page-unit multiply must always execute retail"
+    );
+    assert!(
+        PATCHED_SEAMS.contains(&RegionSeam::StampWidth),
+        "the gated source-width bound must be installed"
+    );
+    // The retail environment cells are never patched: they stay at their verified `2048.0f` /
+    // `1024.0f` / `-1024.0f` page-lattice values, so no installed seam may target one of them.
+    for cell_rva in [0x0092_3738u32, 0x0090_37FC, 0x0092_29EC] {
+        assert!(
+            PATCHED_SEAMS
+                .iter()
+                .all(|seam| seam.retail_spec().0 != cell_rva),
+            "an environment data cell (RVA 0x{cell_rva:08X}) is still in the installed set"
+        );
     }
 
     // Once recorded, no mod can claim or detach a bootstrap seam.

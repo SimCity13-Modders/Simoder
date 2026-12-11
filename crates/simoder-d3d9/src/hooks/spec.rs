@@ -404,9 +404,6 @@ mod tests {
         let text_rva = 0x1000u32;
         let mut text = vec![0xCCu8; 0x0082_0000];
         for &seam in RegionSeam::VARIANTS {
-            if seam.is_environment_cell() {
-                continue;
-            }
             let (rva, prefix) = seam.retail_spec();
             let off = (rva - text_rva) as usize;
             text[off..off + prefix.len()].copy_from_slice(prefix);
@@ -414,16 +411,6 @@ mod tests {
         let view = view(0x0040_0000, text_rva, &text);
 
         for &seam in RegionSeam::VARIANTS {
-            if seam.is_environment_cell() {
-                // Data cells resolve as `image_base + rva` and are value-verified by the installer,
-                // so the verified-hint chain does not apply to them.
-                let resolved = resolve_target(&view, RETAIL_SHA, &seam.target_spec());
-                assert!(
-                    resolved.is_err(),
-                    "{seam}: a data cell must not resolve through the .text hint chain"
-                );
-                continue;
-            }
             let (rva, prefix) = seam.retail_spec();
             let expected = simoder_core::resolve_symbol(
                 &view,
@@ -462,25 +449,17 @@ mod tests {
             .iter()
             .copied()
             .partition(|seam| seam.install_kind() == InstallKind::EntryDetour);
-        let (cells, operands): (Vec<RegionSeam>, Vec<RegionSeam>) = operands
-            .into_iter()
-            .partition(|seam| seam.install_kind() == InstallKind::DataSlot);
         assert_eq!(entries.len(), 10, "ten procedure-entry seams");
-        assert_eq!(cells.len(), 2, "two environment-scoped data cells");
-        assert_eq!(operands.len(), 21, "twenty-one loader-patched seams");
+        assert_eq!(operands.len(), 23, "twenty-three loader-patched seams");
         for seam in &entries {
             assert!(seam.is_procedure_entry());
         }
-        for seam in &cells {
-            assert!(seam.is_environment_cell());
-            assert!(!seam.is_procedure_entry());
-        }
         for seam in &operands {
             assert!(!seam.is_procedure_entry());
-            assert!(!seam.is_environment_cell());
+            assert_eq!(seam.install_kind(), InstallKind::OperandPatch);
         }
         assert_eq!(
-            entries.len() + cells.len() + operands.len(),
+            entries.len() + operands.len(),
             RegionSeam::VARIANTS.len()
         );
     }

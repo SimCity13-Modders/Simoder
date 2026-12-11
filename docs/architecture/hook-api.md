@@ -41,9 +41,19 @@ them through a region profile, not a hook. The loader applies a profile's dimens
 city `cEcoGame` instance only; the same `InitGame` run for the region-level instance keeps its
 authored vanilla dimensions (see
 [region-engine.md](region-engine.md#instance-gate-city-cecogame-only)). The loader itself patches a
-wider batch (24 patches, including two environment data cells), which is recorded as `bootstrap`; nine of those are
-entry seams, so a mod colliding with them sees a plain conflict, while the fifteen data seams are
-refused on shape first.
+wider batch (26 patches: nine detours, twelve mid-function stubs and five `imm32` operand redirects,
+no retail data cell), which is recorded as `bootstrap`; nine of those are
+entry seams, so a mod colliding with them sees a plain conflict, while the seventeen non-entry seams are
+refused on shape first. The `StampTheMaps` write-back is the current example of the split: the four
+source-side extents are gated stubs, while the destination page rect (`StampPageUnit`) is a
+verified-but-unpatched retail anchor and is neither installed nor hookable.
+The `CreatePixelShaderCache` and `CreateVertexShaderCache` mid-function stubs are likewise unchanged
+as patches: their selectors now also rewrite the compiled pixel control-decal, data-view overlay and
+terrain control-map `def` constants, and the compiled terrain-control-map vertex-shader constants,
+from the active profile scalars. That is consumer behaviour inside existing bootstrap patches, not a
+new mod-hookable seam (see
+[region-engine.md](region-engine.md#what-remains-for-the-compiled-constant-rewrite) for the
+remaining `controlMap*` render-target, `UpdatePhysicsMap`, `s14` and unmatched-vertex-name items).
 Both checks are fail-closed: an unqualified name, a non-entry seam, or an unsupported kind is
 rejected before any code is touched.
 
