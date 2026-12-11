@@ -20,11 +20,10 @@
 //!   the two `SetupOrthoViewForControlMap` extent readers [`RegionSeam::ControlExtentX`] /
 //!   [`RegionSeam::ControlExtentY`] (redirected to the process-owned `side_meters` word);
 //! - twelve mid-function stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the `cTerrainGfx`
-//!   physics face, the `BuildMapBlockingGeometry` `f0` stride, the two terrain `MapBounds`
-//!   property-pair readers, the four `cTerrainPage::StampTheMaps` write-back sites (half extent,
-//!   ortho align X/Y and the source-width bound), `CreatePixelShaderCache` (the `4 km`..`32 km`
-//!   `ps_3_0` substitution) and its vertex sibling `CreateVertexShaderCache` (the `vs_3_0`
-//!   control-map scale; see [`super::shader_constants`]);
+//!   physics face, the `PointSampleOriginalHeight` coordinate converter and its F0 row stride (the
+//!   `f0_side`-column mapping, below), the two terrain `MapBounds` property-pair readers, the four
+//!   `cTerrainPage::StampTheMaps` write-back sites (half extent, ortho align X/Y and the
+//!   source-width bound) and `CreatePixelShaderCache` (the `4 km`..`32 km` `ps_3_0` substitution);
 //! - **no data cells**: the retail environment cells `[0x00D23738] = 2048.0f`,
 //!   `[0x00D037FC] = 1024.0f` and `[0x00D229EC] = -1024.0f` are never written.
 //!
@@ -41,9 +40,15 @@
 //! ([`crate::region_engine::TERRAIN_HEIGHT_CELL_EXTENT`]), which is the retail value in every
 //! vanilla or region-map context, so the retail path keeps its exact behaviour.
 //!
+//! The two `PointSampleOriginalHeight` seams are what lets the RCI/zone placement validation read
+//! the authored height field: while the two-level city gate holds, the converter call is replaced
+//! by [`super::original_height_sample_index`] over `f0_side` samples across `±side_meters / 2`, and
+//! the row stride shifts by `log2(f0_side)`; every other context calls the retail converter and
+//! executes the retail `shl ecx, 8`, i.e. the retail `256 × 256` `0x03E421F0` contract.
+//!
 //! # Verified but not patched
 //!
-//! The other 7 of the 32 [`RegionSeam`] entries are resolved and prefix-checked only. They are
+//! The other 7 of the 33 [`RegionSeam`] entries are resolved and prefix-checked only. They are
 //! inventory and verification anchors, not silent no-ops: `TerrainSlot658` (a constant-buffer
 //! slot id, not a dimension), `UpdatePhysicsMap`, `TerrainGfxFillFromProps`, `CollisionAddTerrain`,
 //! `ZoningGameInitCall`, `CombineEcomapsForActiveLayer` and `StampTheMaps` `StampPageUnit` (the
@@ -52,7 +57,6 @@
 //! substitution squeezed the city surface into a page). See `docs/architecture/region-engine.md`
 //! for the split.
 
-use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr::{copy_nonoverlapping, write_unaligned};
 use std::sync::OnceLock;
@@ -61,29 +65,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use parking_lot::Mutex;
 
 use crate::hooks::seams::{RegionSeam, ResolvedRegionSeams};
-#[cfg(feature = "engine-hook-probe")]
+#[cfg(any(feature = "engine-hook-probe", feature = "zoning-grid-probe"))]
 use crate::hooks::spec::{InstallKind, TargetProfile, TargetSpec, resolve_target};
-use super::shader_constants::{
-    MAX_COMPILED_PROGRAM_BYTES, MAX_PROGRAM_NAME_BYTES, PS30_END_TOKEN, ProgramFamily,
-    ProgramRewrite, RETAIL_CLIP_HALF_EXTENT, RETAIL_UV_SCALE, RewriteError, ShaderConstantPlan,
-    decode_program_name, is_program_version_token, program_family, ps30_token_len,
-    rewrite_program_constants, vertex_program_family,
-};
 use super::shader_ps30::{
     COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, is_copy_control_map_shader,
 };
 use super::terrain_page::terrain_height_cell_extent_va;
 use super::stubs::{
     GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
-    MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN, PIXEL_CREATE_WRAPPER_RVA,
-    VERTEX_CREATE_WRAPPER_RVA, emit_create_shader_stub, emit_ecogame_bounds_stub,
+    MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
+    ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN, emit_create_pixel_shader_stub, emit_ecogame_bounds_stub,
     emit_ecogame_grid_stub, emit_f0_shift_stub, emit_map_bounds_terrain_bounds_stub,
-    emit_map_bounds_terrain_mip_stub, emit_physics_face_stub, emit_stamp_align_stub,
-    emit_stamp_half_stub, emit_stamp_width_stub, shader_cache_call_target,
+    emit_map_bounds_terrain_mip_stub, emit_original_height_sampler_stub,
+    emit_physics_face_stub, emit_stamp_align_stub, emit_stamp_half_stub,
+    emit_stamp_width_stub,
 };
 #[cfg(feature = "engine-hook-probe")]
 use super::stubs::{emit_caller_capture_stub, emit_read_failure_marker_stub};
-use super::{ZONING_GRID_INNER_DISPATCH, global_region_registry, global_zoning_grid_manager};
+use super::{
+    ZONING_GRID_INNER_DISPATCH, global_region_registry, global_zoning_grid_manager,
+    original_height_sample_index,
+};
 #[cfg(feature = "zoning-grid-probe")]
 use super::zoning_grid_probe::{self, Consumer};
 use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
@@ -1113,7 +1115,14 @@ unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usiz
                 std::ptr::write_unaligned((parcel + 0x44) as *mut i32, -1);
                 std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
                 #[cfg(feature = "zoning-grid-probe")]
-                zoning_grid_probe::record_insert();
+                {
+                    zoning_grid_probe::record_unplaced_insert(zoning_grid_probe::span_in_cells(
+                        max_x - min_x,
+                        max_z - min_z,
+                        cell_size,
+                    ));
+                    zoning_grid_probe::record_insert();
+                }
             }
         }
     }
@@ -1346,393 +1355,77 @@ unsafe extern "thiscall" fn hook_terrain_max_scale_setter(this: usize, max_scale
     }
 }
 
-/// Maximum bytes read from the game-owned program-name record.
+/// Convert a world position to the authored original-height (`0x03E421F0`) F0 sample pair of the
+/// active custom city.
 ///
-/// The `CreatePixelShaderCache` call site zeroes a 32-character record (64 bytes when the loader
-/// stores it as UTF-16), so reading the full record is bounded and never follows a game pointer.
-const PROGRAM_NAME_RECORD_BYTES: usize = MAX_PROGRAM_NAME_BYTES * 2;
-
-/// One process-lifetime rewrite buffer per compiled-program family and shader stage.
-///
-/// The retail device copies the program into its own object inside the forwarded create call,
-/// exactly like the existing static [`COPY_CONTROL_MAP_FLOAT32_PS30`] pointer, so one reusable
-/// buffer per family adds no lifetime beyond that established contract. Shader-cache creation is a
-/// mount-time operation on the game thread, which writes and then consumes the buffer before the
-/// next selector call; a family buffer is never shared between callers, and the pixel and vertex
-/// cache loaders get distinct buffers so neither can observe the other's rewrite.
-struct ProgramScratch {
-    bytes: UnsafeCell<[u8; MAX_COMPILED_PROGRAM_BYTES]>,
-}
-
-// SAFETY: `ProgramScratch` is only reached from the shader-cache detours, which the game invokes on
-// its single shader-cache mount thread, and the buffer is allocated once for the whole process
-// lifetime.
-unsafe impl Sync for ProgramScratch {}
-
-impl ProgramScratch {
-    const fn new() -> Self {
-        Self {
-            bytes: UnsafeCell::new([0u8; MAX_COMPILED_PROGRAM_BYTES]),
-        }
-    }
-
-    /// Base pointer of the family's rewrite buffer.
-    fn as_ptr(&self) -> *const u8 {
-        self.bytes.get().cast::<u8>().cast_const()
-    }
-}
-
-static CONTROL_DECAL_SCRATCH: ProgramScratch = ProgramScratch::new();
-static DATA_VIEW_OVERLAY_SCRATCH: ProgramScratch = ProgramScratch::new();
-static TERRAIN_CONTROL_MAP_SCRATCH: ProgramScratch = ProgramScratch::new();
-static VERTEX_TERRAIN_CONTROL_MAP_SCRATCH: ProgramScratch = ProgramScratch::new();
-
-/// Which compiled-shader cache path a selector call came from.
-///
-/// The two installed stubs (`CreatePixelShaderCache` at `RVA 0x0014_8EBB` and
-/// `CreateVertexShaderCache` at `RVA 0x0014_B8FB`) call the same decision core with this tag, so
-/// the byte transform has one owner and only the name list and the probe label differ.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShaderCacheKind {
-    /// Pixel-shader cache path (device vtable `+0x1A8`).
-    Pixel,
-    /// Vertex-shader cache path (device vtable `+0x16C`).
-    Vertex,
-}
-
-impl ShaderCacheKind {
-    /// Stable short label used by the `simoder.shader` probe line.
-    #[cfg_attr(not(feature = "engine-hook-probe"), allow(dead_code))]
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Pixel => "ps",
-            Self::Vertex => "vs",
-        }
-    }
-}
-
-/// Outcome of one selector call, used only to format the optional probe line.
-///
-/// The retail build does not read the outcome, but keeping the decision in one value lets the
-/// `engine-hook-probe` build log it without a second selector path.
-#[cfg_attr(not(feature = "engine-hook-probe"), allow(dead_code))]
-#[derive(Clone, Copy)]
-enum ShaderSelectionOutcome {
-    /// No custom profile is selected; the retail bytecode is forwarded.
-    NoActiveProfile,
-    /// The legacy `copyControlMapToHeightMap` whole-body substitution fired.
-    CopyControlMap,
-    /// The name is not one of the compiled constant families.
-    NotMatched,
-    /// The program's two `def` immediates were rewritten.
-    Rewritten,
-    /// The program already carries the active values (or the active values are retail).
-    Unchanged,
-    /// The name matched but the bytecode failed closed without a rewrite.
-    Skipped(RewriteError),
-}
-
-/// The family scratch buffer selected by the seam kind and matched family.
-fn scratch_for(kind: ShaderCacheKind, family: ProgramFamily) -> &'static ProgramScratch {
-    match (kind, family) {
-        (ShaderCacheKind::Pixel, ProgramFamily::ControlDecal) => &CONTROL_DECAL_SCRATCH,
-        (ShaderCacheKind::Pixel, ProgramFamily::DataViewBlendOverlay) => &DATA_VIEW_OVERLAY_SCRATCH,
-        (ShaderCacheKind::Pixel, ProgramFamily::TerrainControlMap) => &TERRAIN_CONTROL_MAP_SCRATCH,
-        // [`vertex_program_family`] only ever selects the terrain control-map rule, so every
-        // vertex match uses the vertex scratch buffer (the pixel buffers stay untouched).
-        (ShaderCacheKind::Vertex, _) => &VERTEX_TERRAIN_CONTROL_MAP_SCRATCH,
-    }
-}
-
-/// Read the game-owned program-name record, preferring the full 64-byte wide-record size.
-///
-/// The retail call site zeroes a 32-character record, so the first attempt covers a UTF-16 name
-/// and the fallbacks cover narrower historical layouts without ever dereferencing the pointer.
-fn read_program_name_record(address: usize, out: &mut [u8; PROGRAM_NAME_RECORD_BYTES]) -> usize {
-    for length in [
-        PROGRAM_NAME_RECORD_BYTES,
-        MAX_PROGRAM_NAME_BYTES,
-        COPY_CONTROL_MAP_SHADER_NAME.len(),
-    ] {
-        if read_bytes_exact(address, &mut out[..length]) {
-            return length;
-        }
-    }
-    0
-}
-
-/// Byte length of the compiled `ps_3_0` program, from its version token through its `END` token.
+/// Called only from the custom branch of the emitted
+/// [`emit_original_height_sampler_stub`] call-site stub, i.e. only while the two-level city gate
+/// holds, with the exact `cdecl` argument list of the retail converter `0x00BF2D60`: a
+/// caller-owned world `Vec3` pointer (the sampler and converter read only its first two floats)
+/// plus the column and row `int` output slots. The mapping is
+/// [`original_height_sample_index`] driven by the process-owned profile words the active
+/// `CityDimensionProfile` publishes — the city half extent
+/// ([`crate::region_engine::ActiveRegionScalars::half_extent_bits`]) and the `f0_side` column count
+/// ([`crate::region_engine::ActiveRegionScalars::f0_shift`]) — so a profile change re-targets the
+/// same stub bytes.
 ///
 /// # Safety
 ///
-/// `bytecode` is the game-owned program pointer forwarded by the verified stub. Every read goes
-/// through `read_bytes_exact`, so an unreadable or malformed buffer fails closed instead of raising
-/// an access violation inside the detour.
-unsafe fn read_compiled_program_len(bytecode: *const u8) -> Result<usize, RewriteError> {
-    let mut word = [0u8; 4];
-    // SAFETY: see the function contract.
-    if !read_bytes_exact(bytecode as usize, &mut word) {
-        return Err(RewriteError::UnreadableProgram);
-    }
-    if !is_program_version_token(u32::from_le_bytes(word)) {
-        return Err(RewriteError::MissingVersionToken);
-    }
-    let mut offset = 4usize;
-    loop {
-        if offset + 4 > MAX_COMPILED_PROGRAM_BYTES {
-            return Err(RewriteError::MissingEndToken);
-        }
-        // SAFETY: see the function contract; each read is a bounded four-byte window.
-        if !read_bytes_exact(bytecode as usize + offset, &mut word) {
-            return Err(RewriteError::UnreadableProgram);
-        }
-        let token = u32::from_le_bytes(word);
-        if token == PS30_END_TOKEN {
-            return Ok(offset + 4);
-        }
-        let step = ps30_token_len(token).ok_or(RewriteError::MalformedToken(offset))?;
-        offset = offset
-            .checked_add(step)
-            .ok_or(RewriteError::MalformedToken(offset))?;
+/// Only reachable through the emitted `cdecl` stub, which passes the verified sampler's own
+/// argument pointer and two stack output slots. All three are valid for the duration of the call;
+/// the pointer is only read (`*point` and `*point.add(1)`) and each output is only written once.
+unsafe extern "cdecl" fn original_height_coordinates(
+    point: *const f32,
+    out_column: *mut i32,
+    out_row: *mut i32,
+) {
+    let scalars = global_region_registry().active_scalars();
+    let half_extent = f32::from_bits(scalars.half_extent_bits.load(Ordering::Acquire));
+    // `f0_shift` is only ever published from a validated `CityDimensionProfile` (`8..=12`); the
+    // mask keeps a corrupted byte from panicking in the shift.
+    let f0_side = 1u32 << (scalars.f0_shift.load(Ordering::Acquire) & 0x1F);
+    // SAFETY: the stub passes the sampler's verified world-point argument, a caller-owned pointer
+    // to a `Vec3` whose first two floats are readable.
+    let (x, y) = unsafe { (*point, *point.add(1)) };
+    // SAFETY: the stub passes the sampler's two stack `int` output slots.
+    unsafe {
+        *out_column = original_height_sample_index(x, half_extent, f0_side);
+        *out_row = original_height_sample_index(y, half_extent, f0_side);
     }
 }
 
-/// Copy one matching program into its family scratch buffer and rewrite the retail constants.
+/// Select `COPY_CONTROL_MAP_FLOAT32_PS30` when `copyControlMapToHeightMap` is loaded under a
+/// custom `float32` (`control_rt_side != 1024`) environment.
 ///
-/// `kind` selects the pixel or the vertex scratch buffer so the two cache loaders never share a
-/// rewrite buffer.
-///
-/// # Safety
-///
-/// `bytecode` is the game-owned program pointer forwarded by the stub and is only read through
-/// `read_bytes_exact`. The returned buffer is process-lifetime and is consumed synchronously by the
-/// forwarded device create call.
-unsafe fn rewrite_matched_program(
-    bytecode: *const u8,
-    kind: ShaderCacheKind,
-    family: ProgramFamily,
-    plan: ShaderConstantPlan,
-) -> Result<ProgramRewrite, RewriteError> {
-    // SAFETY: see the function contract.
-    let length = unsafe { read_compiled_program_len(bytecode) }?;
-    let scratch = scratch_for(kind, family);
-    // SAFETY: the game invokes the selector on its single shader-cache mount thread, and the
-    // buffer is owned by this process for its whole lifetime (see [`ProgramScratch`]).
-    let buffer = unsafe { &mut *scratch.bytes.get() };
-    if !read_bytes_exact(bytecode as usize, &mut buffer[..length]) {
-        return Err(RewriteError::UnreadableProgram);
-    }
-    rewrite_program_constants(
-        &mut buffer[..length],
-        family,
-        plan.clip_half_extent,
-        plan.uv_scale,
-    )
-}
-
-/// Select the bytecode the `CreatePixelShaderCache` stub forwards, rewriting the city-width `ps_3_0`
-/// constant-buffer entries in place when a custom profile is active.
+/// `shader_name` is a caller-owned game pointer, so it is never dereferenced directly: the exact
+/// [`COPY_CONTROL_MAP_SHADER_NAME`] byte count is read through `win32_hook_util::read_bytes_exact`,
+/// which rejects addresses below `config::MIN_VALID_USER_ADDRESS` and reports uncommitted or
+/// unreadable pages instead of raising an access violation inside the detour. Any unreadable or
+/// non-matching name keeps the original bytecode.
 ///
 /// # Safety
 ///
-/// Only reachable through the emitted `cdecl` stub, which pushes `shader_name` (game-owned `EBX`)
-/// and the caller's `bytecode` argument in that order and publishes the returned pointer back into
-/// the caller's first argument slot. See [`select_shader_cache_bytecode`].
+/// Only reachable through the emitted `cdecl` stub, which pushes `shader_name` (game-owned
+/// `EBX`) and the caller's `bytecode` argument in that order and publishes the returned pointer
+/// back into the caller's first argument slot. Both pointers may be arbitrary game addresses, so
+/// they are only ever read through `read_bytes_exact` below or returned unchanged.
 unsafe extern "cdecl" fn select_pixel_shader_bytecode(
     shader_name: *const u8,
     orig_bytecode: *const u8,
 ) -> *const u8 {
-    // SAFETY: the stub contract is identical for both cache paths.
-    unsafe {
-        select_shader_cache_bytecode(shader_name, orig_bytecode, ShaderCacheKind::Pixel)
-    }
-}
-
-/// Select the bytecode the `CreateVertexShaderCache` stub forwards, rewriting the `vs_3_0`
-/// control-map world-to-UV scale when a custom profile is active.
-///
-/// # Safety
-///
-/// Only reachable through the emitted `cdecl` stub of the sibling pixel seam; the two stubs have
-/// the same verified stack/register contract (name record in `EBX`, bytecode at `[esp]`, output
-/// slot at `[esp+4]`). See [`select_shader_cache_bytecode`].
-unsafe extern "cdecl" fn select_vertex_shader_bytecode(
-    shader_name: *const u8,
-    orig_bytecode: *const u8,
-) -> *const u8 {
-    // SAFETY: the stub contract is identical for both cache paths.
-    unsafe {
-        select_shader_cache_bytecode(shader_name, orig_bytecode, ShaderCacheKind::Vertex)
-    }
-}
-
-/// Shared selector body for both compiled-shader-cache stubs.
-///
-/// `shader_name` is a caller-owned game pointer, so it is never dereferenced directly: the bounded
-/// [`PROGRAM_NAME_RECORD_BYTES`] record is read through `win32_hook_util::read_bytes_exact`, which
-/// rejects addresses below `config::MIN_VALID_USER_ADDRESS` and reports uncommitted or unreadable
-/// pages instead of raising an access violation inside the detour. Any unreadable or non-matching
-/// name keeps the original bytecode.
-///
-/// The legacy `copyControlMapToHeightMap` whole-body substitution applies to the pixel seam only
-/// and is evaluated first, byte-identical to the previous selector. The compiled-constant
-/// families are evaluated second: [`program_family`] for the pixel seam
-/// ([`super::shader_constants::ProgramFamily::ControlDecal`],
-/// [`super::shader_constants::ProgramFamily::DataViewBlendOverlay`],
-/// [`super::shader_constants::ProgramFamily::TerrainControlMap`]) and
-/// [`vertex_program_family`] for the vertex seam (terrain control-map only). Each match is
-/// fail-closed on the retail constant count, so an unknown revision is returned unchanged.
-///
-/// # Safety
-///
-/// Only reachable through an emitted `cdecl` stub, which pushes `shader_name` (game-owned `EBX`)
-/// and the caller's `bytecode` argument in that order and publishes the returned pointer back into
-/// the caller's bytecode slot. Both pointers may be arbitrary game addresses, so they are only ever
-/// read through `read_bytes_exact` below or returned unchanged.
-unsafe fn select_shader_cache_bytecode(
-    shader_name: *const u8,
-    orig_bytecode: *const u8,
-    kind: ShaderCacheKind,
-) -> *const u8 {
-    let mut raw_name = [0u8; PROGRAM_NAME_RECORD_BYTES];
-    // The record is only needed while a custom profile is selected, and by the probe build which
-    // must name every program the seam sees; a vanilla process skips the bounded read entirely.
-    let read_name = !shader_name.is_null()
-        && (cfg!(feature = "engine-hook-probe") || global_region_registry().is_custom_active());
-    let name_read = if read_name {
-        read_program_name_record(shader_name as usize, &mut raw_name)
-    } else {
-        0
-    };
-    let (selected, family, outcome) =
-        select_shader_bytecode(&raw_name[..name_read], orig_bytecode, kind);
-    #[cfg(feature = "engine-hook-probe")]
-    probe_shader_program(kind, &raw_name[..name_read], family, outcome);
-    #[cfg(not(feature = "engine-hook-probe"))]
-    let _ = (kind, family, outcome);
-    selected
-}
-
-/// The pure decision half of [`select_shader_cache_bytecode`].
-fn select_shader_bytecode(
-    raw_name: &[u8],
-    orig_bytecode: *const u8,
-    kind: ShaderCacheKind,
-) -> (*const u8, Option<ProgramFamily>, ShaderSelectionOutcome) {
     let Some(profile) = global_region_registry().active_profile() else {
-        return (
-            orig_bytecode,
-            None,
-            ShaderSelectionOutcome::NoActiveProfile,
-        );
+        return orig_bytecode;
     };
-    // Legacy whole-body substitution: pixel seam only, unchanged from the previously shipped
-    // selector. The terrain vertex programs never carried this body.
-    if kind == ShaderCacheKind::Pixel
-        && profile.control_rt_side() != 1024
-        && raw_name.len() >= COPY_CONTROL_MAP_SHADER_NAME.len()
-        && is_copy_control_map_shader(&raw_name[..COPY_CONTROL_MAP_SHADER_NAME.len()])
-    {
-        return (
-            COPY_CONTROL_MAP_FLOAT32_PS30.as_ptr().cast::<u8>(),
-            None,
-            ShaderSelectionOutcome::CopyControlMap,
-        );
+    if profile.control_rt_side() == 1024 || shader_name.is_null() {
+        return orig_bytecode;
     }
-    let mut decoded = [0u8; MAX_PROGRAM_NAME_BYTES];
-    let Some((_encoding, name_len)) = decode_program_name(raw_name, &mut decoded) else {
-        return (orig_bytecode, None, ShaderSelectionOutcome::NotMatched);
-    };
-    let matched = match kind {
-        ShaderCacheKind::Pixel => program_family(&decoded[..name_len]),
-        ShaderCacheKind::Vertex => vertex_program_family(&decoded[..name_len]),
-    };
-    let Some(family) = matched else {
-        return (orig_bytecode, None, ShaderSelectionOutcome::NotMatched);
-    };
-    let plan = global_region_registry().active_scalars().shader_constant_plan();
-    let retail_plan = plan.clip_half_extent.to_bits() == RETAIL_CLIP_HALF_EXTENT.to_bits()
-        && plan.uv_scale.to_bits() == RETAIL_UV_SCALE.to_bits();
-    if retail_plan {
-        return (orig_bytecode, Some(family), ShaderSelectionOutcome::Unchanged);
+    let mut name = [0u8; COPY_CONTROL_MAP_SHADER_NAME.len()];
+    // SAFETY: `read_bytes_exact` copies into an owned stack buffer and returns `false` for any
+    // unreadable or partially readable range without dereferencing `shader_name` here.
+    if !read_bytes_exact(shader_name as usize, &mut name) || !is_copy_control_map_shader(&name) {
+        return orig_bytecode;
     }
-    if orig_bytecode.is_null() {
-        return (
-            orig_bytecode,
-            Some(family),
-            ShaderSelectionOutcome::Skipped(RewriteError::UnreadableProgram),
-        );
-    }
-    // SAFETY: `orig_bytecode` is the game-owned program pointer forwarded by the stub; the helper
-    // only reads it through `read_bytes_exact`.
-    match unsafe { rewrite_matched_program(orig_bytecode, kind, family, plan) } {
-        Ok(ProgramRewrite::Rewritten { .. }) => (
-            scratch_for(kind, family).as_ptr(),
-            Some(family),
-            ShaderSelectionOutcome::Rewritten,
-        ),
-        Ok(ProgramRewrite::Unchanged) => {
-            (orig_bytecode, Some(family), ShaderSelectionOutcome::Unchanged)
-        }
-        Err(error) => (
-            orig_bytecode,
-            Some(family),
-            ShaderSelectionOutcome::Skipped(error),
-        ),
-    }
-}
-
-/// Log one `engine-hook-probe` line for a shader-cache program.
-///
-/// The probe records every program name both seams see (not only the recognized families), so one
-/// in-game run names the terrain VS/PS programs that pass through each compiled-shader-cache path
-/// and shows whether each was rewritten or skipped and why. `kind=ps`/`kind=vs` distinguishes the
-/// pixel cache loader (`RVA 0x0014_8EBB`) from the vertex cache loader (`RVA 0x0014_B8FB`).
-#[cfg(feature = "engine-hook-probe")]
-fn probe_shader_program(
-    kind: ShaderCacheKind,
-    raw_name: &[u8],
-    family: Option<ProgramFamily>,
-    outcome: ShaderSelectionOutcome,
-) {
-    use simoder_core::{LogLevel, LogSourceType};
-
-    use super::shader_constants::NameEncoding;
-
-    let mut decoded = [0u8; MAX_PROGRAM_NAME_BYTES];
-    let (encoding, name, name_text) =
-        match decode_program_name(raw_name, &mut decoded) {
-            Some((encoding, length)) => (
-                encoding,
-                &decoded[..length],
-                String::from_utf8_lossy(&decoded[..length]).into_owned(),
-            ),
-            None => (NameEncoding::Bytes, &decoded[..0], "<undecodable>".to_string()),
-        };
-    let _ = name;
-    let hex: String = raw_name
-        .iter()
-        .take(32)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let outcome_text = match outcome {
-        ShaderSelectionOutcome::NoActiveProfile => "retail:no-active-profile".to_string(),
-        ShaderSelectionOutcome::CopyControlMap => "rewritten:copy-control-map".to_string(),
-        ShaderSelectionOutcome::NotMatched => "retail:unmatched-name".to_string(),
-        ShaderSelectionOutcome::Rewritten => "rewritten:compiled-constants".to_string(),
-        ShaderSelectionOutcome::Unchanged => "retail:already-retail".to_string(),
-        ShaderSelectionOutcome::Skipped(error) => format!("skipped:{error}"),
-    };
-    crate::win32_loader::emit_log(
-        LogLevel::Info,
-        LogSourceType::Game,
-        "simoder.shader",
-        &format!(
-            "program name=\"{name_text}\" encoding={encoding:?} hex={hex} kind={} family={} outcome={outcome_text}",
-            kind.label(),
-            family.map_or("other", ProgramFamily::label)
-        ),
-    );
+    COPY_CONTROL_MAP_FLOAT32_PS30.as_ptr().cast::<u8>()
 }
 
 /// Process-lifetime region-engine hook installation report.
@@ -1761,27 +1454,6 @@ fn apply_hook(installed: &mut usize, result: Result<(), String>) -> Result<(), S
     *installed += 1;
     INSTALLED_HOOK_COUNT.store(*installed, Ordering::Release);
     Ok(())
-}
-
-/// Read one compiled-shader-cache `call` site and verify its shared loader shape.
-///
-/// The ten-byte window is the verified `lea eax,[ebx+40h] ; push eax ; push esi` tail plus the
-/// displaced five-byte `call`; [`shader_cache_call_target`] checks both and returns the device
-/// wrapper address the emitted stub must forward to. The read goes through the same
-/// `read_bytes_exact` used by the detours, so an unreadable page fails the batch closed rather than
-/// raising inside the loader.
-fn verified_shader_cache_call_target(
-    site_va: u32,
-    image_base: u32,
-    expected_wrapper_rva: u32,
-) -> Result<u32, String> {
-    let mut window = [0u8; 10];
-    if !read_bytes_exact(site_va.wrapping_sub(5) as usize, &mut window) {
-        return Err(format!(
-            "shader-cache call site at 0x{site_va:08X} is unreadable; refusing to patch"
-        ));
-    }
-    shader_cache_call_target(site_va, image_base, &window, expected_wrapper_rva)
 }
 
 /// Resolve all `10.3.6.0` region seams fail-closed and install process-lifetime W^X x86 hooks.
@@ -1923,9 +1595,43 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         })?;
 
         let f0_va = va(RegionSeam::BuildMapBlockingF0Reader)?;
+        // The `PointSampleOriginalHeight` sampler flattens the converter's `(row, column)` pair to
+        // `row << 8 | column` (the retail `256`-column field). While the two-level city gate holds
+        // the stub selects the profile's `f0_shift` (`log2(f0_side)`) so an authored
+        // `f0_side`-column field is addressed correctly; every other context replays the retail
+        // `shl ecx, 8` byte-for-byte (the vanilla and region-map `256 × 256` field).
         let f0_stub = prepare_mid_stub(&mut page, f0_va, 7, |code| {
-            emit_f0_shift_stub(code, (&raw const scalars.f0_shift) as u32);
+            emit_f0_shift_stub(code, (&raw const scalars.f0_shift) as u32, gate);
         })?;
+
+        // `PointSampleOriginalHeight` coordinate converter call (`0x007E_FEB9` is `E8 rel32` to
+        // `0x00BF2D60`). The retail converter maps the world point to the retail `256 × 256`
+        // `0x03E421F0` field; the gated stub replaces it with
+        // [`original_height_sample_index`] over the authored `f0_side` field while every other
+        // context calls the retail converter. This is the ground-height service the RCI/zone
+        // placement validation consumes, so a custom city no longer samples a foreign/mismatched
+        // F0 tile and the placement validation sees a valid ground height.
+        let original_height_va = va(RegionSeam::OriginalHeightSamplerCall)?;
+        let retail_coordinates_rel =
+            std::ptr::read_unaligned((original_height_va + 1) as *const i32);
+        let retail_coordinates_va = original_height_va
+            .wrapping_add(5)
+            .wrapping_add(retail_coordinates_rel as u32);
+        let original_height_stub_va = page.cursor_va();
+        let original_height_stub = prepare_mid_stub(
+            &mut page,
+            original_height_va,
+            ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN,
+            |code| {
+                emit_original_height_sampler_stub(
+                    code,
+                    original_height_stub_va as u32,
+                    retail_coordinates_va,
+                    original_height_coordinates as *const () as usize as u32,
+                    gate,
+                );
+            },
+        )?;
 
         let eco_pair_ptr = scalars.eco_side_pair.as_ptr() as u32;
         let bounds_pair_va = va(RegionSeam::MapBoundsTerrainBoundsStage)?;
@@ -1988,36 +1694,17 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
             emit_stamp_align_stub(code, side_meters_ptr, stamp_align_y_disp, gate);
         })?;
 
-        // The two compiled-shader-cache call sites. Both are five-byte `E8 rel32` calls to the
-        // device create wrapper, and both loaders leave the same shape at the call: the 32-character
-        // program-name record in `EBX`, the program pointer pushed last and the output slot at
-        // `[esp+4]`. The shape is re-verified against the live `.text` before any byte is written,
-        // so a build/loader drift fails the whole batch closed instead of emitting a stub that
-        // reads the wrong stack slot or register.
-        let image_base = snapshot.as_view().image_base;
         let ps_cache_va = va(RegionSeam::CreatePixelShaderCache)?;
-        let vs_cache_va = va(RegionSeam::CreateVertexShaderCache)?;
-        let orig_create_ps_va =
-            verified_shader_cache_call_target(ps_cache_va, image_base, PIXEL_CREATE_WRAPPER_RVA)?;
-        let orig_create_vs_va =
-            verified_shader_cache_call_target(vs_cache_va, image_base, VERTEX_CREATE_WRAPPER_RVA)?;
+        // `0x00548EBB` is `E8 rel32` calling `0x004224E0` (`(ps_cache_va + 5) + rel32`).
+        let orig_rel = std::ptr::read_unaligned((ps_cache_va + 1) as *const i32);
+        let orig_create_ps_va = ps_cache_va.wrapping_add(5).wrapping_add(orig_rel as u32);
         let ps_stub_va = page.cursor_va();
         let ps_stub = prepare_mid_stub(&mut page, ps_cache_va, 5, |code| {
-            emit_create_shader_stub(
+            emit_create_pixel_shader_stub(
                 code,
                 ps_stub_va as u32,
                 orig_create_ps_va,
                 select_pixel_shader_bytecode as *const () as usize as u32,
-                gate,
-            );
-        })?;
-        let vs_stub_va = page.cursor_va();
-        let vs_stub = prepare_mid_stub(&mut page, vs_cache_va, 5, |code| {
-            emit_create_shader_stub(
-                code,
-                vs_stub_va as u32,
-                orig_create_vs_va,
-                select_vertex_shader_bytecode as *const () as usize as u32,
                 gate,
             );
         })?;
@@ -2201,6 +1888,51 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
                 .set(std::mem::transmute::<usize, EcoGameInitFn>(trampoline));            (read_va, check_va, marker_patches, capture_patches)
         };
 
+        // `zoning-grid-probe` only: resolve and byte-verify the retail anchors that define the
+        // oversized/unplaced semantics before any `.text` byte is written. Nothing here is patched;
+        // a drifted build fails the whole install closed instead of emitting counters against a
+        // different branch. This adds zero patches, so the bootstrap batch stays the 26 seams.
+        #[cfg(feature = "zoning-grid-probe")]
+        {
+            use crate::region_engine::zoning_grid_probe_sites::ZONING_GRID_PROBE_ANCHORS;
+
+            for anchor in ZONING_GRID_PROBE_ANCHORS {
+                let spec = TargetSpec::new(
+                    InstallKind::EntryDetour,
+                    vec![TargetProfile::pinned_hint(anchor.rva, anchor.prefix)],
+                );
+                resolve_target(&snapshot.as_view(), build_sha256, &spec).map_err(|_| {
+                    format!(
+                        "zoning-grid-probe anchor '{}' at RVA 0x{:08X} failed prefix verification",
+                        anchor.name, anchor.rva
+                    )
+                })?;
+                if let Some(target_rva) = anchor.target_rva {
+                    let encoded = anchor.encoded_target_rva().ok_or_else(|| {
+                        format!(
+                            "zoning-grid-probe anchor '{}' at RVA 0x{:08X} does not encode a direct target",
+                            anchor.name, anchor.rva
+                        )
+                    })?;
+                    if encoded != target_rva {
+                        return Err(format!(
+                            "zoning-grid-probe anchor '{}' at RVA 0x{:08X} encodes target RVA 0x{encoded:08X}, expected 0x{target_rva:08X}",
+                            anchor.name, anchor.rva
+                        ));
+                    }
+                }
+            }
+            crate::win32_loader::emit_log(
+                simoder_core::LogLevel::Info,
+                simoder_core::LogSourceType::Loader,
+                "simoder.region",
+                &format!(
+                    "ZONING_GRID_PROBE anchored sites={} unplacedList=+0x6E4 unplacedCount=+0x6F4 (verified, not patched)",
+                    ZONING_GRID_PROBE_ANCHORS.len()
+                ),
+            );
+        }
+
         // Seal trampoline page to PAGE_EXECUTE_READ before redirecting any `.text` code.
         page.seal_executable()?;
 
@@ -2312,6 +2044,14 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
         apply_hook(
             &mut installed,
             write_detour_jump(
+                original_height_va,
+                ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN,
+                original_height_stub,
+            ),
+        )?;
+        apply_hook(
+            &mut installed,
+            write_detour_jump(
                 bounds_pair_site,
                 MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
                 bounds_pair_stub,
@@ -2342,7 +2082,6 @@ pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHoo
             write_detour_jump(stamp_align_y_va, 6, stamp_align_y_stub),
         )?;
         apply_hook(&mut installed, write_detour_jump(ps_cache_va, 5, ps_stub))?;
-        apply_hook(&mut installed, write_detour_jump(vs_cache_va, 5, vs_stub))?;
 
         #[cfg(feature = "engine-hook-probe")]
         {

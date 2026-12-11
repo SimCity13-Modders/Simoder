@@ -156,7 +156,11 @@ impl CityDimensionProfile {
         self.eco_side
     }
 
-    /// `BuildMapBlockingGeometry` (`0x03E421F0`) pixel dimension per edge.
+    /// Authored original-height (`0x03E421F0`) F0 field pixels per edge.
+    ///
+    /// `256` is the retail `256 × 256` tile; a custom city authors `f0_side` samples across
+    /// `±side_meters / 2` and the `PointSampleOriginalHeight` sampler seam maps the world point to
+    /// that field (rather than the retail `256`-column mapping).
     pub const fn f0_side(&self) -> u32 {
         self.f0_side
     }
@@ -196,7 +200,11 @@ impl CityDimensionProfile {
         side * side
     }
 
-    /// Bit shift (`log2(f0_side)`) used by `BuildMapBlockingGeometry` (`0x03E421F0`).
+    /// Bit shift (`log2(f0_side)`, `8..12`) of the original-height F0 row stride.
+    ///
+    /// The `PointSampleOriginalHeight` sampler flattens its `(row, column)` pair to
+    /// `row << 8 | column`; the sampler seam shifts by this value so an `f0_side`-column field is
+    /// addressed with the correct row stride.
     pub const fn f0_shift(&self) -> u8 {
         self.f0_side.trailing_zeros() as u8
     }

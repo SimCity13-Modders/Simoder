@@ -85,8 +85,36 @@ pub enum RegionSeam {
     ZoningGridAddOrUpdateParcel,
     /// `cZoningGrid::ParcelQuery`.
     ZoningGridParcelQuery,
-    /// `BuildMapBlockingGeometry` `0x03E421F0` reader (`shl ecx, 8` stride).
+    /// Original-height (`0x03E421F0`) F0 row stride of the `PointSampleOriginalHeight` sampler
+    /// (seam RVA `0x007E_FECA`: `shl ecx, 8`).
+    ///
+    /// The containing function is the F0 original-height sampler
+    /// (`0x007E_FDD0`..`0x007E_FF53`), which obtains its map from the receiver's map table. It
+    /// flattens the coordinate converter's `(row, column)` pair to `row << 8 | column`, the
+    /// `256`-column row stride of the retail `0x03E421F0` field. Gated mid-function stub: a
+    /// custom city shifts by [`crate::region_engine::ActiveRegionScalars::f0_shift`]
+    /// (`log2(f0_side)`, `8..12`) so the authored `f0_side`-column field is addressed correctly;
+    /// every other context replays the retail `shl ecx, 8; add ecx, [esp+18h]` byte-for-byte, so
+    /// the vanilla and region-map sampler stays on the retail `256 × 256` field. The variant name
+    /// records the earlier `BuildMapBlockingGeometry` attribution; the disassembly above is the
+    /// verified identity.
     BuildMapBlockingF0Reader,
+    /// `PointSampleOriginalHeight` call to the retail coordinate converter (seam RVA `0x007E_FEB9`,
+    /// a `call` to VA `0x00BF2D60`).
+    ///
+    /// The retail converter normalises the world point by the active map half extent
+    /// (`[0x0103E87C]`) and scales it by the shared `255.0f` maximum (`[0x00D02BA4]`); combined
+    /// with the [`Self::BuildMapBlockingF0Reader`] stride that is the retail `256 × 256`
+    /// `0x03E421F0` contract. A custom city authors
+    /// [`crate::region_engine::CityDimensionProfile::f0_side`]² samples across
+    /// `±side_meters / 2`, so a gated mid-function stub calls
+    /// [`crate::region_engine::original_height_sample_index`] while every other context calls the
+    /// retail converter (`0x00BF2D60` has exactly one direct caller, this site, so every other
+    /// terrain coordinate converter keeps the retail maximum). The F0 original-height sampler is
+    /// the ground-height service the RCI/zone placement validation consumes: its direct callers
+    /// are the five in-loop samples of the validator at `0x006F1710` and the `0x00BF0490` thunk
+    /// that samples the tool's current point.
+    OriginalHeightSamplerCall,
     /// Terrain bounds-stage `MapBounds` reader (`0x001F_AFC7`, inside `0x001F_AD20`).
     ///
     /// The seam RVA is the `push 0D4AE7FEh` property id; the mid-function stub replaces the
@@ -153,16 +181,6 @@ pub enum RegionSeam {
     FlatteningSlot730,
     /// `CreatePixelShader` cache call (`0x004224E0`).
     CreatePixelShaderCache,
-    /// `CreateVertexShader` cache call (`0x004224B0`), the vertex-shader sibling of
-    /// [`Self::CreatePixelShaderCache`].
-    ///
-    /// `RVA 0x0014_B8FB` is the five-byte `E8 rel32` calling the vertex wrapper `0x0042_24B0`
-    /// (device vtable `+0x16C`) from the compiled-shader-cache loader at `RVA 0x0014_B7E0`. The
-    /// verified call-site shape is byte-identical to the pixel sibling — the game-owned
-    /// 32-character program-name record is in `EBX`, the compiled `vs_3_0` bytecode pointer is
-    /// pushed last, and the output shader slot is `[esp+4]` — so the same mid-function stub
-    /// emitter and the same selector serve both sites; only the displaced call target differs.
-    CreateVertexShaderCache,
     /// `SC::cGraphicsDataView::CombineEcomapsForActiveLayer` (`slot 663` / textures `0..4`).
     CombineEcomapsForActiveLayer,
     /// `SC::cCameraControllerGlide` target constraint (`0.996f` scale at `+0x89`).
@@ -224,6 +242,10 @@ impl RegionSeam {
             ),
             Self::ZoningGridParcelQuery => (0x0046_20F0, &[0x83, 0xEC, 0x70, 0x53, 0x55, 0x8B, 0x6C, 0x24, 0x7C, 0x56, 0x83, 0xCE]),
             Self::BuildMapBlockingF0Reader => (0x007E_FECA, &[0xC1, 0xE1, 0x08, 0x03, 0x4C, 0x24, 0x18]),
+            Self::OriginalHeightSamplerCall => (
+                0x007E_FEB9,
+                &[0xE8, 0xA2, 0x2E, 0x00, 0x00, 0x8B, 0x4C, 0x24, 0x48, 0xF3, 0x0F, 0x10, 0x0D],
+            ),
             Self::MapBoundsTerrainBoundsStage => (0x001F_AFC7, &[0xFE, 0xE7, 0x4A, 0x0D, 0x50, 0xE8]),
             Self::MapBoundsTerrainMipStage => (0x002F_179D, &[0xFE, 0xE7, 0x4A, 0x0D, 0xFF, 0xD0]),
             Self::ControlExtentX => (0x0028_24E3, &[0xD9, 0x05, 0x38, 0x37, 0xD2, 0x00]),
@@ -237,7 +259,6 @@ impl RegionSeam {
             ),
             Self::FlatteningSlot730 => (0x0026_2A01, &[0xB8, 0x4C, 0xCB, 0xDF, 0x00]),
             Self::CreatePixelShaderCache => (0x0014_8EBB, &[0xE8, 0x20, 0x96, 0xED, 0xFF]),
-            Self::CreateVertexShaderCache => (0x0014_B8FB, &[0xE8, 0xB0, 0x6B, 0xED, 0xFF]),
             Self::CombineEcomapsForActiveLayer => (0x007F_441B, &[0x68, 0x97, 0x02, 0x00, 0x00]),
             Self::CameraConstrainTarget => (0x0025_B019, &[0xF3, 0x0F, 0x10, 0x1D, 0x28, 0x33, 0xD2, 0x00]),
         }
@@ -319,10 +340,10 @@ pub const PATCHED_SEAMS: &[RegionSeam] = &[
     RegionSeam::EcoGameBounds,
     RegionSeam::TerrainPhysicsFace,
     RegionSeam::BuildMapBlockingF0Reader,
+    RegionSeam::OriginalHeightSamplerCall,
     RegionSeam::MapBoundsTerrainBoundsStage,
     RegionSeam::MapBoundsTerrainMipStage,
     RegionSeam::CreatePixelShaderCache,
-    RegionSeam::CreateVertexShaderCache,
 ];
 
 /// Fail-closed resolved virtual addresses for all [`RegionSeam`] entries on `10.3.6.0`.

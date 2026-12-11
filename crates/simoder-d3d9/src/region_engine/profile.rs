@@ -56,6 +56,49 @@ pub fn play_area_bounds(profile: &CityDimensionProfile) -> [f32; 6] {
     ]
 }
 
+/// Map one world-plane coordinate in meters to an authored original-height (`0x03E421F0`) F0
+/// sample index.
+///
+/// This is the custom-city form of the retail converter `0x00BF2D60`: the retail mapping
+/// normalises the coordinate by the active map half extent (`world * (1 / half)`), applies the
+/// `* 0.5 + 0.5` centring, and scales the result by the shared `255.0f` maximum — the
+/// `256 × 256` contract of a retail `0x03E421F0` field. A custom city authors
+/// `f0_side × f0_side` samples across `±side_meters / 2`, so the same normalisation is scaled by
+/// `f0_side - 1` instead. The arithmetic order mirrors retail so a `2048 m` profile reproduces
+/// the retail sample exactly:
+///
+/// ```text
+/// uv      = world * (1 / half_extent_meters) * 0.5 + 0.5
+/// index   = trunc(uv * (f0_side - 1) + 0.5)
+/// ```
+///
+/// `uv` outside `(0, 1]` (including NaN) saturates to the field edge, as the upstream runtime's
+/// height sampler does: the retail converter has no clamp, so a coordinate outside the play area
+/// would otherwise produce a negative or oversized word index and read outside the
+/// `0x03E421F0` field.
+pub fn original_height_sample_index(
+    world: f32,
+    half_extent_meters: f32,
+    f0_side: u32,
+) -> i32 {
+    debug_assert!(half_extent_meters > 0.0, "half extent must be positive");
+    debug_assert!(
+        f0_side.is_power_of_two() && f0_side >= 256,
+        "f0_side is a validated power of two >= 256"
+    );
+    let max_index = f0_side.saturating_sub(1) as f32;
+    let uv = world * (1.0 / half_extent_meters) * 0.5 + 0.5;
+    // Reject NaN explicitly (the upstream runtime's `!(uv > 0)` reject) before the float-to-int
+    // conversion, and saturate both out-of-range directions to the field edge.
+    if uv.is_nan() || uv <= 0.0 {
+        return 0;
+    }
+    if uv >= 1.0 {
+        return max_index as i32;
+    }
+    (uv * max_index + 0.5) as i32
+}
+
 
 /// Lock-free runtime scalars read directly by x86 mid-function detours (`10.3.6.0`).
 ///
@@ -92,22 +135,6 @@ pub struct ActiveRegionScalars {
     pub camera_constrain_scale_bits: AtomicU32,
     /// Active shader slot `730` (`flatteningExpansion`) `[1.0, 0.0, 1/side, 0.5]` vector.
     pub flattening_slot_730_bits: [AtomicU32; 4],
-    /// Active clip half extent the compiled control-decal / data-view overlay `ps_3_0` programs
-    /// receive in their `def` constant buffer (`1024.0f` retail, `side_meters / 2` custom).
-    ///
-    /// [`super::RegionSeam::CreatePixelShaderCache`]'s selector reads this word (and
-    /// [`Self::shader_uv_scale_bits`]) instead of deriving a dimension inside the detour, so a
-    /// profile mutation re-targets the same rewrite rule and the retail bytes stay untouched. The
-    /// vertex seam ([`super::RegionSeam::CreateVertexShaderCache`]) reads only
-    /// [`Self::shader_uv_scale_bits`]; the clip word stays published with the profile so both
-    /// selectors snapshot one coherent plan.
-    pub shader_clip_half_extent_bits: AtomicU32,
-    /// Active world-to-UV scale the compiled control-decal / data-view overlay `ps_3_0` and the
-    /// terrain control-map `vs_3_0` programs receive in their `def` constant buffer
-    /// (`1 / 2048` retail, `1 / side_meters` custom).
-    ///
-    /// Read by both compiled-shader-cache selectors; see [`Self::shader_clip_half_extent_bits`].
-    pub shader_uv_scale_bits: AtomicU32,
     /// Active `cEcoGame` `PlayArea` bounding box
     /// `[min_x, min_y, min_z, max_x, max_y, max_z]` in meters (`±1024` on every axis for vanilla).
     ///
@@ -156,12 +183,6 @@ impl ActiveRegionScalars {
                 AtomicU32::new((1.0f32 / 2048.0f32).to_bits()),
                 AtomicU32::new(0.5f32.to_bits()),
             ],
-            shader_clip_half_extent_bits: AtomicU32::new(
-                super::shader_constants::RETAIL_CLIP_HALF_EXTENT.to_bits(),
-            ),
-            shader_uv_scale_bits: AtomicU32::new(
-                super::shader_constants::RETAIL_UV_SCALE.to_bits(),
-            ),
             play_area_bounds: [
                 AtomicU32::new((-PLAY_AREA_HALF_EXTENT).to_bits()),
                 AtomicU32::new((-PLAY_AREA_HALF_EXTENT).to_bits()),
@@ -196,12 +217,6 @@ impl ActiveRegionScalars {
         for (slot, val) in self.flattening_slot_730_bits.iter().zip(flat) {
             slot.store(val.to_bits(), Ordering::Release);
         }
-        self.shader_clip_half_extent_bits
-            .store(profile.half_extent_meters().to_bits(), Ordering::Release);
-        self.shader_uv_scale_bits.store(
-            (1.0f32 / profile.side_meters() as f32).to_bits(),
-            Ordering::Release,
-        );
         for (slot, val) in self.play_area_bounds.iter().zip(play_area_bounds(profile)) {
             slot.store(val.to_bits(), Ordering::Release);
         }
@@ -212,20 +227,6 @@ impl ActiveRegionScalars {
         std::array::from_fn(|index| {
             f32::from_bits(self.play_area_bounds[index].load(Ordering::Acquire))
         })
-    }
-
-    /// Snapshot the two compiled-program constants both shader-cache selectors rewrite.
-    ///
-    /// The selectors run on the game's shader-cache mount thread and read the words through this
-    /// accessor, so a profile activation (or a clear back to vanilla) is observed without taking
-    /// the registry mutex inside the detour.
-    pub fn shader_constant_plan(&self) -> super::shader_constants::ShaderConstantPlan {
-        super::shader_constants::ShaderConstantPlan {
-            clip_half_extent: f32::from_bits(
-                self.shader_clip_half_extent_bits.load(Ordering::Acquire),
-            ),
-            uv_scale: f32::from_bits(self.shader_uv_scale_bits.load(Ordering::Acquire)),
-        }
     }
 }
 

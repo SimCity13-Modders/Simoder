@@ -324,7 +324,6 @@ fn every_hookable_seam_starts_a_procedure_body() {
     assert!(hookable > 0);
     // Call-site seams stay excluded: they have no return boundary of their own.
     assert!(!RegionSeam::CreatePixelShaderCache.is_procedure_entry());
-    assert!(!RegionSeam::CreateVertexShaderCache.is_procedure_entry());
     assert!(!RegionSeam::ZoningGameInitCall.is_procedure_entry());
 }
 

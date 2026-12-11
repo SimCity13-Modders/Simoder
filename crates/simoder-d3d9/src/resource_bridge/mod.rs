@@ -14,7 +14,10 @@ mod surface_terrain_lod;
 pub mod surface_targets;
 
 pub use {
-    assembly::{build_in_memory_dbpf_bytes, build_in_memory_dbpf_bytes_for_profile},
+    assembly::{
+        build_in_memory_dbpf_bytes, build_in_memory_dbpf_bytes_for_profile,
+        build_in_memory_dbpf_bytes_for_profile_with_report,
+    },
     surface_shader_cache::{RETAIL_COPY_CONTROL_INSTRUCTIONS, patch_surface_shader_library},
     surface_terrain_lod::{
         CONTOUR_PROGRAMS_PER_QUALITY, R7_CONTOUR_CLIP, R7_CONTOUR_DEF, R7_CONTOUR_UV,
@@ -25,9 +28,9 @@ pub use {
     surface_targets::{
         AUTHORED_RENDERSCRIPT_GROUP_ID, RUNTIME_RENDERSCRIPT_GROUP_ID, SHADER_LIBRARY_GROUP_ID,
         SURFACE_QUALITY_INSTANCES, SURFACE_RENDERSCRIPT_TYPE_ID, SURFACE_RESOURCE_ENTRIES,
-        SurfaceResourceEntry, SurfaceResourceKind, patch_surface_renderscript,
-        substitute_surface_resource, surface_resource_entry, validate_render_target_strides,
-        verify_surface_source_digest,
+        SurfaceLaneDecision, SurfaceLaneOutcome, SurfaceLaneReport, SurfaceResourceEntry,
+        SurfaceResourceKind, patch_surface_renderscript, substitute_surface_resource,
+        surface_resource_entry, validate_render_target_strides, verify_surface_source_digest,
     },
 };
 
@@ -100,7 +103,7 @@ mod native {
     use simoder_mods::ActiveRawResource;
 
     use super::assembly::{
-        build_in_memory_dbpf_bytes_for_profile, compute_resources_fingerprint,
+        build_in_memory_dbpf_bytes_for_profile_with_report, compute_resources_fingerprint,
     };
     use super::istream::{InMemoryIStream, istream_release};
     use super::{MountedDbState, retire_mount};
@@ -293,83 +296,24 @@ mod native {
         RESOLVED_BRIDGE.lock().is_some()
     }
 
-    /// Emit the compiled-surface lane decision for one raw-resource mount attempt.
+    /// Emit the compiled-surface lane report for one in-memory raw-resource mount attempt.
     ///
-    /// `surface-lane-probe` builds only: records the active profile, every declared compiled
-    /// `0x0469A3F7` identity and its outcome (substituted / already r7 / digest not pinned / no
-    /// custom profile), or the fact that no such resource was declared so the r7 lane cannot run.
+    /// `surface-lane-probe` builds only: one `simoder.surfaces` line carrying the active profile,
+    /// the total declared resource count, and every declared compiled `0x0469A3F7` identity with
+    /// the verdict the builder actually produced — `substituted(NB)`, `retail-copied`, or
+    /// `rejected(reason)`. A mount that declares no compiled payload states that the digest-pinned
+    /// lane is inactive, which is what the bare `Synchronized N in-memory raw resources` line hides.
     #[cfg(feature = "surface-lane-probe")]
-    fn probe_surface_lane(
-        resources: &[ActiveRawResource],
+    fn emit_surface_lane_probe(
+        declared_resources: usize,
+        report: &super::surface_targets::SurfaceLaneReport,
         profile: Option<&crate::region_engine::CityDimensionProfile>,
     ) {
-        use super::surface_targets::{
-            SurfaceResourceKind, surface_resource_entry, verify_surface_source_digest,
-        };
-        use super::surface_terrain_lod::{TerrainLodProgramRevision, terrain_lod_program_revision};
-
-        let mut matched = 0usize;
-        let mut details = Vec::new();
-        for resource in resources {
-            let id = resource.id.to_ascii_uppercase();
-            if id.len() != 34 || id.as_bytes()[8] != b':' || id.as_bytes()[17] != b':' {
-                continue;
-            }
-            let (Ok(type_id), Ok(group), Ok(instance64)) = (
-                u32::from_str_radix(&id[0..8], 16),
-                u32::from_str_radix(&id[9..17], 16),
-                u64::from_str_radix(&id[18..34], 16),
-            ) else {
-                continue;
-            };
-            let Ok(instance) = u32::try_from(instance64) else {
-                continue;
-            };
-            let Some(entry) = surface_resource_entry(type_id, group, instance) else {
-                continue;
-            };
-            matched += 1;
-            let verdict = if profile.is_none() {
-                "skipped: no custom profile"
-            } else if entry.kind == SurfaceResourceKind::ShaderLibrary
-                && matches!(
-                    terrain_lod_program_revision(&resource.bytes),
-                    Ok(TerrainLodProgramRevision::R7)
-                )
-            {
-                "skipped: already r7"
-            } else if verify_surface_source_digest(entry, &resource.bytes).is_ok() {
-                "substituted"
-            } else {
-                "rejected: digest not pinned"
-            };
-            details.push(format!("{group:08X}:{instance:08X}={verdict}"));
-        }
-        let profile_text = profile.map_or_else(
-            || "vanilla".to_string(),
-            |profile| {
-                format!(
-                    "custom side={} control={} eco={}",
-                    profile.side_meters(),
-                    profile.control_rt_side(),
-                    profile.eco_side()
-                )
-            },
-        );
-        let lane_text = if matched == 0 {
-            "no 0x0469A3F7 compiled resource declared -> r7 lane inactive"
-        } else {
-            "per-resource verdicts follow"
-        };
         crate::win32_loader::emit_log(
             simoder_core::LogLevel::Info,
             simoder_core::LogSourceType::Loader,
             "simoder.surfaces",
-            &format!(
-                "surface-lane attempt: profile={profile_text}; declared={} compiled={matched} [{lane_text}] {}",
-                resources.len(),
-                details.join(", ")
-            ),
+            &report.render(declared_resources, profile),
         );
     }
 
@@ -460,8 +404,6 @@ mod native {
         // Resolve the profile once so the fingerprint and the substituted payloads can never
         // disagree about which dimensions produced this mount.
         let profile = crate::region_engine::global_region_registry().active_profile();
-        #[cfg(feature = "surface-lane-probe")]
-        probe_surface_lane(resources, profile.as_ref());
         let fp = compute_resources_fingerprint(resources, profile.as_ref());
         let mut guard = MOUNTED_STATE.lock();
         match guard.as_ref() {
@@ -472,12 +414,21 @@ mod native {
             _ => {}
         }
 
-        // Validate and build the replacement before disturbing the mounted database.
-        let dbpf_bytes = if resources.is_empty() {
+        // Validate and build the replacement before disturbing the mounted database. The lane
+        // report is kept even when the build fails so the probe can log the rejection reason.
+        let mut surface_report = super::surface_targets::SurfaceLaneReport::default();
+        let built = if resources.is_empty() {
             None
         } else {
-            Some(build_in_memory_dbpf_bytes_for_profile(resources, profile.as_ref())?)
+            Some(build_in_memory_dbpf_bytes_for_profile_with_report(
+                resources,
+                profile.as_ref(),
+                &mut surface_report,
+            ))
         };
+        #[cfg(feature = "surface-lane-probe")]
+        emit_surface_lane_probe(resources.len(), &surface_report, profile.as_ref());
+        let dbpf_bytes = built.transpose()?;
 
         // SAFETY: Validated `IResourceManager` global pointer and `RegisterDatabase` vtable slot.
         let p_rm = unsafe { read_resource_manager(&bridge)? };

@@ -7,15 +7,15 @@ use simoder_d3d9::region_engine::{
     MAX_PROFILES_PER_OWNER, PLAY_AREA_HALF_EXTENT, RegionEnvironmentRegistry, RegionProfileError,
     ZONING_GRID_INNER_DISPATCH, ZoningChunkSlot, ZoningGridManager,
     copy_control_map_float32_ps30_bytes, global_region_registry, is_copy_control_map_shader,
-    patch_control_map_renderscript, play_area_bounds,
+    original_height_sample_index, patch_control_map_renderscript, play_area_bounds,
     stubs::{
         GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
         MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET, MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
-        PIXEL_CREATE_WRAPPER_RVA, SHADER_CACHE_SITE_PREFIX, VERTEX_CREATE_WRAPPER_RVA,
-        emit_create_shader_stub, emit_ecogame_bounds_stub, emit_ecogame_grid_stub,
-        emit_f0_shift_stub, emit_map_bounds_terrain_bounds_stub, emit_map_bounds_terrain_mip_stub,
-        emit_physics_face_stub, emit_stamp_align_stub, emit_stamp_half_stub,
-        emit_stamp_width_stub, shader_cache_call_target,
+        ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN, emit_create_pixel_shader_stub,
+        emit_ecogame_bounds_stub, emit_ecogame_grid_stub, emit_f0_shift_stub,
+        emit_map_bounds_terrain_bounds_stub, emit_map_bounds_terrain_mip_stub,
+        emit_original_height_sampler_stub, emit_physics_face_stub, emit_stamp_align_stub,
+        emit_stamp_half_stub, emit_stamp_width_stub,
     },
     validate_ps30_token_stream,
 };
@@ -43,6 +43,70 @@ const GATE: GateAddresses = GateAddresses {
 const CITY_ENVIRONMENT: u32 = 0xE11F_2425;
 /// Region-game EGB environment measured in `10.3.6.0` (`0x6BEC5DFF`).
 const REGION_ENVIRONMENT: u32 = 0x6BEC_5DFF;
+
+/// Checked-in slice of the verified retail `10.3.6.0` image, shared by the byte-exact site tests.
+const PROBE_SLICE_FIXTURE: &str = include_str!("fixtures/simcity-10.3.6.0-probe-slices.txt");
+
+/// PE image base of the verified `SimCity.exe 10.3.6.0` (`0x00400000`).
+const PROBE_IMAGE_BASE: u32 = 0x0040_0000;
+
+/// One parsed `entry` record of [`PROBE_SLICE_FIXTURE`].
+struct FixtureEntry {
+    /// Absolute live-image address (`va` field).
+    va: u32,
+    /// Absolute target address when the record carries `target=` (a direct branch or call).
+    #[cfg_attr(not(feature = "zoning-grid-probe"), allow(dead_code))]
+    target_va: Option<u32>,
+    /// Exact retail instruction bytes the record verified at `va`.
+    bytes: Vec<u8>,
+}
+
+/// Decode one fixture hex byte string.
+fn fixture_hex_bytes(value: &str) -> Vec<u8> {
+    assert_eq!(value.len() % 2, 0, "fixture byte string {value}");
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).expect("fixture hex byte"))
+        .collect()
+}
+
+/// Parse the named `entry` record of [`PROBE_SLICE_FIXTURE`].
+fn fixture_entry(name: &str) -> FixtureEntry {
+    let marker = format!("entry {name} ");
+    let record = PROBE_SLICE_FIXTURE
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(&marker))
+        .unwrap_or_else(|| panic!("missing fixture entry '{name}'"));
+    let mut va = None;
+    let mut target_va = None;
+    let mut bytes = None;
+    for field in record.split_whitespace() {
+        let Some((key, value)) = field.split_once('=') else {
+            continue;
+        };
+        match key {
+            "va" => {
+                va = Some(
+                    u32::from_str_radix(value.trim_start_matches("0x"), 16).expect("fixture va"),
+                )
+            }
+            "target" => {
+                target_va = Some(
+                    u32::from_str_radix(value.trim_start_matches("0x"), 16)
+                        .expect("fixture target"),
+                )
+            }
+            "bytes" => bytes = Some(fixture_hex_bytes(value)),
+            other => panic!("unknown fixture field '{other}'"),
+        }
+    }
+    FixtureEntry {
+        va: va.expect("fixture va"),
+        target_va,
+        bytes: bytes.expect("fixture bytes"),
+    }
+}
 
 /// Simulate the shared instance gate's city-context publication for the tests.
 fn publish_city_environment(reg: &RegionEnvironmentRegistry, environment: u32) {
@@ -216,8 +280,11 @@ fn zoning_grid_manager_allocates_32km_raii_buffer_and_clamps_oversized_queries()
     mgr.with_grid(grid_ptr, |grid| {
         assert_eq!(grid.grid_side(), 127);
         assert_eq!(grid.byte_size(), 16_129 * 36);
+        // The write cell saturates (`0x0086_1794`, `cmp eax, 6`): coordinates outside the finite
+        // grid fold into the edge chunk instead of being rejected as unplaced.
         assert_eq!(grid.world_to_chunk_checked(-16_384.0, -16_384.0), Some((0, 0)));
-        assert_eq!(grid.world_to_chunk_checked(-16_385.0, 0.0), None);
+        assert_eq!(grid.world_to_chunk_checked(-16_385.0, 0.0), Some((0, 64)));
+        assert_eq!(grid.world_to_chunk_checked(1.0e9, 1.0e9), Some((126, 126)));
         // Oversized temporary query in PolyQuery/ParcelQuery safely clamps to grid bounds.
         let hits = grid.query_rect_indices(-100_000.0, -100_000.0, -16_000.0, -16_000.0);
         assert_eq!(hits.len(), 4);
@@ -639,22 +706,12 @@ fn map_bounds_terrain_pair_stubs_match_the_exact_expected_byte_images() {
 /// emitted vanilla replay is the same byte window.
 #[test]
 fn map_bounds_terrain_seams_match_the_checked_in_live_image_slice() {
-    const IMAGE_BASE: u32 = 0x0040_0000;
     const BOUNDS_SITE: u32 = 0x005F_AFE3;
     const MIP_SITE: u32 = 0x006F_17BB;
     const STOLEN_BOUNDS: &[u8] = &[0x8B, 0x10, 0x89, 0x95, 0x4C, 0x01, 0x00, 0x00];
     const STOLEN_MIP: &[u8] = &[
         0x8B, 0x08, 0x8B, 0x50, 0x04, 0x89, 0x4C, 0x24, 0x2C, 0x89, 0x54, 0x24, 0x1C,
     ];
-    const FIXTURE: &str = include_str!("fixtures/simcity-10.3.6.0-probe-slices.txt");
-
-    fn hex_bytes(value: &str) -> Vec<u8> {
-        assert_eq!(value.len() % 2, 0, "fixture byte string {value}");
-        (0..value.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&value[index..index + 2], 16).expect("hex byte"))
-            .collect()
-    }
 
     for (seam, name, pair_offset, site, stolen) in [
         (
@@ -672,39 +729,22 @@ fn map_bounds_terrain_seams_match_the_checked_in_live_image_slice() {
             STOLEN_MIP,
         ),
     ] {
-        let marker = format!("entry {name} ");
-        let record = FIXTURE
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with(&marker))
-            .unwrap_or_else(|| panic!("missing fixture entry '{name}'"));
-        let mut va = 0u32;
-        let mut bytes = Vec::new();
-        for field in record.split_whitespace() {
-            let Some((key, value)) = field.split_once('=') else {
-                continue;
-            };
-            match key {
-                "va" => {
-                    va = u32::from_str_radix(value.trim_start_matches("0x"), 16)
-                        .expect("fixture va")
-                }
-                "bytes" => bytes = hex_bytes(value),
-                _ => {}
-            }
-        }
-
+        let record = fixture_entry(name);
         let (rva, prefix) = seam.retail_spec();
-        assert_eq!(rva, va - IMAGE_BASE, "{seam}: authored value must be a module-relative RVA");
-        assert_eq!(&bytes[..prefix.len()], prefix, "{seam}: prefix drift");
+        assert_eq!(
+            rva,
+            record.va - PROBE_IMAGE_BASE,
+            "{seam}: authored value must be a module-relative RVA"
+        );
+        assert_eq!(&record.bytes[..prefix.len()], prefix, "{seam}: prefix drift");
         let start = pair_offset as usize;
         assert_eq!(
-            &bytes[start..start + stolen.len()],
+            &record.bytes[start..start + stolen.len()],
             stolen,
             "{seam}: pair-copy window drift"
         );
         assert_eq!(
-            rva.wrapping_add(pair_offset).wrapping_add(IMAGE_BASE),
+            rva.wrapping_add(pair_offset).wrapping_add(PROBE_IMAGE_BASE),
             site,
             "{seam}: patch site drift"
         );
@@ -754,6 +794,7 @@ fn loader_patched_seams_fail_closed_on_a_mismatched_prefix() {
         RegionSeam::ControlExtentX,
         RegionSeam::ControlExtentY,
         RegionSeam::TerrainHeightCellUnit,
+        RegionSeam::OriginalHeightSamplerCall,
     ] {
         let (rva, _) = seam.retail_spec();
         let mut corrupted = text.clone();
@@ -859,9 +900,75 @@ fn x86_stub_emitters_produce_balanced_eflags_and_exact_rel8_jumps() {
     assert_eq!(eco.len(), 87);
 
     let mut f0 = Vec::new();
-    emit_f0_shift_stub(&mut f0, 0xDEAD_BEEF);
+    emit_f0_shift_stub(&mut f0, 0xDEAD_BEEF, GATE);
     assert_eq!(f0[0], 0x9C); // pushfd
+    let f0_targets = city_gate_targets(&f0);
+    let f0_vanilla = f0_targets[0];
+    assert!(
+        f0_targets.iter().all(|&target| target == f0_vanilla),
+        "every two-level condition must jump to the same vanilla replay"
+    );
+    // The vanilla branch replays the stolen retail `pop eax ; popfd ; shl ecx, 8`; the shared
+    // `add ecx, [esp+18h]` half tail is executed by both branches.
+    assert_eq!(&f0[f0_vanilla..f0_vanilla + 5], &[0x58, 0x9D, 0xC1, 0xE1, 0x08]);
     assert_eq!(&f0[f0.len() - 4..], &[0x03, 0x4C, 0x24, 0x18]);
+    for shift in [8u8, 9, 10, 11, 12] {
+        assert!(
+            f0[..f0_vanilla]
+                .windows(3)
+                .any(|window| window == [0xC1, 0xE1, shift]),
+            "custom branch must select row shift {shift}"
+        );
+    }
+    assert_eq!(f0.len(), 114, "gate 42 + custom 63 + vanilla 5 + shared add 4");
+
+    let mut oh = Vec::new();
+    emit_original_height_sampler_stub(
+        &mut oh,
+        0x2000_0000,
+        0x00BF_2D60,
+        0x1000_1234,
+        GATE,
+    );
+    let oh_targets = city_gate_targets(&oh);
+    let oh_vanilla = oh_targets[0];
+    assert!(
+        oh_targets.iter().all(|&target| target == oh_vanilla),
+        "every two-level condition must jump to the same retail call"
+    );
+    // Custom branch: pop eax ; popfd ; pushfd, then three `push dword ptr [esp+0Ch]` (row, column,
+    // point), the Rust mapping call, `add esp, 0Ch ; popfd`, and a jump over the vanilla branch.
+    assert_eq!(&oh[42..45], &[0x58, 0x9D, 0x9C]);
+    for index in 0..3 {
+        let start = 45 + index * 4;
+        assert_eq!(&oh[start..start + 4], &[0xFF, 0x74, 0x24, 0x0C]);
+    }
+    assert_eq!(oh[57], 0xE8, "custom: call the profile mapping");
+    let helper_target = 0x2000_0000u32
+        .wrapping_add(57)
+        .wrapping_add(5)
+        .wrapping_add(i32::from_le_bytes([oh[58], oh[59], oh[60], oh[61]]) as u32);
+    assert_eq!(helper_target, 0x1000_1234);
+    assert_eq!(&oh[62..66], &[0x83, 0xC4, 0x0C, 0x9D]);
+    assert_eq!(oh[66], 0xEB); // jmp over the vanilla branch
+    assert_eq!(68 + oh[67] as usize, oh.len());
+    // Vanilla branch: pop eax ; popfd ; call the retail converter `0x00BF2D60` — the replayed
+    // retail instruction window, addressed to the retail callee.
+    assert_eq!(&oh[oh_vanilla..oh_vanilla + 2], &[0x58, 0x9D]);
+    assert_eq!(oh[oh_vanilla + 2], 0xE8);
+    let retail_target = 0x2000_0000u32
+        .wrapping_add(oh_vanilla as u32 + 2)
+        .wrapping_add(5)
+        .wrapping_add(
+            i32::from_le_bytes([
+                oh[oh_vanilla + 3],
+                oh[oh_vanilla + 4],
+                oh[oh_vanilla + 5],
+                oh[oh_vanilla + 6],
+            ]) as u32,
+        );
+    assert_eq!(retail_target, 0x00BF_2D60);
+    assert_eq!(oh.len(), 75, "gate 42 + custom 26 + retail call 7");
 
     let mut phys = Vec::new();
     emit_physics_face_stub(&mut phys, 0xCAFE_BABE);
@@ -914,7 +1021,7 @@ fn x86_stub_emitters_produce_balanced_eflags_and_exact_rel8_jumps() {
     assert!(!sa[sa_vanilla..].windows(4).any(|w| w == 0x1020_3040u32.to_le_bytes()));
 
     let mut ps = Vec::new();
-    emit_create_shader_stub(&mut ps, 0x2000_0000, 0x0042_24E0, 0x1000_1234, GATE);
+    emit_create_pixel_shader_stub(&mut ps, 0x2000_0000, 0x0042_24E0, 0x1000_1234, GATE);
     let ps_targets = city_gate_targets(&ps);
     let vanilla_branch = ps_targets[0];
     assert!(
@@ -950,147 +1057,6 @@ fn x86_stub_emitters_produce_balanced_eflags_and_exact_rel8_jumps() {
         ]) as u32);
     assert_eq!(ps_target, 0x0042_24E0);
     assert_eq!(ps.len(), 74);
-
-    // The vertex sibling is emitted by the same function and has the same byte image; only the
-    // displaced call target differs (the vertex create wrapper 0x004224B0).
-    let mut vs = Vec::new();
-    emit_create_shader_stub(&mut vs, 0x2000_0000, 0x0042_24B0, 0x1000_5678, GATE);
-    assert_eq!(&vs[..42], &ps[..42], "both stubs share the verified gate image");
-    assert_eq!(vs[42..45], [0x58, 0x51, 0x52]);
-    assert_eq!(vs[45..49], [0xFF, 0x74, 0x24, 0x0C]);
-    assert_eq!(vs[49], 0x53);
-    assert_eq!(vs[50], 0xE8);
-    let vs_sel_target = 0x2000_0000u32
-        .wrapping_add(50)
-        .wrapping_add(5)
-        .wrapping_add(i32::from_le_bytes([vs[51], vs[52], vs[53], vs[54]]) as u32);
-    assert_eq!(vs_sel_target, 0x1000_5678);
-    assert_eq!(&vs[55..58], &[0x83, 0xC4, 0x08]);
-    assert_eq!(&vs[58..62], &[0x89, 0x44, 0x24, 0x0C]);
-    assert_eq!(&vs[62..65], &[0x5A, 0x59, 0x9D]);
-    let vs_vanilla = city_gate_targets(&vs)[0];
-    let vs_orig_call = 67 + vs[66] as usize;
-    assert_eq!(vs_orig_call, vs_vanilla + 2);
-    let vs_target = 0x2000_0000u32
-        .wrapping_add(vs_orig_call as u32)
-        .wrapping_add(5)
-        .wrapping_add(i32::from_le_bytes([
-            vs[vs_orig_call + 1],
-            vs[vs_orig_call + 2],
-            vs[vs_orig_call + 3],
-            vs[vs_orig_call + 4],
-        ]) as u32);
-    assert_eq!(vs_target, 0x0042_24B0);
-    assert_eq!(vs.len(), 74);
-}
-
-/// The shared shader-cache call-site contract fails closed on a drifted loader window or on a
-/// different create wrapper. The fixture test below proves the live-image bytes satisfy it.
-#[test]
-fn shader_cache_call_site_shape_fails_closed() {
-    const IMAGE_BASE: u32 = 0x0040_0000;
-    const SITE_VA: u32 = 0x0054_B8FB;
-    let mut window = [0u8; 10];
-    window[..5].copy_from_slice(&SHADER_CACHE_SITE_PREFIX);
-    window[5] = 0xE8;
-    // The verified retail bytes at RVA 0x0014_B8FB: `call 0x004224B0` from VA 0x0054B8FB.
-    window[6..10].copy_from_slice(&[0xB0, 0x6B, 0xED, 0xFF]);
-
-    assert_eq!(
-        shader_cache_call_target(SITE_VA, IMAGE_BASE, &window, VERTEX_CREATE_WRAPPER_RVA),
-        Ok(IMAGE_BASE + 0x224B0)
-    );
-    // The pixel wrapper has a different RVA, so the same window must not validate for it.
-    assert!(
-        shader_cache_call_target(SITE_VA, IMAGE_BASE, &window, PIXEL_CREATE_WRAPPER_RVA).is_err()
-    );
-
-    // A drifted loader tail (wrong register/stack contract) fails closed.
-    let mut drifted = window;
-    drifted[0] = 0x8B;
-    assert!(
-        shader_cache_call_target(SITE_VA, IMAGE_BASE, &drifted, VERTEX_CREATE_WRAPPER_RVA).is_err()
-    );
-
-    // A non-call or a different target also fails closed.
-    let mut not_call = window;
-    not_call[5] = 0xE9;
-    assert!(
-        shader_cache_call_target(SITE_VA, IMAGE_BASE, &not_call, VERTEX_CREATE_WRAPPER_RVA).is_err()
-    );
-    let mut other_target = window;
-    other_target[6..10].copy_from_slice(&[0xE0, 0x6B, 0xED, 0xFF]);
-    assert!(
-        shader_cache_call_target(SITE_VA, IMAGE_BASE, &other_target, VERTEX_CREATE_WRAPPER_RVA)
-            .is_err()
-    );
-}
-
-/// The vertex-shader cache seam is the checked-in live-image window: the loader tail that carries
-/// the program name/bytecode/output contract, the five-byte call, and the verified vertex wrapper
-/// target. The pixel sibling is checked by the same arithmetic from its authored prefix, so both
-/// stubs are proven to displace a call with the shared shape.
-#[test]
-fn vertex_shader_cache_seam_matches_the_checked_in_live_image_slice() {
-    const IMAGE_BASE: u32 = 0x0040_0000;
-    const FIXTURE: &str = include_str!("fixtures/simcity-10.3.6.0-probe-slices.txt");
-
-    fn hex_bytes(value: &str) -> Vec<u8> {
-        assert_eq!(value.len() % 2, 0, "fixture byte string {value}");
-        (0..value.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&value[index..index + 2], 16).expect("hex byte"))
-            .collect()
-    }
-
-    let marker = "entry createvertexshadercache ";
-    let record = FIXTURE
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with(marker))
-        .unwrap_or_else(|| panic!("missing fixture entry 'createvertexshadercache'"));
-    let mut va = 0u32;
-    let mut bytes = Vec::new();
-    for field in record.split_whitespace() {
-        let Some((key, value)) = field.split_once('=') else {
-            continue;
-        };
-        match key {
-            "va" => va = u32::from_str_radix(value.trim_start_matches("0x"), 16).expect("va"),
-            "bytes" => bytes = hex_bytes(value),
-            other => panic!("unknown fixture field '{other}'"),
-        }
-    }
-
-    let (rva, prefix) = RegionSeam::CreateVertexShaderCache.retail_spec();
-    assert_eq!(rva, va - IMAGE_BASE, "authored value must be the module-relative RVA");
-    assert_eq!(bytes.len(), 10, "loader tail plus the displaced call");
-    assert_eq!(
-        &bytes[5..5 + prefix.len()],
-        prefix,
-        "vertex call prefix drift"
-    );
-    assert_eq!(
-        &bytes[..5],
-        &SHADER_CACHE_SITE_PREFIX,
-        "the vertex loader must carry the shared name/bytecode/output tail"
-    );
-    let window: [u8; 10] = bytes.as_slice().try_into().expect("ten-byte window");
-    assert_eq!(
-        shader_cache_call_target(va, IMAGE_BASE, &window, VERTEX_CREATE_WRAPPER_RVA),
-        Ok(IMAGE_BASE + 0x224B0),
-        "the vertex site must call the verified vertex create wrapper"
-    );
-
-    // Same shape on the pixel sibling: its authored `E8 rel32` resolves to the pixel wrapper.
-    let (ps_rva, ps_prefix) = RegionSeam::CreatePixelShaderCache.retail_spec();
-    let ps_va = IMAGE_BASE + ps_rva;
-    let ps_rel = i32::from_le_bytes(ps_prefix[1..5].try_into().expect("rel32"));
-    assert_eq!(
-        ps_va.wrapping_add(5).wrapping_add(ps_rel as u32),
-        IMAGE_BASE + PIXEL_CREATE_WRAPPER_RVA,
-        "the pixel site must call the verified pixel create wrapper"
-    );
 }
 
 
@@ -1138,16 +1104,17 @@ fn gated_sites_take_the_custom_value_only_when_the_profile_and_the_city_environm
             if custom { 8192.0 } else { RETAIL_MAX_SCALE },
             "{label}: TerrainMaxScaleSetter"
         );
-        // The eight mid-function stubs gate on the same predicate, i.e. on the same two levels.
+        // The gated mid-function stubs consult the same predicate, i.e. the same two levels.
         for site in [
             "StampHalf",
             "StampWidth",
             "StampAlignX",
             "StampAlignY",
             "CreatePixelShaderCache",
-            "CreateVertexShaderCache",
             "MapBoundsTerrainBoundsStage",
             "MapBoundsTerrainMipStage",
+            "BuildMapBlockingF0Reader",
+            "OriginalHeightSamplerCall",
         ] {
             assert_eq!(
                 reg.is_city_custom_active(),
@@ -1333,10 +1300,12 @@ fn zoning_chunk_slot_mirrors_the_retail_slot_header() {
     assert_eq!((slot.begin, slot.end, slot.capacity), (0, 0, 0));
 }
 
-/// The process-owned `side_meters` word is the single city width the control-map ortho readers and
-/// the `StampTheMaps` source extents read, and the `stamp_cull_width_bits` word is that width in
-/// retail page units (`side_meters / 2048`) for the gated source-width bound. The active-profile
-/// mechanism publishes both in one atomic store (`2048.0f`/`1.0f` for vanilla), so a profile change
+/// The process-owned `side_meters` word is the single city width the control-map ortho readers,
+/// the F0 original-height sampler and the `StampTheMaps` source extents read,
+/// `stamp_cull_width_bits` is that width in retail page units (`side_meters / 2048`) for the gated
+/// source-width bound, and `half_extent_bits` / `f0_shift` are the sampler's `side_meters / 2`
+/// half extent and `log2(f0_side)` row stride. The active-profile mechanism publishes them in one
+/// atomic store (`2048.0f`, `1.0f`, `1024.0f`, shift `8` for vanilla), so a profile change
 /// re-targets the same patch bytes without touching any retail data cell.
 #[test]
 fn the_process_owned_side_meters_follow_the_active_profile() {
@@ -1353,9 +1322,21 @@ fn the_process_owned_side_meters_follow_the_active_profile() {
             .stamp_cull_width_bits
             .load(Ordering::Acquire)
     };
+    let half = || {
+        reg.active_scalars()
+            .half_extent_bits
+            .load(Ordering::Acquire)
+    };
+    let f0_shift = || reg.active_scalars().f0_shift.load(Ordering::Acquire);
     // Vanilla: exactly the retail cell value the redirects replaced, and one retail page wide.
     assert_eq!(side(), 0x4500_0000, "vanilla process value is 2048.0f");
     assert_eq!(cull(), 1.0f32.to_bits(), "vanilla map is one retail page wide");
+    assert_eq!(half(), 0x4480_0000, "vanilla half extent is 1024.0f");
+    assert_eq!(
+        f0_shift(),
+        8,
+        "vanilla F0 row stride is the retail `shl ecx, 8`"
+    );
 
     let p8k = CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap();
     reg.register_profile("mod.side", u64::from(CITY_ENVIRONMENT), p8k)
@@ -1363,6 +1344,8 @@ fn the_process_owned_side_meters_follow_the_active_profile() {
     // Registration alone selects nothing: the value only follows an activation.
     assert_eq!(side(), 0x4500_0000);
     assert_eq!(cull(), 1.0f32.to_bits());
+    assert_eq!(half(), 0x4480_0000);
+    assert_eq!(f0_shift(), 8);
 
     assert!(reg.activate_environment(u64::from(CITY_ENVIRONMENT)).is_some());
     assert_eq!(side(), 0x4600_0000, "8 km process value is 8192.0f");
@@ -1371,6 +1354,8 @@ fn the_process_owned_side_meters_follow_the_active_profile() {
         4.0f32.to_bits(),
         "8 km map is four retail pages wide, so the mip-0 bound is 4.0"
     );
+    assert_eq!(half(), 0x4580_0000, "8 km sampler half extent is 4096.0f");
+    assert_eq!(f0_shift(), 10, "8 km authored field is 1024 columns");
     assert_ne!(
         cull(),
         2048.0f32.to_bits(),
@@ -1383,6 +1368,8 @@ fn the_process_owned_side_meters_follow_the_active_profile() {
         .unwrap();
     assert_eq!(side(), 0x4580_0000, "4 km process value is 4096.0f");
     assert_eq!(cull(), 2.0f32.to_bits(), "4 km map is two retail pages wide");
+    assert_eq!(half(), 0x4500_0000, "4 km sampler half extent is 2048.0f");
+    assert_eq!(f0_shift(), 9, "4 km authored field is 512 columns");
 
     reg.clear_active_environment();
     assert_eq!(
@@ -1395,10 +1382,12 @@ fn the_process_owned_side_meters_follow_the_active_profile() {
 
 /// The installed batch is exactly 26 patches: nine detours, twelve mid-function stubs and five
 /// `imm32` operand redirects, and **no retail data cell**. The two control-map ortho readers are the
-/// only new `imm32` sites; `TerrainHeightCellUnit` keeps the retail F0 tile extent. The
-/// `cTerrainPage::StampTheMaps` page-unit site (`0x0080_A64E`) is deliberately **not** installed:
-/// the destination page rect is the fixed `2048 m` page lattice, and the source-side half extent,
-/// align widths and width bound are the sites that carry the city dimension.
+/// only new `imm32` sites; `TerrainHeightCellUnit` keeps the retail F0 tile extent. The F0
+/// original-height sampler pair (`OriginalHeightSamplerCall` + the gated `BuildMapBlockingF0Reader`
+/// row stride) is the new mid-function stub. The `cTerrainPage::StampTheMaps` page-unit site
+/// (`0x0080_A64E`) is deliberately **not** installed: the destination page rect is the fixed
+/// `2048 m` page lattice, and the source-side half extent, align widths and width bound are the
+/// sites that carry the city dimension.
 #[test]
 fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
     /// The retail environment cells the terrain-page lattice reads; none may be patched.
@@ -1417,6 +1406,7 @@ fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
         RegionSeam::EcoGameBounds,
         RegionSeam::TerrainPhysicsFace,
         RegionSeam::BuildMapBlockingF0Reader,
+        RegionSeam::OriginalHeightSamplerCall,
         RegionSeam::MapBoundsTerrainBoundsStage,
         RegionSeam::MapBoundsTerrainMipStage,
         RegionSeam::StampHalf,
@@ -1424,7 +1414,6 @@ fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
         RegionSeam::StampAlignX,
         RegionSeam::StampAlignY,
         RegionSeam::CreatePixelShaderCache,
-        RegionSeam::CreateVertexShaderCache,
     ];
 
     assert_eq!(PATCHED_SEAMS.len(), 26, "installed bootstrap batch");
@@ -1477,50 +1466,19 @@ fn the_installed_batch_is_26_text_patches_and_no_retail_data_cell() {
 /// shared retail cell.
 #[test]
 fn control_extent_ortho_readers_redirect_only_the_operand() {
-    const IMAGE_BASE: u32 = 0x0040_0000;
-    const FIXTURE: &str = include_str!("fixtures/simcity-10.3.6.0-probe-slices.txt");
     /// Address the previous live build redirected both readers to (`live-image2.bin`).
     const PREVIOUS_BUILD_SIDE_WORD: u32 = 0x6E11_543C;
-
-    fn hex_bytes(value: &str) -> Vec<u8> {
-        assert_eq!(value.len() % 2, 0, "fixture byte string {value}");
-        (0..value.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&value[index..index + 2], 16).expect("hex byte"))
-            .collect()
-    }
-
-    fn entry(name: &str) -> (u32, Vec<u8>) {
-        let marker = format!("entry {name} ");
-        let record = FIXTURE
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with(&marker))
-            .unwrap_or_else(|| panic!("missing fixture entry '{name}'"));
-        let mut va = 0u32;
-        let mut bytes = Vec::new();
-        for field in record.split_whitespace() {
-            let Some((key, value)) = field.split_once('=') else {
-                continue;
-            };
-            match key {
-                "va" => va = u32::from_str_radix(value.trim_start_matches("0x"), 16).expect("va"),
-                "bytes" => bytes = hex_bytes(value),
-                other => panic!("unknown fixture field '{other}'"),
-            }
-        }
-        (va, bytes)
-    }
 
     for (seam, name) in [
         (RegionSeam::ControlExtentX, "controlextentx"),
         (RegionSeam::ControlExtentY, "controlextenty"),
     ] {
-        let (va, retail) = entry(name);
+        let record = fixture_entry(name);
         let (rva, prefix) = seam.retail_spec();
-        assert_eq!(rva, va - IMAGE_BASE, "{seam}: authored RVA drift");
-        assert_eq!(retail.len(), 6, "{seam}: one absolute `fld dword ptr` window");
-        assert_eq!(retail, prefix, "{seam}: retail prefix drift");
+        assert_eq!(rva, record.va - PROBE_IMAGE_BASE, "{seam}: authored RVA drift");
+        assert_eq!(record.bytes.len(), 6, "{seam}: one absolute `fld dword ptr` window");
+        assert_eq!(record.bytes, prefix, "{seam}: retail prefix drift");
+        let retail = record.bytes;
         assert_eq!(
             &retail[..2],
             &[0xD9, 0x05],
@@ -1542,7 +1500,10 @@ fn control_extent_ortho_readers_redirect_only_the_operand() {
             "{seam}: redirect image must be `fld dword ptr [side_meters]`"
         );
         // The installer patches at `rva + 2`, i.e. exactly the disp32 this image replaced.
-        assert_eq!(rva.wrapping_add(2).wrapping_add(IMAGE_BASE), va + 2);
+        assert_eq!(
+            rva.wrapping_add(2).wrapping_add(PROBE_IMAGE_BASE),
+            record.va + 2
+        );
     }
 }
 
@@ -1557,8 +1518,6 @@ fn stamp_write_back_seams_match_the_checked_in_live_image_slice() {
         TERRAIN_HEIGHT_CELL_EXTENT, TERRAIN_HEIGHT_CELL_EXTENT_BITS, terrain_height_cell_extent_va,
     };
 
-    const IMAGE_BASE: u32 = 0x0040_0000;
-    const FIXTURE: &str = include_str!("fixtures/simcity-10.3.6.0-probe-slices.txt");
     /// The three retail page-lattice cells (RVA, bit pattern, value): never written by the loader.
     const RETAIL_CELLS: [(u32, u32, f32); 3] = [
         (0x0092_3738, 0x4500_0000, 2048.0),   // [0x00D23738] =  2048.0f
@@ -1566,52 +1525,23 @@ fn stamp_write_back_seams_match_the_checked_in_live_image_slice() {
         (0x0092_29EC, 0xC480_0000, -1024.0),  // [0x00D229EC] = -1024.0f
     ];
 
-    fn hex_bytes(value: &str) -> Vec<u8> {
-        (0..value.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&value[index..index + 2], 16).expect("hex byte"))
-            .collect()
-    }
-
-    fn entry(name: &str) -> (u32, Vec<u8>) {
-        let marker = format!("entry {name} ");
-        let record = FIXTURE
-            .lines()
-            .map(str::trim)
-            .find(|line| line.starts_with(&marker))
-            .unwrap_or_else(|| panic!("missing fixture entry '{name}'"));
-        let mut va = 0u32;
-        let mut bytes = Vec::new();
-        for field in record.split_whitespace() {
-            let Some((key, value)) = field.split_once('=') else {
-                continue;
-            };
-            match key {
-                "va" => va = u32::from_str_radix(value.trim_start_matches("0x"), 16).unwrap(),
-                "bytes" => bytes = hex_bytes(value),
-                _ => {}
-            }
-        }
-        (va, bytes)
-    }
-
     // The destination page-unit multiply (`mulss xmm2, [0xD23738]`) is a **verified but unpatched**
     // retail anchor: the page rect must stay on the fixed `2048 m` lattice. The fixture records the
     // exact retail window and the installed-batch test proves no patch targets it, so the site's
     // replay is byte-exact retail by construction (`PATCHED_SEAMS` is the whole installed set).
-    let (page_unit_va, page_unit_bytes) = entry("stamppageunit");
+    let page_unit = fixture_entry("stamppageunit");
     assert_eq!(
-        page_unit_va - IMAGE_BASE,
+        page_unit.va - PROBE_IMAGE_BASE,
         RegionSeam::StampPageUnit.retail_spec().0,
         "page-unit RVA drift"
     );
     assert_eq!(
-        page_unit_bytes,
+        page_unit.bytes,
         vec![0xF3, 0x0F, 0x59, 0x15, 0x38, 0x37, 0xD2, 0x00],
         "the page-unit site is the byte-exact retail multiply"
     );
     assert_eq!(
-        u32::from_le_bytes(page_unit_bytes[4..8].try_into().unwrap()),
+        u32::from_le_bytes(page_unit.bytes[4..8].try_into().unwrap()),
         0x00D2_3738,
         "the page unit is the retail shared cell"
     );
@@ -1636,10 +1566,11 @@ fn stamp_write_back_seams_match_the_checked_in_live_image_slice() {
         (RegionSeam::StampAlignX, "stampalignx"),
         (RegionSeam::StampAlignY, "stampaligny"),
     ] {
-        let (va, bytes) = entry(name);
+        let record = fixture_entry(name);
         let (rva, prefix) = seam.retail_spec();
-        assert_eq!(rva, va - IMAGE_BASE, "{seam}: authored RVA drift");
-        assert_eq!(&bytes[..prefix.len()], prefix, "{seam}: prefix drift");
+        assert_eq!(rva, record.va - PROBE_IMAGE_BASE, "{seam}: authored RVA drift");
+        assert_eq!(&record.bytes[..prefix.len()], prefix, "{seam}: prefix drift");
+        let bytes = record.bytes;
         assert!(
             PATCHED_SEAMS.contains(&seam),
             "{seam}: the source-extent site is installed"
@@ -1674,14 +1605,15 @@ fn stamp_write_back_seams_match_the_checked_in_live_image_slice() {
     // by a whole number of cells and index outside the tile. The loader rewrites the absolute
     // operand of `movss xmm3, ds:[00D23738h]`; the byte image below proves the rewritten window
     // still decodes as that absolute load and reads a `2048.0f` word.
-    let (unit_va, unit_bytes) = entry("terrainheightcellunit");
+    let unit = fixture_entry("terrainheightcellunit");
     let (unit_rva, unit_prefix) = RegionSeam::TerrainHeightCellUnit.retail_spec();
-    assert_eq!(unit_va - IMAGE_BASE, unit_rva, "height-cell unit RVA drift");
+    assert_eq!(unit.va - PROBE_IMAGE_BASE, unit_rva, "height-cell unit RVA drift");
     assert_eq!(
-        &unit_bytes[..unit_prefix.len()],
+        &unit.bytes[..unit_prefix.len()],
         unit_prefix,
         "height-cell unit prefix drift"
     );
+    let unit_bytes = unit.bytes;
     assert_eq!(unit_bytes.len(), 8);
     assert_eq!(
         &unit_bytes[..4],
@@ -1813,4 +1745,436 @@ fn the_widened_stamp_bound_accepts_the_full_8km_page_set() {
     // The destination quad width is still the retail page lattice: four 2048 m pages cover the
     // 8192 m city exactly, so the write-back is never squeezed.
     assert_eq!(widened.len() as f32 * PAGE_LATTICE_METERS, SIDE);
+}
+
+/// The `zoning-grid-probe` oversized/unplaced anchors are the checked-in retail windows: every RVA is
+/// module-relative, the authored prefix is the start of the recorded window, a direct branch/call
+/// target decodes to its declared RVA, and both oversized `ja` comparisons reach the anchored branch
+/// that re-inserts the parcel through `mUnplacedParcels`.
+#[cfg(feature = "zoning-grid-probe")]
+#[test]
+fn zoning_grid_probe_anchors_match_the_checked_in_live_image_slice() {
+    use simoder_d3d9::region_engine::zoning_grid_probe_sites::{
+        UNPLACED_LIST_COUNT_OFFSET, UNPLACED_LIST_ELEMENTS_OFFSET, UNPLACED_LIST_OFFSET,
+        UNPLACED_SLOT_ALLOC_RVA, ZONING_GRID_PROBE_ANCHORS,
+    };
+
+    // The recovered `mUnplacedParcels` chunk-slot layout: header at the end of the inline
+    // `49 × 36 = 0x6E4` byte array, element count `+0x10`, element vector `begin` `+0x14`.
+    assert_eq!(UNPLACED_LIST_OFFSET, 0x6E4);
+    assert_eq!(UNPLACED_LIST_COUNT_OFFSET, 0x6F4);
+    assert_eq!(UNPLACED_LIST_ELEMENTS_OFFSET, 0x6F8);
+    assert_eq!(UNPLACED_SLOT_ALLOC_RVA, 0x0022_3280);
+
+    let oversized_target = ZONING_GRID_PROBE_ANCHORS
+        .iter()
+        .find(|anchor| anchor.name == "unplaced-target")
+        .expect("oversized branch anchor")
+        .rva;
+    for anchor in ZONING_GRID_PROBE_ANCHORS {
+        let record = fixture_entry(anchor.name);
+        assert_eq!(
+            anchor.rva,
+            record.va - PROBE_IMAGE_BASE,
+            "{}: authored value must be a module-relative RVA, not the live VA",
+            anchor.name
+        );
+        assert!(
+            record.bytes.starts_with(anchor.prefix),
+            "{}: authored prefix no longer matches the image slice",
+            anchor.name
+        );
+        match anchor.target_rva {
+            Some(target_rva) => {
+                assert_eq!(
+                    anchor.encoded_target_rva(),
+                    Some(target_rva),
+                    "{}: prefix does not encode the declared target RVA",
+                    anchor.name
+                );
+                assert_eq!(
+                    record.target_va,
+                    Some(target_rva + PROBE_IMAGE_BASE),
+                    "{}: fixture target drift",
+                    anchor.name
+                );
+            }
+            None => assert_eq!(
+                anchor.encoded_target_rva(),
+                None,
+                "{}: a data-read anchor must not encode a direct target",
+                anchor.name
+            ),
+        }
+    }
+    for anchor in ZONING_GRID_PROBE_ANCHORS
+        .iter()
+        .filter(|anchor| anchor.name.starts_with("unplaced-oversized-"))
+    {
+        assert_eq!(
+            anchor.target_rva,
+            Some(oversized_target),
+            "{}: must take the oversized branch",
+            anchor.name
+        );
+    }
+}
+
+/// The probe installer resolves every anchor through the same build-pinned resolver as the release
+/// seams: a clean window resolves to the anchored live address, and one mismatched byte refuses the
+/// whole installation closed instead of emitting counters against a different branch.
+#[cfg(feature = "zoning-grid-probe")]
+#[test]
+fn zoning_grid_probe_anchors_fail_closed_on_a_mismatched_prefix() {
+    use simoder_d3d9::hooks::{InstallKind, TargetProfile, TargetSpec, resolve_target};
+    use simoder_d3d9::region_engine::zoning_grid_probe_sites::ZONING_GRID_PROBE_ANCHORS;
+
+    const TEXT_RVA: u32 = 0x1000;
+    fn view(text: &[u8]) -> LoadedModuleView<'_> {
+        LoadedModuleView {
+            image_base: PROBE_IMAGE_BASE,
+            text_rva: TEXT_RVA,
+            text,
+            rdata_rva: 0x0090_0000,
+            rdata: &[],
+        }
+    }
+
+    let mut text = vec![0xCCu8; 0x0082_0000];
+    for anchor in ZONING_GRID_PROBE_ANCHORS {
+        let offset = (anchor.rva - TEXT_RVA) as usize;
+        text[offset..offset + anchor.prefix.len()].copy_from_slice(anchor.prefix);
+    }
+    for anchor in ZONING_GRID_PROBE_ANCHORS {
+        let spec = TargetSpec::new(
+            InstallKind::EntryDetour,
+            vec![TargetProfile::pinned_hint(anchor.rva, anchor.prefix)],
+        );
+        let resolved = resolve_target(&view(&text), RETAIL_SIMCITY_EXE_SHA256, &spec)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{}: the verified RVA 0x{:08X} was rejected: {error:?}",
+                    anchor.name, anchor.rva
+                )
+            });
+        assert_eq!(
+            resolved.location.as_address(),
+            Some(PROBE_IMAGE_BASE + anchor.rva),
+            "{}: resolver must land on the anchored live VA",
+            anchor.name
+        );
+    }
+    for anchor in ZONING_GRID_PROBE_ANCHORS {
+        let offset = (anchor.rva - TEXT_RVA) as usize;
+        text[offset] ^= 0xFF;
+        let spec = TargetSpec::new(
+            InstallKind::EntryDetour,
+            vec![TargetProfile::pinned_hint(anchor.rva, anchor.prefix)],
+        );
+        assert!(
+            resolve_target(&view(&text), RETAIL_SIMCITY_EXE_SHA256, &spec).is_err(),
+            "{}: a mismatched prefix must fail closed",
+            anchor.name
+        );
+        text[offset] ^= 0xFF;
+    }
+}
+
+/// The probe anchors are verified only: the shipped bootstrap batch stays exactly the 26 `.text`
+/// patches with no probe site, and the release-profile build (feature off) never compiles the probe
+/// catalogue or its counters, exactly as before this change.
+#[test]
+fn zoning_grid_probe_anchors_are_never_installed_seams() {
+    /// The ten probe-only anchor RVAs, golden-pinned in every feature configuration.
+    const PROBE_ANCHOR_RVAS: [u32; 10] = [
+        0x0046_1751,
+        0x0046_1760,
+        0x0046_176D,
+        0x0046_2098,
+        0x0046_20B1,
+        0x0046_20BD,
+        0x0046_0911,
+        0x0046_0923,
+        0x0046_0588,
+        0x0046_2520,
+    ];
+
+    assert_eq!(PATCHED_SEAMS.len(), 26, "release bootstrap batch");
+    for rva in PROBE_ANCHOR_RVAS {
+        assert!(
+            PATCHED_SEAMS
+                .iter()
+                .all(|seam| seam.retail_spec().0 != rva),
+            "the probe-only anchor at RVA 0x{rva:08X} must never be an installed seam"
+        );
+    }
+    #[cfg(feature = "zoning-grid-probe")]
+    {
+        use simoder_d3d9::region_engine::zoning_grid_probe_sites::ZONING_GRID_PROBE_ANCHORS;
+
+        assert_eq!(ZONING_GRID_PROBE_ANCHORS.len(), PROBE_ANCHOR_RVAS.len());
+        for (anchor, rva) in ZONING_GRID_PROBE_ANCHORS.iter().zip(PROBE_ANCHOR_RVAS) {
+            assert_eq!(anchor.rva, rva, "{}: catalogue drift", anchor.name);
+        }
+    }
+}
+
+/// The F0 original-height sampler seam matches the checked-in live-image slice: the authored RVA is
+/// module-relative, the verified prefix is the retail `E8 rel32` call to the 256-column converter
+/// `0x00BF2D60`, and the emitted stub's vanilla branch calls that exact retail converter — the
+/// replayed retail instruction window.
+///
+/// The converter window proves the retail contract this seam replaces: it divides by the map half
+/// extent cell `[0x0103E87C]` (`divss xmm0, ds:[0103E87Ch]`) and scales by the shared
+/// `255.0f` maximum `[0x00D02BA4]` (`movss xmm3, ds:[00D02BA4h]`), and the sampler flattens the
+/// `(row, column)` pair with the `shl ecx, 8` of [`RegionSeam::BuildMapBlockingF0Reader`].
+#[test]
+fn original_height_sampler_seam_matches_the_checked_in_live_image_slice() {
+    let call = fixture_entry("originalheightsampler");
+    let converter = fixture_entry("originalheightcoordinates");
+    let maximum = fixture_entry("originalheightmaximum");
+
+    let (rva, prefix) = RegionSeam::OriginalHeightSamplerCall.retail_spec();
+    assert_eq!(
+        rva,
+        call.va - PROBE_IMAGE_BASE,
+        "sampler call RVA must be module-relative"
+    );
+    assert_eq!(
+        &call.bytes[..prefix.len()],
+        prefix,
+        "sampler call prefix drift"
+    );
+    assert_eq!(ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN, 5);
+    assert_eq!(
+        &prefix[..ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN],
+        &call.bytes[..ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN],
+        "the stolen window is the verified retail call"
+    );
+    let call_rel = i32::from_le_bytes(call.bytes[1..5].try_into().expect("call rel32"));
+    let retail_converter_va = call.va + 5 + call_rel as u32;
+    assert_eq!(
+        retail_converter_va, converter.va,
+        "the sampler call must target the retail 256-column converter"
+    );
+    assert_eq!(
+        converter.va - PROBE_IMAGE_BASE,
+        0x007F_2D60,
+        "converter RVA drift"
+    );
+
+    // Retail converter prologue: `mov eax,[esp+4] ; movss xmm2,[eax] ; movss xmm3,[eax+4]`.
+    assert_eq!(
+        &converter.bytes[..13],
+        &[0x8B, 0x44, 0x24, 0x04, 0xF3, 0x0F, 0x10, 0x10, 0xF3, 0x0F, 0x10, 0x58, 0x04],
+        "converter prologue drift"
+    );
+    // Offset 0x15: `divss xmm0, dword ptr ds:[0103E87Ch]` — the retail map half extent divisor.
+    assert_eq!(
+        &converter.bytes[0x15..0x19],
+        &[0xF3, 0x0F, 0x5E, 0x05],
+        "retail half-extent divisor instruction"
+    );
+    assert_eq!(
+        u32::from_le_bytes(converter.bytes[0x19..0x1D].try_into().expect("divisor")),
+        0x0103_E87C,
+        "retail half-extent divisor cell"
+    );
+    // Offset 0x34: `movss xmm3, dword ptr ds:[00D02BA4h]` — the shared `255.0f` maximum.
+    assert_eq!(
+        &converter.bytes[0x34..0x38],
+        &[0xF3, 0x0F, 0x10, 0x1D],
+        "retail 255.0f maximum instruction"
+    );
+    assert_eq!(
+        u32::from_le_bytes(converter.bytes[0x38..0x3C].try_into().expect("maximum")),
+        0x00D0_2BA4,
+        "retail 255.0f maximum cell"
+    );
+    assert_eq!(
+        maximum.va - PROBE_IMAGE_BASE,
+        0x0090_2BA4,
+        "maximum cell RVA drift"
+    );
+    assert_eq!(
+        f32::from_le_bytes(maximum.bytes[..4].try_into().expect("maximum value")),
+        255.0,
+        "the retail maximum is 255.0f"
+    );
+
+    // The emitted vanilla branch replays the retail call to this converter.
+    let mut code = Vec::new();
+    emit_original_height_sampler_stub(&mut code, 0x2000_0000, retail_converter_va, 0x1000_1234, GATE);
+    let vanilla = city_gate_targets(&code)[0];
+    assert_eq!(&code[vanilla..vanilla + 2], &[0x58, 0x9D]);
+    assert_eq!(code[vanilla + 2], 0xE8);
+    let target = 0x2000_0000u32
+        .wrapping_add(vanilla as u32 + 2)
+        .wrapping_add(5)
+        .wrapping_add(
+            i32::from_le_bytes([
+                code[vanilla + 3],
+                code[vanilla + 4],
+                code[vanilla + 5],
+                code[vanilla + 6],
+            ]) as u32,
+        );
+    assert_eq!(
+        target, retail_converter_va,
+        "the vanilla replay must call the retail converter"
+    );
+}
+
+/// The profile mapping is byte-exact for the three custom city sides and for vanilla.
+///
+/// `4096 m` authors `512 × 512`, `8192 m` authors `1024 × 1024` and `32768 m` authors
+/// `4096 × 4096` samples across `±side_meters / 2`; the published half extent and row shift are
+/// asserted with their exact `f32` bit patterns, the centre/edge samples are exact integers, and a
+/// vanilla profile reproduces the retail `255`-maximum sample for every probed coordinate.
+#[test]
+fn original_height_sampler_mapping_is_byte_exact_for_4096_8192_and_32768_m() {
+    // (profile, half extent bits, f0_side, f0_shift)
+    let cases = [
+        (CityDimensionProfile::vanilla(), 0x4480_0000, 256u32, 8u8),
+        (
+            CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap(),
+            0x4500_0000,
+            512,
+            9,
+        ),
+        (
+            CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap(),
+            0x4580_0000,
+            1024,
+            10,
+        ),
+        (
+            CityDimensionProfile::new(32_768, 512, 4096, 1024, 4096).unwrap(),
+            0x4680_0000,
+            4096,
+            12,
+        ),
+    ];
+    for (profile, half_bits, f0_side, f0_shift) in cases {
+        assert_eq!(
+            profile.half_extent_meters().to_bits(),
+            half_bits,
+            "{side} m half extent bits",
+            side = profile.side_meters()
+        );
+        assert_eq!(profile.f0_side(), f0_side);
+        assert_eq!(profile.f0_shift(), f0_shift);
+
+        let half = profile.half_extent_meters();
+        let max_index = (f0_side - 1) as i32;
+        let index = |world: f32| original_height_sample_index(world, half, f0_side);
+        // Centre: `uv = 0.5` -> `trunc((f0_side - 1) / 2 + 0.5)`.
+        let centre = ((max_index as f32) * 0.5 + 0.5) as i32;
+        assert_eq!(index(0.0), centre, "{side} m centre", side = profile.side_meters());
+        // Both play-area edges, and the saturation of points outside it.
+        assert_eq!(index(-half), 0, "{side} m west edge", side = profile.side_meters());
+        assert_eq!(
+            index(half),
+            max_index,
+            "{side} m east edge",
+            side = profile.side_meters()
+        );
+        assert_eq!(
+            index(-half * 4.0),
+            0,
+            "{side} m far west saturates",
+            side = profile.side_meters()
+        );
+        assert_eq!(
+            index(half * 4.0),
+            max_index,
+            "{side} m far east saturates",
+            side = profile.side_meters()
+        );
+        // NaN and infinities never produce a negative or oversized word index.
+        assert_eq!(index(f32::NAN), 0, "{side} m NaN", side = profile.side_meters());
+        assert_eq!(index(f32::NEG_INFINITY), 0);
+        assert_eq!(index(f32::INFINITY), max_index);
+        // Quarter-extent sample: `uv = 0.75`.
+        let quarter = ((max_index as f32) * 0.75 + 0.5) as i32;
+        assert_eq!(
+            index(half * 0.5),
+            quarter,
+            "{side} m quarter extent",
+            side = profile.side_meters()
+        );
+    }
+
+    // Vanilla parity: the mapping with `f0_side = 256` must produce exactly the retail
+    // `255.0f`-maximum sample `trunc(((w * (1/1024)) * 0.5 + 0.5) * 255 + 0.5)`.
+    for world in [-1024.0f32, -777.5, -1.0, 0.0, 1.0, 299.25, 777.5, 1023.5] {
+        let uv = world * (1.0 / 1024.0) * 0.5 + 0.5;
+        let retail = if uv.is_nan() || uv <= 0.0 {
+            0
+        } else if uv >= 1.0 {
+            255
+        } else {
+            (uv * 255.0 + 0.5) as i32
+        };
+        assert_eq!(
+            original_height_sample_index(world, 1024.0, 256),
+            retail,
+            "vanilla sample at {world} m"
+        );
+    }
+}
+
+/// The sampler seam stays invisible to the vanilla city and the region map view, and a cleared
+/// profile restores the retail words: the gate is the shared two-level predicate, the scalars are
+/// only consumed by the gap-free custom branch, and the vanilla replay carries no scalar address at
+/// all (it is the retail converter call plus `pop eax ; popfd`).
+#[test]
+fn original_height_sampler_is_invisible_for_vanilla_and_the_region_view() {
+    use std::sync::atomic::Ordering;
+
+    let reg = RegionEnvironmentRegistry::new();
+    assert!(!reg.is_city_custom_active(), "no profile: retail path");
+    assert_eq!(
+        reg.active_scalars()
+            .half_extent_bits
+            .load(Ordering::Acquire),
+        1024.0f32.to_bits()
+    );
+    assert_eq!(reg.active_scalars().f0_shift.load(Ordering::Acquire), 8);
+
+    let p8k = CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap();
+    reg.register_profile("mod.city", u64::from(CITY_ENVIRONMENT), p8k)
+        .unwrap();
+    assert!(reg.activate_environment(u64::from(CITY_ENVIRONMENT)).is_some());
+    // The region map view publishes its own environment: the gate stays closed and the retail
+    // converter + retail `shl ecx, 8` run even while the custom profile words are published.
+    publish_city_environment(&reg, REGION_ENVIRONMENT);
+    assert!(!reg.is_city_custom_active(), "region view keeps retail");
+    // The emitted vanilla branch has no scalar operand: only the retail call is replayed.
+    let mut code = Vec::new();
+    emit_original_height_sampler_stub(&mut code, 0x2000_0000, 0x00BF_2D60, 0x1000_1234, GATE);
+    let vanilla = city_gate_targets(&code)[0];
+    assert_eq!(&code[vanilla..vanilla + 2], &[0x58, 0x9D]);
+    assert_eq!(code[vanilla + 2], 0xE8);
+    assert_eq!(
+        code.len() - vanilla,
+        7,
+        "the region-view replay is the retail call and its two saved-register restores"
+    );
+
+    // The loaded city publishes its matching environment: the custom branch is taken.
+    publish_city_environment(&reg, CITY_ENVIRONMENT);
+    assert!(reg.is_city_custom_active(), "loaded city takes the custom mapping");
+
+    // Clearing the active profile restores the retail words the stub reads.
+    reg.clear_active_environment();
+    assert!(!reg.is_city_custom_active());
+    assert_eq!(
+        reg.active_scalars()
+            .half_extent_bits
+            .load(Ordering::Acquire),
+        1024.0f32.to_bits(),
+        "clearing restores the retail half extent"
+    );
+    assert_eq!(reg.active_scalars().f0_shift.load(Ordering::Acquire), 8);
 }

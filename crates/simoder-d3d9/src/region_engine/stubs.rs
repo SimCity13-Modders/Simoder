@@ -306,16 +306,35 @@ pub fn emit_read_failure_marker_stub(
     code.extend_from_slice(&failure_rel.to_le_bytes());
 }
 
-/// Emit `BuildMapBlockingGeometry` `0x03E421F0` shift stub replacing `shl ecx, 8; add ecx, [esp+18h]`
-/// (7 bytes at `0x00BEFECA`), preserving `EFLAGS` and all general-purpose registers.
+/// Append `call rel32` to `target` for a stub emitted at `stub_base_va` plus the current length.
 ///
-/// The stub selects the process-wide [`super::ActiveRegionScalars::f0_shift`] stride
-/// unconditionally: the receiver exposes no `cEcoGame` context, so the two-level city gate does not
-/// apply and the site stays in the bootstrap batch.
-pub fn emit_f0_shift_stub(code: &mut Vec<u8>, shift_addr: u32) {
-    let mut done_jumps = Vec::with_capacity(4);
-    // pushfd
-    code.push(0x9C);
+/// The stub page is allocated within `rel32` reach of `.text`, so the `E8` encoding of a
+/// call-site stub body is the same one retail uses when it calls the detached callee.
+fn emit_call_rel32(code: &mut Vec<u8>, stub_base_va: u32, target: u32) {
+    let call_va = stub_base_va.wrapping_add(code.len() as u32);
+    let rel = target.wrapping_sub(call_va.wrapping_add(5)) as i32;
+    code.push(0xE8);
+    code.extend_from_slice(&rel.to_le_bytes());
+}
+
+/// Emit the original-height (`0x03E421F0`) F0 row-stride stub replacing
+/// `shl ecx, 8; add ecx, [esp+18h]` (7 seam bytes at RVA `0x007E_FECA`, live VA `0x00BE_FECA`),
+/// preserving `EFLAGS` and all general-purpose registers.
+///
+/// The containing function is the `PointSampleOriginalHeight` sampler
+/// (live VA `0x00BE_FDD0`..`0x00BE_FF53`), not a `BuildMapBlockingGeometry` reader: it obtains its
+/// `0x03E421F0` map from the receiver's map table and flattens the converter's
+/// `(row, column)` pair to `row << 8 | column` for the retail `256`-column field. While the
+/// two-level city gate holds the stub shifts by the profile's
+/// [`super::ActiveRegionScalars::f0_shift`] (`log2(f0_side)`, `8..12`), so an authored
+/// `f0_side`-column field is addressed with the correct row stride; every other context replays
+/// the retail `shl ecx, 8` byte-for-byte, which is what keeps the vanilla and region-map sampler
+/// on the retail `256 × 256` field.
+pub fn emit_f0_shift_stub(code: &mut Vec<u8>, shift_addr: u32, gate: GateAddresses) {
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd
+    code.extend_from_slice(&[0x58, 0x9D]);
+    let mut done_jumps = Vec::with_capacity(5);
     for shift in [8u8, 9, 10, 11] {
         // cmp byte ptr [shift_addr], shift
         code.extend_from_slice(&[0x80, 0x3D]);
@@ -324,22 +343,28 @@ pub fn emit_f0_shift_stub(code: &mut Vec<u8>, shift_addr: u32) {
         // jne next_branch
         let jne_pos = code.len();
         code.extend_from_slice(&[0x75, 0x00]);
-        // popfd ; shl ecx, shift ; jmp done
-        code.push(0x9D);
+        // shl ecx, shift ; jmp done
         code.extend_from_slice(&[0xC1, 0xE1, shift]);
         done_jumps.push(code.len());
         code.extend_from_slice(&[0xEB, 0x00]);
         let next_pos = code.len();
         code[jne_pos + 1] = (next_pos - (jne_pos + 2)) as u8;
     }
-    // fallback shift 12 (4096x4096): popfd ; shl ecx, 12
-    code.push(0x9D);
+    // fallback shift 12 (4096-column authored field): shl ecx, 12 ; jmp done
     code.extend_from_slice(&[0xC1, 0xE1, 0x0C]);
+    done_jumps.push(code.len());
+    code.extend_from_slice(&[0xEB, 0x00]);
+    // vanilla: pop eax ; popfd ; shl ecx, 8 (the stolen retail instruction)
+    let vanilla_pos = code.len();
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D, 0xC1, 0xE1, 0x08]);
+    // done: add ecx, dword ptr [esp+18h]
     let done_pos = code.len();
     for jmp_pos in done_jumps {
         code[jmp_pos + 1] = (done_pos - (jmp_pos + 2)) as u8;
     }
-    // add ecx, dword ptr [esp+18h]
     code.extend_from_slice(&[0x03, 0x4C, 0x24, 0x18]);
 }
 
@@ -595,84 +620,21 @@ pub fn emit_map_bounds_terrain_mip_stub(
     code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
 }
 
-/// RVA of the pixel-shader device wrapper the `CreatePixelShaderCache` stub displaces
-/// (`0x0042_24E0`, which reads device vtable `+0x1A8`).
-pub const PIXEL_CREATE_WRAPPER_RVA: u32 = 0x0002_24E0;
-
-/// RVA of the vertex-shader device wrapper the `CreateVertexShaderCache` stub displaces
-/// (`0x0042_24B0`, which reads device vtable `+0x16C`).
-pub const VERTEX_CREATE_WRAPPER_RVA: u32 = 0x0002_24B0;
-
-/// Bytes the two compiled-shader-cache loaders execute immediately before the patched `call`.
-///
-/// Verified in the live image at `RVA 0x0014_8EB6` (pixel) and `RVA 0x0014_B8F6` (vertex):
-/// `lea eax,[ebx+40h] ; push eax ; push esi`. `ebx` is the game-owned 32-character program-name
-/// record, `esi` is the compiled program pointer and `[ebx+40h]` is the output shader slot, so the
-/// emitted stub's `[esp] = bytecode`, `[esp+4] = out_shader`, `ebx = name` contract is the same for
-/// both sites.
-pub const SHADER_CACHE_SITE_PREFIX: [u8; 5] = [0x8D, 0x43, 0x40, 0x50, 0x56];
-
-/// Verify one shader-cache `call` site and return the displaced device-wrapper virtual address.
-///
-/// `window` is the ten stock bytes `site_va - 5 .. site_va + 5`: the verified
-/// [`SHADER_CACHE_SITE_PREFIX`] followed by the five-byte `E8 rel32`. Both installed sites must
-/// have the shared program-name/bytecode/output shape, so the stub is only emitted when the window
-/// and the resolved call target match the catalogue; anything else fails closed before a byte of
-/// `.text` is written.
-///
-/// # Errors
-///
-/// Returns the observed mismatch (prefix bytes or wrapper target) so the installer reports why it
-/// refused to patch instead of guessing.
-pub fn shader_cache_call_target(
-    site_va: u32,
-    image_base: u32,
-    window: &[u8; 10],
-    expected_wrapper_rva: u32,
-) -> Result<u32, String> {
-    if window[..5] != SHADER_CACHE_SITE_PREFIX {
-        return Err(format!(
-            "shader-cache call site at 0x{site_va:08X} does not carry the verified \
-             `lea eax,[ebx+40h] ; push eax ; push esi` window: {:02X?}",
-            &window[..5]
-        ));
-    }
-    if window[5] != 0xE8 {
-        return Err(format!(
-            "shader-cache call site at 0x{site_va:08X} is not a five-byte `call`"
-        ));
-    }
-    let rel = i32::from_le_bytes([window[6], window[7], window[8], window[9]]);
-    let target = site_va.wrapping_add(5).wrapping_add(rel as u32);
-    let expected = image_base.wrapping_add(expected_wrapper_rva);
-    if target != expected {
-        return Err(format!(
-            "shader-cache call site at 0x{site_va:08X} calls 0x{target:08X}, expected the verified \
-             device wrapper 0x{expected:08X} (RVA 0x{expected_wrapper_rva:08X})"
-        ));
-    }
-    Ok(target)
-}
-
-/// Emit a compiled-shader-cache create stub replacing one five-byte device-wrapper `call`.
-///
-/// Installed at both `CreatePixelShaderCache` (`call 0x004224E0` at `RVA 0x0014_8EBB`) and
-/// `CreateVertexShaderCache` (`call 0x004224B0` at `RVA 0x0014_B8FB`). The two sites have the same
-/// verified shape, so the emitted byte image is identical apart from the displaced target.
+/// Emit `CreatePixelShaderCache` stub replacing `call 004224E0` (5 bytes at `0x00548EBB`).
 ///
 /// Stack on entry: `[esp] = orig_bytecode`, `[esp+4] = out_shader`, `ebx = shader_name_ptr`.
 ///
 /// The five stolen bytes are a `call`, which neither rotates the stack nor modifies `EFLAGS`, so
-/// the retail wrapper observes the caller's `EFLAGS` and register state at entry. That routine
-/// (verified on the exported live `.text`) reads only its two stack arguments and overwrites `EDX`
-/// immediately, so it has no register input contract; `EFLAGS`, `EAX`, `ECX`, and `EDX` are still
-/// saved and restored so the detour stays invisible to callers that rely on a `call` preserving
-/// flags. `EAX` carries the selected bytecode, which replaces the first stack argument when the
-/// two-level city gate holds; `ESP` returns to its entry value on both branches.
-pub fn emit_create_shader_stub(
+/// the retail `0x004224E0` observes the caller's `EFLAGS` and register state at entry. That
+/// routine (verified on the exported live `.text`) reads only its two stack arguments and
+/// overwrites `EDX` immediately, so it has no register input contract; `EFLAGS`, `EAX`, `ECX`, and
+/// `EDX` are still saved and restored so the detour stays invisible to callers that rely on a
+/// `call` preserving flags. `EAX` carries the selected bytecode, which replaces the first stack
+/// argument when the two-level city gate holds; `ESP` returns to its entry value on both branches.
+pub fn emit_create_pixel_shader_stub(
     code: &mut Vec<u8>,
     stub_base_va: u32,
-    orig_create_va: u32,
+    orig_create_ps_va: u32,
     selector_fn_va: u32,
     gate: GateAddresses,
 ) {
@@ -708,8 +670,57 @@ pub fn emit_create_shader_stub(
     // orig_call:
     let orig_pos = code.len();
     code[jmp_pos + 1] = (orig_pos - (jmp_pos + 2)) as u8;
-    let create_call_va = stub_base_va.wrapping_add(code.len() as u32);
-    let create_rel = orig_create_va.wrapping_sub(create_call_va.wrapping_add(5)) as i32;
-    code.push(0xE8);
-    code.extend_from_slice(&create_rel.to_le_bytes());
+    emit_call_rel32(code, stub_base_va, orig_create_ps_va);
+}
+
+/// Retail bytes stolen by [`emit_original_height_sampler_stub`]: the `E8 rel32` call to the
+/// 256-column coordinate converter `0x00BF2D60` (5 bytes at `0x007E_FEB9`).
+pub const ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN: usize = 5;
+
+/// Emit the `PointSampleOriginalHeight` coordinate-converter stub replacing
+/// `call 00BF2D60` (5 seam bytes at RVA `0x007E_FEB9`, live VA `0x00BE_FEB9`; the next instruction
+/// is `mov ecx, [esp+48h]`).
+///
+/// The stolen instruction is a `call`, so the `E9` site never pushes a return address: on entry
+/// `[esp+0]` is the world `Vec3` pointer, `[esp+4]` the column `int` output and `[esp+8]` the row
+/// `int` output — exactly the three `cdecl` arguments the retail converter consumes, because it
+/// would have seen them at `[esp+4..0Ch]` behind its own return address. Both branches fall
+/// through to the retail continuation (`0x007E_FEBE`).
+///
+/// The retail converter normalises the point by the map half extent and scales it by the shared
+/// `255.0f` maximum, i.e. the retail `256 × 256` `0x03E421F0` contract. While the two-level city
+/// gate holds the stub calls `coordinates_fn` (the profile-driven
+/// [`super::original_height_sample_index`] mapping over the authored `f0_side`-column field) and
+/// preserves the entry `EFLAGS` around the Rust helper; every other context replays the retail
+/// `call 00BF2D60` — the vanilla and region-map sampler keeps its retail coordinates.
+pub fn emit_original_height_sampler_stub(
+    code: &mut Vec<u8>,
+    stub_base_va: u32,
+    retail_coordinates_va: u32,
+    coordinates_fn_va: u32,
+    gate: GateAddresses,
+) {
+    let vanilla_jumps = emit_city_gate(code, gate);
+    // custom: pop eax ; popfd ; pushfd (EFLAGS are restored after the Rust helper runs)
+    code.extend_from_slice(&[0x58, 0x9D, 0x9C]);
+    // push dword ptr [esp+0Ch] three times: row, column, point (right-to-left `cdecl` order)
+    for _ in 0..3 {
+        code.extend_from_slice(&[0xFF, 0x74, 0x24, 0x0C]);
+    }
+    // call coordinates_fn
+    emit_call_rel32(code, stub_base_va, coordinates_fn_va);
+    // add esp, 0Ch ; popfd ; jmp done
+    code.extend_from_slice(&[0x83, 0xC4, 0x0C, 0x9D]);
+    let jmp_operand = code.len() + 1;
+    code.extend_from_slice(&[0xEB, 0x00]);
+    // vanilla: pop eax ; popfd ; call retail_coordinates_va
+    let vanilla_pos = code.len();
+    for operand in vanilla_jumps {
+        patch_rel8(code, operand, vanilla_pos);
+    }
+    code.extend_from_slice(&[0x58, 0x9D]);
+    emit_call_rel32(code, stub_base_va, retail_coordinates_va);
+    // done:
+    let done_pos = code.len();
+    code[jmp_operand] = (done_pos - (jmp_operand + 1)) as u8;
 }

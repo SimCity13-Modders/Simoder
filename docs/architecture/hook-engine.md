@@ -21,7 +21,7 @@ for the region-expansion consumer.
    (`EntryDetour` for a procedure entry, `OperandPatch` for every other seam). That kind is the
    registry record, not the bytes written: the region engine also installs non-entry seams as
    mid-function E9 stubs with their own stolen-byte prefix (e.g. `EcoGameBounds` at `0x001E_90C4`).
-   `PATCHED_SEAMS` lists the twenty-five loader bootstrap patches;
+   `PATCHED_SEAMS` lists the twenty-six loader bootstrap patches;
    `ResolvedRegionSeams::resolve_retail` resolves the whole catalogue fail-closed against the
    loaded module's SHA-256. A catalogue entry is not necessarily installed: verified-but-unpatched
    anchors (for example the `StampTheMaps` page-unit multiply `StampPageUnit`) are resolved and
@@ -99,16 +99,6 @@ template).
 - Domain modules exist: `hooks/domains/{region, …}` holds per-domain seam catalogues, with
   `region` as the first. A new domain (e.g. the `clock` seam for `EAWebKit.dll`) lands as an
   additive module beside `region`, never a change to the resolution engine.
-- The compiled-shader-cache stubs' selectors rewrite the compiled `ps_3_0` / `vs_3_0` `def`
-  constants of the control-decal, data-view overlay and terrain control-map families from the
-  process-owned profile scalars. That is a data/consumer extension of already-installed stubs, not a
-  new mechanism: `region_engine::shader_constants` is the single owner of the byte transform and of
-  the pixel/vertex name lists. Both cache wrappers are now covered — the pixel seam
-  (`CreatePixelShaderCache`, `RVA 0x0014_8EBB`, `0x0042_24E0` → `+0x1A8`) and its vertex sibling
-  (`CreateVertexShaderCache`, `RVA 0x0014_B8FB`, loader `0x0014_B7E0`, `0x0042_24B0` → `+0x16C`) —
-  so the terrain vertex programs that compute the control-map UV are reachable (see
-  `docs/architecture/region-engine.md` for what remains: the non-name-keyed create call sites and
-  the unmatched cached vertex names).
 
 ## References
 

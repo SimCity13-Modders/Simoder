@@ -42,7 +42,6 @@ pub mod region_slots;
 pub mod renderscript;
 pub mod save_environments;
 pub mod save_root;
-pub mod shader_constants;
 pub mod shader_ps30;
 pub mod stubs;
 pub mod terrain_page;
@@ -59,6 +58,10 @@ mod zoning_probe;
 #[cfg(all(feature = "zoning-grid-probe", any(target_arch = "x86", test)))]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod zoning_grid_probe;
+// The verified retail anchors are pure data and stay testable on every host, so the probe build and
+// the byte-exact fixture test share one catalogue.
+#[cfg(feature = "zoning-grid-probe")]
+pub mod zoning_grid_probe_sites;
 
 use std::sync::OnceLock;
 
@@ -71,7 +74,7 @@ pub use {
         ActiveRegionScalars, CityDimensionProfile, MAX_CUSTOM_CITY_SIDE_METERS,
         MAX_PROFILES_PER_OWNER, MAX_TOTAL_PROFILES, OwnerProfileSnapshot, PLAY_AREA_HALF_EXTENT,
         RegionEnvironmentRegistry, RegionProfileError, VANILLA_CITY_SIDE_METERS,
-        ZONING_CHUNK_WIDTH_METERS, play_area_bounds,
+        ZONING_CHUNK_WIDTH_METERS, original_height_sample_index, play_area_bounds,
     },
     renderscript::{
         RenderScriptPatchResult, TERRAIN_RENDERSCRIPT_INSTANCE_ID, patch_control_map_renderscript,
@@ -86,15 +89,6 @@ pub use {
         RegionSlotError, RegionSlotMap, RegionSlotParseError, Reassignment, SlotOutcome,
         VANILLA_REGION_SLOT_COUNT, VANILLA_SLOT_COUNT, VANILLA_SLOT_FIRST, VANILLA_SLOT_LAST,
         is_reserved_slot, is_vanilla_region_slot, is_vanilla_slot,
-    },
-    shader_constants::{
-        CONTROL_DECAL_NAME_PREFIXES, DATA_VIEW_OVERLAY_NAME_PREFIXES, DefConstant, FamilyRule,
-        MAX_COMPILED_PROGRAM_BYTES, MAX_PROGRAM_NAME_BYTES, NameEncoding,
-        PIXEL_TERRAIN_CONTROL_MAP_NAME_PREFIXES, PS30_END_TOKEN, PS30_VERSION_TOKEN, ProgramFamily,
-        ProgramRewrite, RETAIL_CLIP_HALF_EXTENT, RETAIL_UV_SCALE, RewriteError,
-        ShaderConstantPlan, VERTEX_TERRAIN_CONTROL_MAP_NAME_PREFIXES, VS30_VERSION_TOKEN,
-        compiled_program_len, decode_program_name, def_constants, is_program_version_token,
-        program_family, ps30_token_len, rewrite_program_constants, vertex_program_family,
     },
     shader_ps30::{
         COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME,

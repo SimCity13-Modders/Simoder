@@ -18,6 +18,13 @@
 //! in-memory DBPF build. Unknown game builds therefore fail closed instead of shipping a partially
 //! patched surface.
 //!
+//! The mod always ships the **decompressed retail** bytes, never the transformed ones: the
+//! substitution is profile-dependent (`1 / city_meters`, `city_meters / 2`, the render-target
+//! sides) and happens at mount for whichever custom profile is active, so a pre-patched payload
+//! cannot satisfy the digest pin and is rejected. [`SurfaceLaneReport`] records what the lane did
+//! with every declared compiled payload so the mount can report it instead of only a resource
+//! count.
+//!
 //! The pixel-cache group (`0x40212004`) is transformed by two passes: the control-map / lot-UV
 //! pass in [`patch_surface_shader_library`], then the r7 far-LOD terrain programs in
 //! [`patch_terrain_lod_programs`] (the region stamp height shader plus the four contour data-view
@@ -446,6 +453,159 @@ pub fn substitute_surface_resource(
             Ok(patched)
         }
     }
+}
+
+/// What the compiled-surface lane did with one declared `0x0469A3F7` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SurfaceLaneOutcome {
+    /// A custom profile passed the digest gate and transformed the declared retail payload.
+    ///
+    /// `mounted_len` is the byte length the lane handed to the in-memory DBPF overlay; the
+    /// current transforms preserve the retail length, so a differing value would be a regression
+    /// signal rather than a supported resize.
+    Substituted {
+        /// Byte length of the transformed payload that is mounted.
+        mounted_len: usize,
+    },
+    /// The vanilla `2048 m` mount copied the declared payload verbatim; the lane is inert.
+    RetailCopied,
+    /// The payload was rejected and the whole mount failed closed with this reason.
+    Rejected {
+        /// Diagnostic returned for the rejected payload.
+        reason: String,
+    },
+}
+
+/// One declared compiled `0x0469A3F7` identity and the lane outcome recorded for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceLaneDecision {
+    /// DBPF group ID of the declared resource (`0x40212004`, `0x40212005`, or `0x40212015`).
+    pub group: u32,
+    /// DBPF instance ID (`0..=3`).
+    pub instance: u32,
+    /// Compiled family selected by the identity.
+    pub kind: SurfaceResourceKind,
+    /// What the lane did with the payload.
+    pub outcome: SurfaceLaneOutcome,
+}
+
+/// Compiled-surface lane decisions for one raw-resource mount attempt.
+///
+/// The in-memory DBPF builder records one decision for every declared payload whose TGI belongs to
+/// [`SURFACE_RESOURCE_ENTRIES`]; every other declared resource (including the UTF-8 RenderScript
+/// source groups) is outside the lane and leaves no entry. The probe build renders this report as
+/// one `simoder.surfaces` log line per mount, and tests assert the counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SurfaceLaneReport {
+    decisions: Vec<SurfaceLaneDecision>,
+}
+
+impl SurfaceLaneReport {
+    /// Record one lane decision for `entry`.
+    pub(crate) fn record(&mut self, entry: &SurfaceResourceEntry, outcome: SurfaceLaneOutcome) {
+        self.decisions.push(SurfaceLaneDecision {
+            group: entry.group,
+            instance: entry.instance,
+            kind: entry.kind,
+            outcome,
+        });
+    }
+
+    /// Every recorded decision, in declaration order.
+    pub fn decisions(&self) -> &[SurfaceLaneDecision] {
+        &self.decisions
+    }
+
+    /// Number of declared payloads whose identity is one of the twelve compiled entries.
+    pub fn compiled_declared(&self) -> usize {
+        self.decisions.len()
+    }
+
+    /// Number of payloads the lane transformed for the active custom profile.
+    pub fn substituted(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|decision| matches!(decision.outcome, SurfaceLaneOutcome::Substituted { .. }))
+            .count()
+    }
+
+    /// Number of payloads mounted byte-identically because the mount was vanilla `2048 m`.
+    pub fn retail_copied(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|decision| matches!(decision.outcome, SurfaceLaneOutcome::RetailCopied))
+            .count()
+    }
+
+    /// Number of payloads the lane rejected; a non-zero value means the mount failed closed.
+    pub fn rejected(&self) -> usize {
+        self.decisions
+            .iter()
+            .filter(|decision| matches!(decision.outcome, SurfaceLaneOutcome::Rejected { .. }))
+            .count()
+    }
+
+    /// Render the single-line `surface-lane` diagnostic used by the probe build and the tests.
+    ///
+    /// `declared_resources` is the total number of raw resources in the mount attempt (not only
+    /// the compiled ones), so the line distinguishes "no compiled resource declared" from "declared
+    /// but rejected". Every compiled identity is listed with its verdict; a rejection carries its
+    /// reason truncated to 160 characters.
+    pub fn render(
+        &self,
+        declared_resources: usize,
+        profile: Option<&CityDimensionProfile>,
+    ) -> String {
+        let profile_text = match profile {
+            None => "vanilla".to_string(),
+            Some(profile) => format!(
+                "custom side={} m control={} px eco={} px",
+                profile.side_meters(),
+                profile.control_rt_side(),
+                profile.eco_side()
+            ),
+        };
+        let details = if self.decisions.is_empty() {
+            "no 0x0469A3F7 compiled payload declared -> digest-pinned lane inactive".to_string()
+        } else {
+            self.decisions
+                .iter()
+                .map(|decision| {
+                    let verdict = match &decision.outcome {
+                        SurfaceLaneOutcome::Substituted { mounted_len } => {
+                            format!("substituted({mounted_len}B)")
+                        }
+                        SurfaceLaneOutcome::RetailCopied => "retail-copied".to_string(),
+                        SurfaceLaneOutcome::Rejected { reason } => {
+                            format!("rejected({})", truncate(reason, 160))
+                        }
+                    };
+                    format!(
+                        "{:08X}:{:08X}={verdict}",
+                        decision.group, decision.instance
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "surface-lane: profile={profile_text}; declared={declared_resources} compiled={} \
+             substituted={} copied={} rejected={}; [{details}]",
+            self.compiled_declared(),
+            self.substituted(),
+            self.retail_copied(),
+            self.rejected()
+        )
+    }
+}
+
+/// Truncate `text` to at most `max` characters, appending `…` when it was shortened.
+fn truncate(text: &str, max: usize) -> String {
+    let mut truncated: String = text.chars().take(max).collect();
+    if truncated.chars().count() < text.chars().count() {
+        truncated.push('…');
+    }
+    truncated
 }
 
 /// Find the unique occurrence of `name` preceded by its big-endian `u32` length prefix.

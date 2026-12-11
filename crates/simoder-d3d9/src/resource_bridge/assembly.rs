@@ -10,7 +10,9 @@
 //! - with a profile, the UTF-8 `0x0469A3F7` RenderScript source keeps its text lane
 //!   ([`crate::region_engine::patch_control_map_renderscript`]) and the compiled
 //!   `0x40212004`/`0x40212005`/`0x40212015` resources go through the digest-pinned binary lane in
-//!   [`super::surface_targets`].
+//!   [`super::surface_targets`];
+//! - every compiled-surface decision (substituted / retail-copied / rejected) is recorded in the
+//!   caller's [`SurfaceLaneReport`] so the mount can report the lane verdicts, not only a count.
 //!
 //! The builder is pure: the live caller resolves the profile once and passes it in, so tests can
 //! exercise both branches without mutating the process-wide registry.
@@ -21,7 +23,9 @@ use simoder_core::Tgi;
 use simoder_formats::build_resource_overlay;
 use simoder_mods::{ActiveRawResource, PACKAGE_INFO_GROUP_ID, PROP_TYPE_ID};
 
-use super::surface_targets;
+use super::surface_targets::{
+    SurfaceLaneOutcome, SurfaceLaneReport, substitute_surface_resource, surface_resource_entry,
+};
 use crate::region_engine::{CityDimensionProfile, TERRAIN_RENDERSCRIPT_INSTANCE_ID};
 
 /// Assemble a deterministic DBPF v3 byte buffer in RAM from active raw resources.
@@ -39,24 +43,49 @@ pub fn build_in_memory_dbpf_bytes(resources: &[ActiveRawResource]) -> Result<Vec
 
 /// Assemble a deterministic DBPF v3 byte buffer in RAM for an explicit region profile.
 ///
+/// This is [`build_in_memory_dbpf_bytes_for_profile_with_report`] without a decision sink.
+///
+/// # Errors
+///
+/// Propagates the same validation failures as
+/// [`build_in_memory_dbpf_bytes_for_profile_with_report`].
+pub fn build_in_memory_dbpf_bytes_for_profile(
+    resources: &[ActiveRawResource],
+    profile: Option<&CityDimensionProfile>,
+) -> Result<Vec<u8>, String> {
+    build_in_memory_dbpf_bytes_for_profile_with_report(
+        resources,
+        profile,
+        &mut SurfaceLaneReport::default(),
+    )
+}
+
+/// Assemble a deterministic DBPF v3 byte buffer in RAM and record the compiled-surface decisions.
+///
 /// Deduplicates by canonical uppercase `TYPE:GROUP:16-HEX-INSTANCE` ID in activation order
 /// (last-enabled wins), rejects 64-bit instances exceeding `u32::MAX`, and rejects reserved
 /// package-info metadata TGIs `(0x00B1B104, 0x40404000, *)`.
 ///
 /// `profile` selects the transformed payloads:
-/// - `None` (or a non-vanilla profile that still has `control_rt_side == 1024`) keeps the UTF-8
-///   RenderScript source unpatched and copies every compiled surface payload verbatim;
-/// - `Some(custom profile)` patches the UTF-8 source and runs the digest-pinned compiled lane,
-///   which fails closed on a payload that is not a verified retail revision.
+/// - `None` (vanilla `2048 m`) copies every declared payload verbatim and records
+///   [`SurfaceLaneOutcome::RetailCopied`] for each compiled surface identity;
+/// - `Some(custom profile)` patches the UTF-8 RenderScript source and runs the digest-pinned
+///   compiled lane, recording [`SurfaceLaneOutcome::Substituted`] for each transformed payload and
+///   [`SurfaceLaneOutcome::Rejected`] (with the diagnostic) before returning the error that fails
+///   the mount closed.
+///
+/// The report is the evidence `surface-lane-probe` builds render; it is filled even when the
+/// builder returns an error, so the caller can log why a mount was refused.
 ///
 /// # Errors
 ///
 /// Returns a diagnostic when a declared resource ID is malformed, when a RenderScript payload is
 /// not UTF-8 under a `2048+` control-map profile, when a compiled surface payload is unpinned or
 /// not in its verified retail layout, or when DBPF v3 serialization fails.
-pub fn build_in_memory_dbpf_bytes_for_profile(
+pub fn build_in_memory_dbpf_bytes_for_profile_with_report(
     resources: &[ActiveRawResource],
     profile: Option<&CityDimensionProfile>,
+    report: &mut SurfaceLaneReport,
 ) -> Result<Vec<u8>, String> {
     let mut deduped: BTreeMap<String, &ActiveRawResource> = BTreeMap::new();
     for res in resources {
@@ -103,17 +132,34 @@ pub fn build_in_memory_dbpf_bytes_for_profile(
                 .map_err(|error| {
                     format!("RenderScript patch failed for '{canonical_id}': {error}")
                 })?
-        } else if let Some(entry) =
-            surface_targets::surface_resource_entry(type_id, group, instance)
-        {
+        } else if let Some(entry) = surface_resource_entry(type_id, group, instance) {
             match profile {
-                Some(profile) => {
-                    surface_targets::substitute_surface_resource(entry, &res.bytes, profile)
-                        .map_err(|error| {
-                            format!("compiled surface resource '{canonical_id}' rejected: {error}")
-                        })?
+                Some(profile) => match substitute_surface_resource(entry, &res.bytes, profile) {
+                    Ok(patched) => {
+                        report.record(
+                            entry,
+                            SurfaceLaneOutcome::Substituted {
+                                mounted_len: patched.len(),
+                            },
+                        );
+                        patched
+                    }
+                    Err(error) => {
+                        report.record(
+                            entry,
+                            SurfaceLaneOutcome::Rejected {
+                                reason: error.clone(),
+                            },
+                        );
+                        return Err(format!(
+                            "compiled surface resource '{canonical_id}' rejected: {error}"
+                        ));
+                    }
+                },
+                None => {
+                    report.record(entry, SurfaceLaneOutcome::RetailCopied);
+                    res.bytes.clone()
                 }
-                None => res.bytes.clone(),
             }
         } else {
             res.bytes.clone()
@@ -176,8 +222,13 @@ mod tests {
     use simoder_core::Digest;
     use simoder_mods::{ActiveRawResource, RawResourceOperation};
 
-    use super::surface_targets::RUNTIME_RENDERSCRIPT_GROUP_ID;
-    use super::{build_in_memory_dbpf_bytes_for_profile, compute_resources_fingerprint};
+    use crate::resource_bridge::surface_targets::{
+        RUNTIME_RENDERSCRIPT_GROUP_ID, SurfaceLaneReport,
+    };
+    use super::{
+        build_in_memory_dbpf_bytes_for_profile,
+        build_in_memory_dbpf_bytes_for_profile_with_report, compute_resources_fingerprint,
+    };
     use crate::region_engine::CityDimensionProfile;
 
     fn resource(id: &str, bytes: &[u8]) -> ActiveRawResource {
@@ -266,5 +317,48 @@ mod tests {
             compute_resources_fingerprint(&resources, Some(&p4k)),
             compute_resources_fingerprint(&resources, Some(&p8k))
         );
+    }
+
+    /// A vanilla mount records every declared compiled identity as copied, never substituted, and
+    /// the rendered probe line says the digest-pinned lane is inert.
+    #[test]
+    fn vanilla_mount_report_counts_copied_payloads_and_inactive_lane() {
+        let resources = [
+            resource("0469A3F7:40212005:0000000000000000", b"retail-renderscript"),
+            resource("2F7D0004:00000000:00000000F1447002", b"png"),
+        ];
+        let mut report = SurfaceLaneReport::default();
+        build_in_memory_dbpf_bytes_for_profile_with_report(&resources, None, &mut report).unwrap();
+        assert_eq!(report.compiled_declared(), 1);
+        assert_eq!(report.retail_copied(), 1);
+        assert_eq!(report.substituted(), 0);
+        assert_eq!(report.rejected(), 0);
+        let line = report.render(resources.len(), None);
+        assert!(line.contains("profile=vanilla"), "{line}");
+        assert!(line.contains("declared=2 compiled=1"), "{line}");
+        assert!(line.contains("substituted=0 copied=1 rejected=0"), "{line}");
+        assert!(line.contains("40212005:00000000=retail-copied"), "{line}");
+    }
+
+    /// A custom-profile rejection leaves the reason in the report even though the mount fails, which
+    /// is what the probe build logs instead of the generic "sync deferred/failed" line.
+    #[test]
+    fn custom_profile_rejection_is_recorded_with_its_reason() {
+        let resources = [resource(
+            "0469A3F7:40212005:0000000000000000",
+            b"not-a-verified-retail-renderscript",
+        )];
+        let profile = CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap();
+        let mut report = SurfaceLaneReport::default();
+        let error =
+            build_in_memory_dbpf_bytes_for_profile_with_report(&resources, Some(&profile), &mut report)
+                .unwrap_err();
+        assert!(error.contains("unsupported retail payload"), "{error}");
+        assert_eq!(report.rejected(), 1);
+        assert_eq!(report.substituted(), 0);
+        let line = report.render(resources.len(), Some(&profile));
+        assert!(line.contains("profile=custom side=8192 m"), "{line}");
+        assert!(line.contains("rejected=1"), "{line}");
+        assert!(line.contains("rejected(unsupported retail payload"), "{line}");
     }
 }

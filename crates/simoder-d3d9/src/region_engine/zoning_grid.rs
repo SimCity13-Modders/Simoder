@@ -103,14 +103,18 @@ impl RasterMasks {
         0x7F, 0xFF,
     ];
 
-    /// Quadrant of a cell: `(cell_x % 2) | ((cell_y % 2) << 1)`.
+    /// Quadrant of a spatial cell: `(cell_x % 2) | ((cell_y % 2) << 1)`.
     pub const fn quadrant(cell_x: u32, cell_y: u32) -> u32 {
         (cell_x % 2) | ((cell_y % 2) << 1)
     }
 
-    /// Quadrant bit: `1 << sub_y << (8 * sub_x)`.
+    /// Quadrant bit: `1 << (8 * sub_x + sub_y)`; a shift at or past bit 64 yields zero.
+    ///
+    /// `sub_x` is the **high** dimension of the 64-bit mask (one byte per sub-cell column), not a
+    /// row-major column; see [`Self::point_mask`]. The shift is routed through [`Self::allshl`] so
+    /// the clamped `sub_x = 8` case returns zero instead of overflowing the Rust shift.
     pub const fn bit(sub_x: u32, sub_y: u32) -> u64 {
-        1u64 << sub_y << (8 * sub_x)
+        Self::allshl(Self::allshl(1, sub_y), 8u32.saturating_mul(sub_x))
     }
 
     /// The retail 64-bit shift helper (`__allshl` at VA `0xA96C60` / RVA `0x696C60`).
@@ -125,13 +129,19 @@ impl RasterMasks {
         }
     }
 
-    /// `PointQuery`'s query mask for a cell and sub-cell: `1 << (cellX * 8 + subCellY)`.
+    /// `PointQuery`'s query mask for the sub-cell containing the point:
+    /// `1 << (8 * sub_x + sub_y)`.
     ///
-    /// `PointQuery` (`0x4606DE`..`0x4606F1`) shifts `1` by the clamped sub-cell Y, then by
-    /// `cellX * 8`, and splits the 64-bit result into the `(maskA, maskB)` dword pair it tests the
-    /// slot rasters against.
-    pub const fn point_mask(cell_x: u32, sub_cell_y: u32) -> (u32, u32) {
-        let mask = Self::allshl(Self::allshl(1, sub_cell_y), cell_x * 8);
+    /// `PointQuery` (`0x0086_06DE`..`0x0086_06F5`) shifts `1` by the clamped sub-cell `Y`, then by
+    /// `8 * sub_x` (the `lea ecx,[esi*8]` at `0x0086_06EA` feeds the second `__allshl`), and splits
+    /// the 64-bit result into the `(mask_a, mask_b)` dword pair it tests the slot rasters against.
+    /// The high shift dimension is the **sub-cell** X inside the point's chunk, never the chunk
+    /// column: the chunk column only selects the walked chunks and the quadrant. With both
+    /// coordinates clamped to `0..=8`, `sub_x = 8` shifts past bit 63 and retail's `__allshl`
+    /// returns zero (the query point lies beyond its chunk, which only happens on the last
+    /// saturating cell).
+    pub const fn point_mask(sub_cell_x: u32, sub_cell_y: u32) -> (u32, u32) {
+        let mask = Self::bit(sub_cell_x, sub_cell_y);
         (mask as u32, (mask >> 32) as u32)
     }
 }
@@ -317,8 +327,11 @@ impl ExternalZoningGrid {
 
     /// Place `key` at world `(x, z)` into its chunk, returning `(chunk index, slot)`.
     ///
-    /// The cell comes from the retail `Init` origin and `256 m` chunk width; a point outside the
-    /// finite grid returns `None` (the caller uses [`Self::insert_unplaced`] for that case).
+    /// The cell comes from the retail `Init` origin and `256 m` chunk width and **saturates** into
+    /// `0..=grid_side - 1` like the retail write clamp (`0x0086_1794`, `cmp eax, 6`), so a parcel
+    /// on the east/south edge strip lands in the last chunk and one west/north of the origin lands
+    /// in chunk 0. `None` only for a degenerate grid; the off-grid store is reserved for the
+    /// oversized-AABB branch (`0x0086_2098`).
     pub fn insert_world(&mut self, key: u32, x: f32, z: f32) -> Option<(usize, u32)> {
         let (cx, cz) = self.world_to_chunk_checked(x, z)?;
         let chunk = self.chunk_index(cx, cz)?;
@@ -378,23 +391,55 @@ impl ExternalZoningGrid {
         &mut self.unplaced_slots
     }
 
-    /// Map world `(x, z)` to `(cx, cz)` if inside `[0, grid_side)`.
-    pub fn world_to_chunk_checked(&self, x: f32, z: f32) -> Option<(u32, u32)> {
-        if !x.is_finite() || !z.is_finite() || !self.origin_x.is_finite() || !self.origin_z.is_finite() {
-            return None;
-        }
-        let fx = ((x - self.origin_x) / self.chunk_width).floor();
-        let fz = ((z - self.origin_z) / self.chunk_width).floor();
-        if fx < 0.0 || fz < 0.0 {
-            return None;
-        }
-        let cx = fx as u32;
-        let cz = fz as u32;
-        if cx < self.grid_side && cz < self.grid_side {
-            Some((cx, cz))
+    /// Retail spatial cell of one world axis, before the signed clamp.
+    ///
+    /// Retail scales by `1 / step` (`0x0086_05D6`/`0x0086_05DD`), converts with `cvttss2si`
+    /// (`0x0086_05EB`), and then applies the signed clamp. A non-finite or out-of-`i32` value makes
+    /// `cvttss2si` yield `INT_MIN`, which the retail clamp folds to cell `0` — mirrored here. The
+    /// result is negative west/north of the origin; the callers clamp it to their own bound.
+    fn cell_index(&self, world: f32, origin: f32) -> i32 {
+        let scaled = (world - origin) * (1.0 / self.chunk_width);
+        if !scaled.is_finite() || scaled >= 2_147_483_648.0 {
+            i32::MIN
         } else {
-            None
+            scaled as i32
         }
+    }
+
+    /// Saturate an unclamped spatial cell to `0..=high`, like retail's signed clamp pair.
+    fn clamp_cell(cell: i32, high: u32) -> u32 {
+        cell.clamp(0, high as i32) as u32
+    }
+
+    /// Map world `(x, z)` to the saturating **insert** cell.
+    ///
+    /// Retail `AddOrUpdateParcel` clamps the write cell to `0..6` (`0x0086_1794`, `cmp eax, 6`)
+    /// instead of rejecting a coordinate outside the finite grid; the external grid generalises the
+    /// bound to the profile's chunk count. Returns `None` only for a degenerate grid with no chunks.
+    pub fn world_to_chunk_checked(&self, x: f32, z: f32) -> Option<(u32, u32)> {
+        if self.grid_side == 0 {
+            return None;
+        }
+        let high = self.grid_side - 1;
+        Some((
+            Self::clamp_cell(self.cell_index(x, self.origin_x), high),
+            Self::clamp_cell(self.cell_index(z, self.origin_z), high),
+        ))
+    }
+
+    /// Map world `(x, z)` to the saturating **query** cell.
+    ///
+    /// Retail `PointQuery` clamps the query cell to `0..7` (`0x0086_05EF`, `cmp eax, 7`), one more
+    /// than the write bound: the last spatial unit belongs to the first quadrant of the last chunk
+    /// and the chunk walk skips it. `None` only for a degenerate grid with no chunks.
+    fn world_to_query_cell(&self, x: f32, z: f32) -> Option<(u32, u32)> {
+        if self.grid_side == 0 {
+            return None;
+        }
+        Some((
+            Self::clamp_cell(self.cell_index(x, self.origin_x), self.grid_side),
+            Self::clamp_cell(self.cell_index(z, self.origin_z), self.grid_side),
+        ))
     }
 
     /// Compute linear chunk index `cz * grid_side + cx` for `(cx, cz)`.
@@ -406,8 +451,15 @@ impl ExternalZoningGrid {
         }
     }
 
-    /// Compute all chunk indices overlapped by a world-space AABB, safely clamping
-    /// oversized temporary queries used by `PolyQuery` and `ParcelQuery`.
+    /// Compute every chunk index the retail raster walk can reach for a world-space AABB.
+    ///
+    /// Retail `PolyQuery` / `ParcelQuery` rasterise the polygon into spatial cells
+    /// (`cell = clamp(trunc((c - origin) / step), 0, 7)`, `0x0086_0FBF`..`0x0086_105D`) and, for
+    /// every covered cell, walk the `cell - 1 ..= cell` chunk window on both axes while skipping
+    /// indices `>= 7` (`0x0086_14A0`..`0x0086_159B`). This returns the union of those windows for
+    /// the AABB's cell span — `max(lo - 1, 0) ..= min(hi, grid_side - 1)` — clipped to the grid.
+    /// The coordinates saturate exactly like the retail clamp, so an AABB west/north of the origin
+    /// folds into cell 0 and one east/south of the last spatial unit folds into the last chunk.
     pub fn query_rect_indices(
         &self,
         min_x: f32,
@@ -425,19 +477,20 @@ impl ExternalZoningGrid {
         }
         let (lo_x, hi_x) = if min_x <= max_x { (min_x, max_x) } else { (max_x, min_x) };
         let (lo_z, hi_z) = if min_z <= max_z { (min_z, max_z) } else { (max_z, min_z) };
-
-        let max_world_x = self.origin_x + (self.grid_side as f32) * self.chunk_width;
-        let max_world_z = self.origin_z + (self.grid_side as f32) * self.chunk_width;
-        if hi_x < self.origin_x || lo_x >= max_world_x || hi_z < self.origin_z || lo_z >= max_world_z
-        {
+        let (Some((cell_x0, cell_z0)), Some((cell_x1, cell_z1))) = (
+            self.world_to_query_cell(lo_x, lo_z),
+            self.world_to_query_cell(hi_x, hi_z),
+        ) else {
+            return Vec::new();
+        };
+        let last_chunk = self.grid_side - 1;
+        let cx0 = cell_x0.saturating_sub(1);
+        let cx1 = cell_x1.min(last_chunk);
+        let cz0 = cell_z0.saturating_sub(1);
+        let cz1 = cell_z1.min(last_chunk);
+        if cx0 > cx1 || cz0 > cz1 {
             return Vec::new();
         }
-
-        let last = (self.grid_side - 1) as f32;
-        let cx0 = (((lo_x - self.origin_x) / self.chunk_width).floor()).clamp(0.0, last) as u32;
-        let cx1 = (((hi_x - self.origin_x) / self.chunk_width).floor()).clamp(0.0, last) as u32;
-        let cz0 = (((lo_z - self.origin_z) / self.chunk_width).floor()).clamp(0.0, last) as u32;
-        let cz1 = (((hi_z - self.origin_z) / self.chunk_width).floor()).clamp(0.0, last) as u32;
 
         let span_x = (cx1 - cx0 + 1) as usize;
         let span_z = (cz1 - cz0 + 1) as usize;
@@ -451,23 +504,30 @@ impl ExternalZoningGrid {
         out
     }
 
-    /// The `3 × 3` chunk neighbourhood around `(cx, cz)`, clipped to the grid.
+    /// The retail `2 × 2` chunk neighbourhood around a query cell, clipped to the grid.
     ///
-    /// Retail `PointQuery` walks `cell - 1 ..= cell + 1` on both axes and skips cells outside the
-    /// grid (`cmp` guards in `0x460720` / `0x460760` bound the inline `0..=6` array); the external
-    /// grid clips to `0..grid_side-1` instead.
-    pub fn chunk_neighborhood(&self, cx: u32, cz: u32) -> Vec<usize> {
-        let mut out = Vec::with_capacity(9);
-        if self.grid_side == 0 || cx >= self.grid_side || cz >= self.grid_side {
+    /// Retail `PointQuery` (and `PolyQuery`) walks `cell - 1 ..= cell` on both axes — at most four
+    /// chunks — and skips every index `>= 7` because the inline array has seven buckets per axis
+    /// (`0x0086_0720` / `0x0086_07EA`). The external grid generalises the skip to
+    /// `>= grid_side`, so the last spatial unit (`cell == grid_side`) only visits the last chunk
+    /// with the odd quadrant. The query cell is clamped to `0..=grid_side` first.
+    pub fn chunk_neighborhood(&self, cell_x: u32, cell_z: u32) -> Vec<usize> {
+        let mut out = Vec::with_capacity(4);
+        if self.grid_side == 0 {
             return out;
         }
-        let lo_x = cx.saturating_sub(1);
-        let hi_x = (cx + 1).min(self.grid_side - 1);
-        let lo_z = cz.saturating_sub(1);
-        let hi_z = (cz + 1).min(self.grid_side - 1);
-        for z in lo_z..=hi_z {
+        let cell_x = cell_x.min(self.grid_side);
+        let cell_z = cell_z.min(self.grid_side);
+        let last_chunk = self.grid_side - 1;
+        for z in cell_z.saturating_sub(1)..=cell_z {
+            if z > last_chunk {
+                continue;
+            }
             let row = (z as usize) * (self.grid_side as usize);
-            for x in lo_x..=hi_x {
+            for x in cell_x.saturating_sub(1)..=cell_x {
+                if x > last_chunk {
+                    continue;
+                }
                 out.push(row + (x as usize));
             }
         }
@@ -476,25 +536,30 @@ impl ExternalZoningGrid {
 
     /// Collect up to `max` parcel keys whose quadrant raster intersects the point mask.
     ///
-    /// Mirrors retail `PointQuery` (`0x4605A0`): map the point to its cell, derive the quadrant and
-    /// the 64-bit query mask, walk the `3 × 3` chunk neighbourhood, and for every used slot record
-    /// test `(links[quadrant*2] & maskA) | (links[quadrant*2+1] & maskB)`. A non-zero result appends
-    /// the parcel key.
+    /// Mirrors retail `PointQuery` (`0x0086_05A0`): map the point to its spatial cell, derive the
+    /// quadrant and the 64-bit mask from the **sub-cell** offset inside that chunk
+    /// (`0x0086_067F`..`0x0086_06F5`), walk the `2 × 2` chunk neighbourhood, and for every used
+    /// slot record test `(links[quadrant*2] & mask_a) | (links[quadrant*2+1] & mask_b)`. A non-zero
+    /// result appends the parcel key.
     pub fn point_query(&self, x: f32, z: f32, out: &mut Vec<u32>, max: usize) -> usize {
         out.clear();
         if max == 0 || self.grid_side == 0 {
             return 0;
         }
-        let Some((cx, cz)) = self.world_to_chunk_checked(x, z) else {
+        let Some((cell_x, cell_z)) = self.world_to_query_cell(x, z) else {
             return 0;
         };
-        let quadrant = RasterMasks::quadrant(cx, cz) as usize;
-        let sub_cell_y = sub_cell_index(
-            (z - self.origin_z) - (cz as f32) * self.chunk_width,
+        let quadrant = RasterMasks::quadrant(cell_x, cell_z) as usize;
+        let sub_x = sub_cell_index(
+            (x - self.origin_x) - (cell_x as f32) * self.chunk_width,
             self.chunk_width,
         );
-        let (mask_a, mask_b) = RasterMasks::point_mask(cx, sub_cell_y);
-        for chunk_index in self.chunk_neighborhood(cx, cz) {
+        let sub_y = sub_cell_index(
+            (z - self.origin_z) - (cell_z as f32) * self.chunk_width,
+            self.chunk_width,
+        );
+        let (mask_a, mask_b) = RasterMasks::point_mask(sub_x, sub_y);
+        for chunk_index in self.chunk_neighborhood(cell_x, cell_z) {
             let Some(store) = self.slot_store(chunk_index) else {
                 continue;
             };
@@ -519,10 +584,14 @@ impl ExternalZoningGrid {
     }
 }
 
-/// The retail sub-cell index inside one chunk: `trunc(offset / (chunk_width / 8))`, clamped `0..=8`.
+/// The retail sub-cell index inside the clamped spatial cell: `trunc(offset / (chunk_width / 8))`,
+/// clamped `0..=8`.
 ///
-/// `PointQuery` scales the residual offset by `1/32` (`[0xD041F8]`) for a `256 m` chunk, i.e. one of
-/// eight `32 m` sub-cells; the clamp mirrors its `cmp eax,8` guard.
+/// `PointQuery` multiplies the residual offset by the fixed `1/32` scale at `[0xD041F8]`
+/// (`0x0086_067F`), i.e. one of eight sub-cells for the `256 m` chunk; `chunk_width / 8` is that
+/// same divisor, kept derived from the chunk width so it stays consistent with the retail step.
+/// The clamp mirrors the `cmp eax, 8` guard (`0x0086_0695`). Non-finite residuals map to `0`, the
+/// cell the retail `cvttss2si` + signed clamp would produce.
 fn sub_cell_index(offset: f32, chunk_width: f32) -> u32 {
     if !offset.is_finite() || !chunk_width.is_finite() || chunk_width <= 0.0 {
         return 0;
@@ -594,6 +663,26 @@ impl ZoningGridManager {
     /// Number of currently live external zoning grids.
     pub fn active_grid_count(&self) -> usize {
         self.grids.lock().len()
+    }
+
+    /// Total element count of every live external grid's off-grid (unplaced) store.
+    ///
+    /// `zoning-grid-probe` only: the probe summary reports this as `unplaced_now`, the analogue of
+    /// the retail `mUnplacedParcels` element count at `[cZoningGrid + 0x6F4]` (see
+    /// [`super::zoning_grid_probe_sites`]). `None` while no external grid is owned, so a vanilla
+    /// `2048 m` city never reports an unplaced length it does not have.
+    #[cfg(feature = "zoning-grid-probe")]
+    pub fn unplaced_element_count(&self) -> Option<usize> {
+        let guard = self.grids.lock();
+        if guard.is_empty() {
+            return None;
+        }
+        Some(
+            guard
+                .values()
+                .map(|grid| grid.unplaced_slots().len())
+                .sum(),
+        )
     }
 }
 
@@ -692,18 +781,55 @@ mod raster_tests {
         assert!(!store.free(9), "an absent slot is rejected");
     }
 
-    /// The point-query neighbourhood is the clipped `3 × 3` of chunks.
+    /// The query mask is built from the **sub-cell** X, not the chunk column.
+    ///
+    /// This is the regression test for the zero-hit bug: with the chunk column as the high shift
+    /// dimension, every column `>= 8` shifted past bit 63 and produced a zero mask, so no record in
+    /// the eastern three quarters of an `8 km` city could ever match. Every sub-cell column that can
+    /// be derived from a `256 m` chunk (`0..7`) must produce a non-zero mask, and only the clamped
+    /// far edge (`sub_x = 8`) reproduces retail's `__allshl` zero.
     #[test]
-    fn point_query_neighbourhood_is_the_clipped_three_by_three() {
+    fn point_mask_is_built_from_the_sub_cell_x() {
+        assert_eq!(RasterMasks::point_mask(0, 0), (1, 0));
+        assert_eq!(RasterMasks::point_mask(0, 7), (0x80, 0));
+        assert_eq!(RasterMasks::point_mask(3, 7), (1 << 31, 0));
+        // Sub-cell column 7 is adjacent to the clamped 8: its byte sits in the high dword.
+        assert_eq!(RasterMasks::point_mask(7, 0), (0, 1 << 24));
+        assert_eq!(RasterMasks::point_mask(7, 7), (0, 1 << 31));
+        for sub_x in 0..8 {
+            for sub_y in 0..8 {
+                assert_ne!(
+                    RasterMasks::point_mask(sub_x, sub_y),
+                    (0, 0),
+                    "sub-cell ({sub_x}, {sub_y}) must produce a non-zero mask"
+                );
+            }
+        }
+        // `sub_x = 8` is beyond the last sub-cell: retail clamps it and `__allshl` yields zero.
+        assert_eq!(RasterMasks::point_mask(8, 0), (0, 0));
+        assert_eq!(RasterMasks::point_mask(8, 8), (0, 0));
+    }
+
+    /// The point-query neighbourhood is the retail clipped `2 × 2` of chunks.
+    #[test]
+    fn point_query_neighbourhood_is_the_clipped_two_by_two() {
         let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
         let grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
         assert_eq!(grid.grid_side(), 15);
-        assert_eq!(grid.chunk_neighborhood(0, 0), vec![0, 1, 15, 16]);
-        assert_eq!(grid.chunk_neighborhood(7, 7).len(), 9);
-        let corner = grid.chunk_neighborhood(14, 14);
-        assert_eq!(corner.len(), 4);
-        assert!(corner.contains(&224));
-        assert!(grid.chunk_neighborhood(15, 0).is_empty());
+        // Cell 0 has no `cell - 1` predecessor: only chunk 0 is walked.
+        assert_eq!(grid.chunk_neighborhood(0, 0), vec![0]);
+        // An interior cell walks `cell - 1 ..= cell` on both axes (4 chunks, including the
+        // lower-left diagonal), never `cell + 1`.
+        assert_eq!(
+            grid.chunk_neighborhood(7, 7),
+            vec![6 * 15 + 6, 6 * 15 + 7, 7 * 15 + 6, 7 * 15 + 7]
+        );
+        // The last spatial unit (cell 15) belongs to the odd quadrant of chunk 14; the walk skips
+        // every cell index >= 15.
+        assert_eq!(grid.chunk_neighborhood(15, 15), vec![14 * 15 + 14]);
+        assert_eq!(grid.chunk_neighborhood(15, 0), vec![14]);
+        // Cells beyond the grid saturate to the last spatial unit.
+        assert_eq!(grid.chunk_neighborhood(99, 99), vec![14 * 15 + 14]);
     }
 
     /// The point query collects records whose quadrant raster intersects the point mask.
@@ -721,8 +847,126 @@ mod raster_tests {
         // A freed slot no longer matches.
         grid.slot_store_mut(0).unwrap().free(slot);
         assert_eq!(grid.point_query(-1024.0 + 10.0, -1024.0 + 10.0, &mut out, 8), 0);
-        // Outside the grid there is nothing to collect.
+        // A point beyond the grid saturates to the last spatial cell, where the sub-cell offset is
+        // clamped to 8 and the retail mask is zero, so nothing is collected.
         assert_eq!(grid.point_query(1_000_000.0, 1_000_000.0, &mut out, 8), 0);
+    }
+
+    /// A query in chunk column `>= 8` still matches: the mask must not use the chunk column.
+    ///
+    /// With the city origin at `-4096` (`8 km`) every point with `x > -2048` sits in a chunk column
+    /// of 8 or more, i.e. most of the city; before the fix those queries returned no hits at all.
+    #[test]
+    fn point_query_hits_chunk_columns_past_eight() {
+        let profile = CityDimensionProfile::new(8192, 512, 1024, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-4096.0, -4096.0, &profile);
+        assert_eq!(grid.grid_side(), 31);
+        for column in [8u32, 15, 20, 30] {
+            let x = -4096.0 + column as f32 * 256.0 + 100.0;
+            let z = -4096.0 + 3.0 * 256.0 + 100.0;
+            let key = 0x1000 + column;
+            let (chunk, _) = grid.insert_world(key, x, z).expect("inside the grid");
+            assert_eq!(chunk, 3 * 31 + column as usize);
+            let mut out = Vec::new();
+            assert_eq!(grid.point_query(x, z, &mut out, 8), 1, "column {column}");
+            assert_eq!(out, vec![key], "column {column}");
+        }
+    }
+
+    /// The query at a non-zero sub-cell derives the mask from the point's offset inside the chunk.
+    #[test]
+    fn point_query_hits_at_a_non_zero_sub_cell() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        let x = -1024.0 + 2.0 * 256.0 + 100.0;
+        let z = -1024.0 + 3.0 * 256.0 + 100.0;
+        let (chunk, _) = grid.insert_world(0x55, x, z).expect("inside the grid");
+        assert_eq!(chunk, 3 * 15 + 2);
+        let mut out = Vec::new();
+        assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
+        assert_eq!(out, vec![0x55]);
+    }
+
+    /// The walk is the retail `2 × 2` (`cell - 1 ..= cell`) window, never `cell + 1`.
+    ///
+    /// A record in the lower-left diagonal chunk is returned (retail walks it) while records in the
+    /// east, south and south-east chunks are not. At cell 0 there is no lower neighbour at all, so a
+    /// record in the `(1, 1)` diagonal chunk must not be returned.
+    #[test]
+    fn point_query_walks_only_the_two_by_two_window() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        let point = |cx: f32, cz: f32| (-1024.0 + cx * 256.0 + 10.0, -1024.0 + cz * 256.0 + 10.0);
+        let cells = [
+            (4.0, 4.0),
+            (4.0, 5.0),
+            (5.0, 4.0),
+            (5.0, 5.0),
+            (6.0, 5.0),
+            (5.0, 6.0),
+            (6.0, 6.0),
+        ];
+        for (key, (cx, cz)) in (0xA0u32..).zip(cells) {
+            let (x, z) = point(cx, cz);
+            grid.insert_world(key, x, z).expect("inside the grid");
+        }
+        let (x, z) = point(5.0, 5.0);
+        let mut out = Vec::new();
+        assert_eq!(grid.point_query(x, z, &mut out, 16), 4);
+        out.sort_unstable();
+        assert_eq!(out, vec![0xA0, 0xA1, 0xA2, 0xA3]);
+
+        // Cell 0 has no `cell - 1` chunk: the (1, 1) diagonal is out of the walk.
+        let mut corner = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        let (x, z) = point(1.0, 1.0);
+        corner.insert_world(0x11, x, z).expect("inside the grid");
+        let (x, z) = point(0.0, 0.0);
+        assert_eq!(corner.point_query(x, z, &mut out, 16), 0);
+    }
+
+    /// The insert cell saturates like the retail write clamp instead of leaving the parcel unplaced.
+    ///
+    /// Retail clamps the write cell to `0..6` (`0x0086_1794`); the external grid generalises that to
+    /// `0..=grid_side - 1`, so an AABB minimum on the east/south strip lands in the last chunk and
+    /// one west/north of the origin lands in chunk 0.
+    #[test]
+    fn insert_world_saturates_edge_strip_cells() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let mut grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        let east = -1024.0 + 15.0 * 256.0 + 100.0;
+        let (east_chunk, _) = grid
+            .insert_world(0xE1, east, east)
+            .expect("the edge strip saturates into the last chunk");
+        assert_eq!(east_chunk, 14 * 15 + 14);
+        let (west_chunk, _) = grid
+            .insert_world(0xE2, -1024.0 - 100.0, -1024.0 - 100.0)
+            .expect("west of the origin saturates into chunk 0");
+        assert_eq!(west_chunk, 0);
+        let mut out = Vec::new();
+        // A point inside the last chunk still finds the edge-strip parcel.
+        let inside = -1024.0 + 14.0 * 256.0 + 100.0;
+        assert_eq!(grid.point_query(inside, inside, &mut out, 8), 1);
+        assert_eq!(out, vec![0xE1]);
+        // A point west of the origin reaches chunk 0 and finds the clamped parcel.
+        assert_eq!(grid.point_query(-1024.0 - 100.0, -1024.0 - 100.0, &mut out, 8), 1);
+        assert_eq!(out, vec![0xE2]);
+    }
+
+    /// The polygon query's chunk rectangle uses the same saturating clamp and the retail
+    /// `cell - 1 ..= cell` lower neighbourhood.
+    #[test]
+    fn poly_query_saturates_and_includes_the_lower_neighbourhood() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let grid = ExternalZoningGrid::new(-1024.0, -1024.0, &profile);
+        // A point AABB at cell (3, 3): retail walks cells (2, 2)..=(3, 3).
+        let x = -1024.0 + 3.0 * 256.0 + 10.0;
+        let indices = grid.query_rect_indices(x, x, x, x);
+        assert_eq!(indices, vec![2 * 15 + 2, 2 * 15 + 3, 3 * 15 + 2, 3 * 15 + 3]);
+        // An AABB entirely west/north of the origin saturates to cell 0 instead of an empty set.
+        assert_eq!(grid.query_rect_indices(-1.0e9, -1.0e9, -1.0e9, -1.0e9), vec![0]);
+        // An AABB east/south of the last spatial unit saturates to the last chunk.
+        let edge = -1024.0 + 15.0 * 256.0 + 100.0;
+        assert_eq!(grid.query_rect_indices(edge, edge, edge, edge), vec![14 * 15 + 14]);
     }
 
     /// The insert primitives place records in the target chunk or the off-grid store.
@@ -740,6 +984,31 @@ mod raster_tests {
         );
     }
 
+    /// `zoning-grid-probe`: the manager reports the off-grid store length and `None` when no
+    /// external grid is owned, so a vanilla city never claims an unplaced list it does not have.
+    #[cfg(feature = "zoning-grid-probe")]
+    #[test]
+    fn unplaced_element_count_reports_the_off_grid_store() {
+        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
+        let manager = ZoningGridManager::new();
+        assert_eq!(manager.unplaced_element_count(), None);
+        assert_eq!(
+            manager.allocate_for_grid(0x1234, -1024.0, -1024.0, &profile),
+            Some(225)
+        );
+        assert_eq!(manager.unplaced_element_count(), Some(0));
+        let slot = manager
+            .with_grid_mut(0x1234, |grid| grid.insert_unplaced(0xAB))
+            .unwrap();
+        assert_eq!(slot, 0);
+        manager
+            .with_grid_mut(0x1234, |grid| grid.insert_unplaced(0xCD))
+            .unwrap();
+        assert_eq!(manager.unplaced_element_count(), Some(2));
+        assert!(manager.release_grid(0x1234));
+        assert_eq!(manager.unplaced_element_count(), None);
+    }
+
     /// Placing by world position lands the key in the chunk that contains it.
     #[test]
     fn insert_world_places_the_key_in_its_chunk() {
@@ -753,7 +1022,11 @@ mod raster_tests {
             grid.slot_store(chunk).unwrap().record(slot).unwrap().key,
             0x77
         );
-        assert!(grid.insert_world(0x77, 1.0e9, 1.0e9).is_none());
+        // A far point saturates into the last chunk like the retail write clamp.
+        let (clamped, _) = grid
+            .insert_world(0x78, 1.0e9, 1.0e9)
+            .expect("saturates into the last chunk");
+        assert_eq!(clamped, 14 * 15 + 14);
     }
 
     /// The polygon query returns the used records of the overlapped chunks.

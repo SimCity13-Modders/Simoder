@@ -15,9 +15,20 @@
 # image_base + rva inside .text. The `va`/`target` columns below are the absolute live-image
 # addresses for human cross-checking; `bytes` are the exact instruction bytes at `va`.
 #
-# entry <name> va=<hex> bytes=<hex>
+# entry <name> va=<hex> bytes=<hex> [target=<hex>]
 # branch <id> va=<hex> target=<hex> bytes=<6-byte 0F 8x rel32>
 #
+# `zoning-grid-probe` oversized/unplaced anchors (verified 2026-12-11 against the same live image):
+# - The `cZoningGrid::AddOrUpdateParcel` body only carries the engine's `E9` entry detour in the
+#   captured process (the first five bytes), so every window below is genuine retail code.
+# - `0x0086_2098` is the oversized branch target of the two `ja` comparisons at
+#   `0x0086_1760` / `0x0086_176D`; it re-inserts the parcel through `mUnplacedParcels` at
+#   `[cZoningGrid + 0x6E4]` (header `+0x6E4`, element count `+0x6F4`, elements `+0x6F8`).
+# - `entry unplaced-insert-alloc` is the `E8` call to the shared chunk-slot allocator
+#   `0x0022_3280` (`0x0062_3280` live VA).
+# - `entry unplaced-parcel-query-free` / `entry unplaced-remove-free` are the two free paths that
+#   subtract the unplaced list from their own `cZoningGrid`; the anchors are verified, never patched.
+
 # Region-engine write-back additions (verified 2026-12-11):
 # - `stamppageunit`: an unpatched `cTerrainPage::StampTheMaps` instruction in the same live image
 #   (the previous 22-patch engine did not touch it). It is the fixed `2048 m` destination
@@ -40,11 +51,6 @@
 #   cells. Their `bytes` window is the little-endian `f32` value in live memory (`2048.0f` /
 #   `1024.0f` / `-1024.0f`). These cells are **never patched**: they are the fixed `2048 m` page
 #   lattice the terrain-page frame builder, vertex builder and per-page corner tests read.
-# - `createvertexshadercache`: the sibling vertex-shader cache create site
-#   (`RVA 0x0014_B8FB`). The live image was captured with the pixel seam patched but the vertex
-#   seam stock, so its ten-byte window is the verified loader tail
-#   (`lea eax,[ebx+40h] ; push eax ; push esi` = `8d43405056`) followed by the stock
-#   `E8 rel32` (`e8b06bedff`, call `0x004224B0`). It is the shape both shader-cache stubs depend on.
 entry read va=0x005ED820 bytes=81EC8C0300005556578BF1E8
 entry mapcheck va=0x00618030 bytes=5355578B7C24106A008D4424145057
 entry sendresult va=0x00631F80 bytes=8B44240485C0751DE8533CDDFF8B106A00681D
@@ -63,7 +69,6 @@ entry stampalignx va=0x00C0A7DF bytes=D9053837D200
 entry stampaligny va=0x00C0A814 bytes=D9053837D200
 entry controlextentx va=0x006824E3 bytes=D9053837D200
 entry controlextenty va=0x00682501 bytes=D9053837D200
-entry createvertexshadercache va=0x0054B8FB bytes=8D43405056E8B06BEDFF
 entry terrainheightcellunit va=0x00BEF41C bytes=F30F101D3837D200
 entry controlextentcell va=0x00D23738 bytes=00000045
 entry stamphalfcell va=0x00D037FC bytes=00008044
@@ -84,3 +89,31 @@ branch id=13 va=0x005EE144 target=0x005EE456 bytes=0F840C030000
 branch id=14 va=0x005EE174 target=0x005EE456 bytes=0F87DC020000
 branch id=15 va=0x005EE1BD target=0x005EE456 bytes=0F8493020000
 branch id=16 va=0x005EE34F target=0x005EE456 bytes=0F8401010000
+entry unplaced-threshold va=0x00861751 bytes=F30F108A18070000
+entry unplaced-oversized-x va=0x00861760 bytes=0F8732090000 target=0x00862098
+entry unplaced-oversized-z va=0x0086176D bytes=0F8725090000 target=0x00862098
+entry unplaced-target va=0x00862098 bytes=837B44007C08538BCAE88AE4FFFF
+entry unplaced-list-insert va=0x008620B1 bytes=8B74241C81C6E4060000
+entry unplaced-insert-alloc va=0x008620BD bytes=E8BE11DCFF target=0x00623280
+entry unplaced-list-init va=0x00860911 bytes=8986E4060000
+entry unplaced-count-init va=0x00860923 bytes=8986F4060000
+entry unplaced-remove-free va=0x00860588 bytes=81C1E4060000
+entry unplaced-parcel-query-free va=0x00862520 bytes=81C1E4060000
+
+# F0 original-height sampler additions (verified 2026-12-11 against the same live image):
+# - `originalheightsampler`: the `E8 rel32` call to the retail 256-column coordinate converter
+#   `0x00BF2D60`, inside the `PointSampleOriginalHeight` sampler
+#   (`0x00BEFDD0`..`0x00BEFF52`). The live image carries the previous engine's `E9` detour at the
+#   following `shl ecx, 8` (`0x00BEFECA`), so this window stops before it. The converter target is
+#   `(va + 5) + rel32`. The sampler's five direct callers are the in-loop ground samples of the
+#   RCI/zone placement validator at `0x006F1710` (call sites `0x006F1A21`..`0x006F1E1D`); the
+#   sixth is the `0x00BF0490` thunk that samples the tool's current point (`0x0103E5D8`).
+# - `originalheightcoordinates`: the converter prologue plus the two retail mapping operands:
+#   `divss xmm0, ds:[0103E87Ch]` at offset 0x15 (the active map half extent, a runtime-initialised
+#   cell) and `movss xmm3, ds:[00D02BA4h]` at offset 0x34 (the shared `255.0f` maximum). The
+#   converter has exactly one direct caller in the image (the sampler call above), so every other
+#   terrain coordinate converter keeps the retail maximum.
+# - `originalheightmaximum`: the `255.0f` (`0x437F0000`) maximum cell itself.
+entry originalheightsampler va=0x00BEFEB9 bytes=E8A22E00008B4C2448F30F100D
+entry originalheightcoordinates va=0x00BF2D60 bytes=8B442404F30F1010F30F105804F30F1005DC4CD800F30F5E057CE803018B4C24080F28C8F30F59CAF30F1015BC52D800F30F59C3F30F101DA42BD000
+entry originalheightmaximum va=0x00D02BA4 bytes=00007F43

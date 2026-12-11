@@ -28,17 +28,21 @@ private immutable generation descriptor remains separate from installed discover
 compiled resource payloads inside that generation also use `mod.toml`.
 
 The loader validates schema, identities, capabilities, paths, sizes and payload
-hashes, rejects junctions and links, and displays imported metadata. Imported raw
-resources cannot be activated yet: the runtime installs no PROP deserializer hook,
-so it edits no live game-owned property table. Discovery reports the missing
-`resource.register/resource.replace` capabilities and applies no part of the mod.
-Validation tools likewise report runtime incompatibility.
+hashes, rejects junctions and links, and displays imported metadata. Each entry's
+operation must be covered by a declared capability (`add` requires
+`resource.register`, `replace` requires `resource.replace`); the declared set is
+validated audit metadata, not an operating-system privilege gate. Active Schema 3
+payloads are loaded into memory and registered through the in-memory
+`IResourceManager` database (`resource_bridge`); no `.package` file is written or
+modified. The runtime installs no PROP deserializer hook, so a raw resource
+replaces the binary payload the game loads; it does not edit a live game-owned
+property table.
 
-The next runtime work requires a verified resource-manager lookup/registration
-boundary, ownership and lifetime of binary streams and decoded assets, dependency
-resolution, load timing, and rollback/unload behavior. No PROP deserializer hook
-exists to establish any of those contracts. No unverified game addresses are
-introduced by the TOML importer.
+The compiled `0x0469A3F7` surface family is the only family the runtime
+additionally transforms at mount (digest-pinned substitution for the active custom
+city profile). The activation contract, failure modes, probe log line and local
+`write_surface_mod` generator are documented in
+[the region-engine compiled-surface lane](architecture/region-engine.md#activation-contract-what-a-schema-3-mod-must-declare).
 
 Extracted assets and private local acceptance fixtures remain ignored by Git and
 excluded from public CI. Public tests use synthetic redistributable resources.
