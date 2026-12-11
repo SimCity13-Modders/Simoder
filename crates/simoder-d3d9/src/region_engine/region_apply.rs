@@ -152,9 +152,11 @@ fn rollback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::region_engine::{RegionEnvironmentRegistry, RegionSlotMap};
+    use crate::region_engine::{RegionEnvironmentRegistry, RegionSlotMap, VANILLA_REGION_SLOT_COUNT};
 
     const OWNER: &str = "mod::superflat";
+    /// First region-list position a custom region may take.
+    const FREE: u32 = VANILLA_REGION_SLOT_COUNT;
 
     fn declaration(text: &str) -> RegionDeclaration {
         serde_json::from_str(text).expect("declaration parses and validates")
@@ -176,8 +178,12 @@ mod tests {
         let applied = apply_region(&registry, &mut slots, OWNER, &declaration(TWO_CITIES)).unwrap();
 
         assert_eq!(applied.region_id(), "superflat");
-        assert_eq!(applied.slot(), 0, "the first custom region takes the lowest free slot");
-        assert_eq!(slots.assigned("superflat"), Some(0));
+        assert_eq!(
+            applied.slot(),
+            FREE,
+            "the first custom region takes the lowest free region-list position"
+        );
+        assert_eq!(slots.assigned("superflat"), Some(FREE));
         assert_eq!(applied.cities().len(), 2);
         assert_eq!(
             registry.get_profile(4096).map(|p| p.side_meters()),
@@ -237,12 +243,12 @@ mod tests {
             )
             .unwrap();
         let mut slots = RegionSlotMap::new();
-        slots.assign("superflat", Some(4)).unwrap();
+        slots.assign("superflat", Some(20)).unwrap();
 
         apply_region(&registry, &mut slots, OWNER, &declaration(TWO_CITIES)).unwrap_err();
         assert_eq!(
             slots.assigned("superflat"),
-            Some(4),
+            Some(20),
             "a stored slot belongs to the region, not to the failed call"
         );
     }

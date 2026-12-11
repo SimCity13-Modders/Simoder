@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Startup loader that turns mods' region declarations into live engine state (`MiamiCenter/Simoder#50`).
+//! Startup loader that turns mods' region declarations into live engine state (`MiamiCenter/Simoder#50`,
+//! `MiamiCenter/Simoder#75`).
 //!
 //! This is the production call site the region engine was missing: it discovers each enabled mod's
 //! `region.toon` through [`simoder_mods::region_document`], assigns one persistent slot per declared
@@ -14,12 +15,17 @@
 //! 2. A duplicate region id is reported and the later declaration is skipped, so the first enabled
 //!    mod keeps the region. An id the slot sidecar cannot represent is skipped the same way instead
 //!    of failing the whole batch.
-//! 3. The sidecar is read before anything is assigned. If it cannot be read or parsed, one `Error`
+//! 3. A declaration whose city `environment` is already declared by an earlier mod is **rejected**
+//!    with one attributed, actionable `Warning` (which mod owns the environment and how to resolve
+//!    it). The registry allows one dimension profile per environment, so applying both would be a
+//!    silent partial load; the first enabled mod keeps it instead.
+//! 4. The sidecar is read before anything is assigned. If it cannot be read or parsed, one `Error`
 //!    is logged and the pass returns without assigning, registering, or overwriting the document.
-//! 4. Slots are assigned for the whole run at once by [`assign_region_slots`], so a collision
+//! 5. Slots are assigned for the whole run at once by [`assign_region_slots`], so a collision
 //!    between two mods cannot depend on directory enumeration order. The map is written back only
-//!    when it changed.
-//! 5. Each declaration is applied with `owner = mod id`, so the registry's ownership rules and
+//!    when it changed. A declared region whose stored slot is a retail region-list position is
+//!    migrated to a free slot and reported (`MiamiCenter/Simoder#75`).
+//! 6. Each declaration is applied with `owner = mod id`, so the registry's ownership rules and
 //!    rollback apply exactly as they do for the scripted path.
 
 use std::path::{Path, PathBuf};
@@ -31,7 +37,7 @@ use simoder_mods::region_document::{RegionDeclarationDocument, load_region_decla
 use super::profile::RegionEnvironmentRegistry;
 use super::region_apply::{AppliedRegion, apply_region};
 use super::region_slot_assignment::{RegionSlotRequest, assign_region_slots};
-use super::region_slots::{RegionSlotMap, SlotOutcome};
+use super::region_slots::{RegionSlotMap, Reassignment, SlotOutcome};
 
 pub use simoder_mods::REGION_DECLARATION_FILE_NAME;
 
@@ -82,6 +88,7 @@ pub struct RegionDeclarationReport {
     applied: Vec<AppliedModRegion>,
     rejected_declarations: usize,
     skipped_duplicate_regions: usize,
+    skipped_colliding_environments: usize,
     slot_map_written: bool,
     slot_map_unreadable: bool,
 }
@@ -100,6 +107,15 @@ impl RegionDeclarationReport {
     /// Declarations skipped because an earlier mod already declared the same region id.
     pub fn skipped_duplicate_regions(&self) -> usize {
         self.skipped_duplicate_regions
+    }
+
+    /// Declarations rejected because an earlier mod already drives one of their city environments.
+    ///
+    /// The registry keys one dimension profile per `environment`, so two mods cannot both own it.
+    /// The first enabled mod keeps the environment; every later declaration that names it is
+    /// reported and skipped rather than silently half-loaded.
+    pub fn skipped_colliding_environments(&self) -> usize {
+        self.skipped_colliding_environments
     }
 
     /// Whether this pass replaced the slot sidecar on disk.
@@ -136,6 +152,7 @@ pub fn load_and_apply_region_declarations(
     let mut report = RegionDeclarationReport::default();
     let mut declared: Vec<(&EnrolledModDirectory, RegionDeclarationDocument)> = Vec::new();
     let mut owners_by_region: Vec<(String, String)> = Vec::new();
+    let mut owners_by_environment: Vec<(u64, String, String)> = Vec::new();
 
     for enrolled in mods {
         let document = match load_region_declaration(&enrolled.directory) {
@@ -197,6 +214,46 @@ pub fn load_and_apply_region_declarations(
             );
             continue;
         }
+
+        let mut colliding_environment = None;
+        for city in document.declaration().cities() {
+            if let Some((_, owner_mod, owner_region)) = owners_by_environment
+                .iter()
+                .find(|(environment, _, _)| *environment == city.environment())
+            {
+                colliding_environment = Some((
+                    city.environment(),
+                    owner_mod.clone(),
+                    owner_region.clone(),
+                ));
+                break;
+            }
+        }
+        if let Some((environment, owner_mod, owner_region)) = colliding_environment {
+            report.skipped_colliding_environments += 1;
+            log_mod(
+                logs,
+                timestamp_ms,
+                &enrolled.mod_id,
+                LogLevel::Warning,
+                &format!(
+                    "region '{}' is rejected: city environment {environment} (0x{environment:08X}) \
+                     is already driven by region '{owner_region}' of mod '{owner_mod}'. One city \
+                     environment can only have one dimension profile, so both size mods cannot be \
+                     active at once. Disable all but one of them, or rebuild this mod's package so \
+                     it bakes a distinct city environment id, then restart.",
+                    document.region_id()
+                ),
+            );
+            continue;
+        }
+        for city in document.declaration().cities() {
+            owners_by_environment.push((
+                city.environment(),
+                enrolled.mod_id.clone(),
+                document.region_id().to_string(),
+            ));
+        }
         owners_by_region.push((region_id, enrolled.mod_id.clone()));
         declared.push((enrolled, document));
     }
@@ -249,18 +306,36 @@ pub fn load_and_apply_region_declarations(
     }
 
     for ((enrolled, document), assignment) in declared.iter().zip(&assignments) {
-        if let SlotOutcome::Reassigned(reason) = assignment.outcome() {
-            log_mod(
-                logs,
-                timestamp_ms,
-                &enrolled.mod_id,
-                LogLevel::Info,
-                &format!(
-                    "region '{}' was assigned slot {} instead of the suggested one ({reason})",
-                    document.region_id(),
-                    assignment.slot()
-                ),
-            );
+        match assignment.outcome() {
+            SlotOutcome::Reassigned(Reassignment::VanillaStoredSlot { stored }) => {
+                log_mod(
+                    logs,
+                    timestamp_ms,
+                    &enrolled.mod_id,
+                    LogLevel::Warning,
+                    &format!(
+                        "region '{}' was stored on slot {stored}, a region-list position owned by a \
+                         retail region; it is re-assigned to slot {} so it no longer displaces a \
+                         retail region",
+                        document.region_id(),
+                        assignment.slot()
+                    ),
+                );
+            }
+            SlotOutcome::Reassigned(reason) => {
+                log_mod(
+                    logs,
+                    timestamp_ms,
+                    &enrolled.mod_id,
+                    LogLevel::Info,
+                    &format!(
+                        "region '{}' was assigned slot {} instead of the suggested one ({reason})",
+                        document.region_id(),
+                        assignment.slot()
+                    ),
+                );
+            }
+            SlotOutcome::Preferred | SlotOutcome::Existing => {}
         }
     }
 

@@ -218,14 +218,27 @@ region:
   city[2]{box,environment,sideMeters}:
     box-a,4096,4096
     box-b,8192,8192
-preferredSlot: 7
+preferredSlot: 15
 ```
 
 The document is a `deny_unknown_fields` schema (`simoder-mods::region_document`) whose `region` key is
 the `RegionDeclaration` parser, so every rule listed for a declaration applies here before the
 loader sees anything: non-empty id, non-empty `box`, environment `0` reserved, no duplicate
 environment, buildable `CityDimensionProfile`, relative-only resources, and no retail package name.
-`preferredSlot` is optional and is a suggestion only.
+`preferredSlot` is optional and is a suggestion only: it is honoured only when the position is free
+and outside the two retail ranges (see [Region slot assignment](#region-slot-assignment)). The value
+is a **region-list position**, not a city environment, a template key, or a dimension.
+
+#### `environment` is a selector, not a package property
+
+A declaration's `city.environment` is the environment group the engine keys the dimension profile by;
+it must equal the environment the city's save state reports, which is the environment baked into the
+mod's region package (the EcoGame state resource group). The engine cannot change what a package
+reports, so two region packages that bake the same city environment cannot both be active: the
+registry owns one profile per environment. The installed SuperFlat `4 km`/`8 km`/`32 km` packages are
+three builds of the same `OpenSCPHalfCoast` template and all bake `E11F2425` (`3776914469`), so only
+one of them can drive a city at a time — see
+[One city environment per active mod](#one-city-environment-per-active-mod).
 
 #### Secondary rasters at 32 km are derived, not declared
 
@@ -277,11 +290,15 @@ file error, and the other mods still load.
    parse the documents that exist;
 2. skip a later declaration of an already-declared region id with a `Warning`, and skip a region id
    the `region,slot` grammar cannot represent the same way, so one mod cannot fail another;
-3. load `simoder/region_slots.toon`; if it exists but cannot be read or parsed, log one `Error` and
+3. reject a declaration whose city `environment` an earlier enabled mod already declares, with one
+   actionable `Warning` naming the owning mod and region, the environment (decimal and hex) and the
+   two resolutions — see [One city environment per active mod](#one-city-environment-per-active-mod);
+4. load `simoder/region_slots.toon`; if it exists but cannot be read or parsed, log one `Error` and
    apply nothing (the file is never overwritten from a partial state);
-4. assign slots for the whole run with `assign_region_slots` and write the map back through
-   `write_atomic` only when it changed;
-5. apply each declaration with `apply_region` and `owner = mod id`, logging `Info` with the mod,
+5. assign slots for the whole run with `assign_region_slots` and write the map back through
+   `write_atomic` only when it changed; a declared region whose stored slot is a retail region-list
+   position is migrated to a free slot in this step and the migrated map is persisted;
+6. apply each declaration with `apply_region` and `owner = mod id`, logging `Info` with the mod,
    region id, slot, and city count.
 
 The call chain is `win32_loader.rs` (loader startup) →
@@ -298,34 +315,86 @@ declaration on the next start, and a reload publication never re-applies it (see
 a selection that a startup declaration created. Removing a declaration does not release its stored
 slot, so a region keeps its identity across runs.
 
+### One city environment per active mod
+
+`RegionEnvironmentRegistry` keys exactly one `CityDimensionProfile` per city `environment` and
+rejects a second owner. Because the environment is baked into the region package (the EcoGame state
+resource group), **two active mods whose packages report the same city environment cannot both
+dimension a city**, even if their declarations name different sizes.
+
+The loader therefore rejects the colliding declaration before any slot is assigned or profile is
+registered, and logs one `Warning` attributed to the mod. The message names the environment as a
+decimal value and as `0x…`, the region and mod that already own it, and both resolutions:
+
+```text
+Mod 'simoder.superflat-region-4km': region 'superflat-4km' is rejected: city environment
+3776914469 (0xE11F2425) is already driven by region 'superflat' of mod
+'simoder.superflat-region'. One city environment can only have one dimension profile, so both
+size mods cannot be active at once. Disable all but one of them, or rebuild this mod's package
+so it bakes a distinct city environment id, then restart.
+```
+
+The first enabled mod wins, deterministically; the rejected declaration is counted by
+`RegionDeclarationReport::skipped_colliding_environments`, takes no slot, and registers no profile.
+This is a fail-closed diagnostic, not a partial load. The scripted
+`registerRegionEnvironment`/`replace_owner_profiles` paths reject the same collision with the same
+actionable text.
+
+**Authoring fix:** a mod author who wants two size mods active at once must rebuild each package with
+a distinct city environment id. The environment is baked by the region authoring builder
+(`sc-properties/src/region_authoring/retail.rs::city_group` = `fnv1_lower("openscp_halfcoast_city_environment")`
+for the OpenSCP HalfCoast builder); a distinct value also requires a distinct region-template identity
+for the package (template key/name and region group), so the game treats it as a new region instead
+of the packaged one. Only then can a size mod declare its own `environment`.
+
 ## Region slot assignment
 
-The document never carries a decided slot (`MiamiCenter/Simoder#50` item 3). The loader allocates
-**one persistent slot per declared region**; `preferredSlot` only suggests one, and the suggestion
-cannot force the decision.
+The document never carries a decided slot (`MiamiCenter/Simoder#50` item 3,
+`MiamiCenter/Simoder#75`). The loader allocates **one persistent slot per declared region**;
+`preferredSlot` only suggests one, and the suggestion cannot force the decision or displace a region
+that already occupies the position.
 
-A city slot is a position inside a region template, not a city identity: the same `1026` exists in
-every retail template. Retail `10.3.6.0` templates number their boxes `1026..=1041` (Gallia has the
-widest observed template, 16 boxes), so a custom region may only take a slot outside that range. The
-range is owned by `region_engine::region_slots`:
+Two retail ranges are held out of reach and owned by `region_engine::region_slots`:
 
-- `VANILLA_SLOT_FIRST` = `1026`, `VANILLA_SLOT_LAST` = `1041`, `VANILLA_SLOT_COUNT` = `16`;
-- `is_vanilla_slot(slot)` is the single reserved predicate — allocation skips it, the sidecar parser
-  refuses a line that claims such a slot, and a preference is never honoured through it.
+- **region-list positions**: `region_bootstrap::catalog` enumerates 15 installed retail region
+  templates in `10.3.6.0`, and the recorded live catalogue lists 14 ACTIVE templates with
+  `priorityOrder` `1..=14` plus the tutorial entry. The retail catalogue therefore owns positions
+  `0..=14` (`VANILLA_REGION_SLOT_COUNT = 15`, `is_vanilla_region_slot`), and a custom region is only
+  allocated from `15` upward;
+- **retail city box slots**: retail templates number their boxes `1026..=1041` (Gallia has the
+  widest observed template, 16 boxes), so `VANILLA_SLOT_FIRST = 1026`,
+  `VANILLA_SLOT_LAST = 1041`, `VANILLA_SLOT_COUNT = 16` (`is_vanilla_slot`).
+
+`is_reserved_slot(slot)` is the single predicate over both ranges — allocation skips it, a
+preference is never honoured through it, and stored-slot migration checks it. The sidecar parser
+still refuses a line that claims a retail **city box** slot, but accepts a legacy retail
+**region-list** position so the next run can migrate it.
 
 `RegionSlotMap::assign` makes the single-region decision and reports `SlotOutcome`:
 
 | Situation | Slot | Outcome |
 | --- | --- | --- |
-| Free, non-retail preference | the preference | `Preferred` |
-| Retail preference (e.g. `1030`) | lowest free slot | `Reassigned(ReservedVanillaSlot)` |
+| Free, non-retail preference (e.g. `15`) | the preference | `Preferred` |
+| Retail region-list preference (e.g. `9`) | lowest free slot | `Reassigned(ReservedVanillaRegionSlot)` |
+| Retail city-box preference (e.g. `1030`) | lowest free slot | `Reassigned(ReservedVanillaSlot)` |
 | Preference held by another region | lowest free slot | `Reassigned(SlotTaken)` |
 | No preference | lowest free slot | `Reassigned(NoPreference)` |
-| Region already in the map | its stored slot | `Existing` |
+| Region already stored on a free slot | its stored slot | `Existing` |
+| Region stored on a retail position (e.g. `superflat,9`) | lowest free slot, persisted | `Reassigned(VanillaStoredSlot)` |
 
-A reserved or taken preference is **remapped, not rejected**, and the reason is reported, so a typo
-cannot make a region unusable. A stored assignment is never rewritten: re-declaring a region returns
+A reserved, taken, or legacy stored preference is **remapped, not rejected**, and the reason is
+reported, so a typo cannot make a region unusable and a stored slot can never keep a mod's region in
+a retail position. `MiamiCenter/Simoder#75` is the stored-slot case: the sidecar held
+`superflat,9`, and slot `9` is a retail region-list position, so the loader migrates it to `15`, logs
+one `Warning` naming the mod, the stored slot and the assigned slot, and persists the migrated map.
+A stored slot that is already free and non-retail is never rewritten: re-declaring a region returns
 `Existing` and keeps its slot whatever the declaration now suggests.
+
+The loader logs one line for every remap, attributed to the mod:
+
+- `Warning` for a legacy stored retail position (`stored on slot 9 … re-assigned to slot 15`);
+- `Info` for a preference the loader did not grant (`assigned slot 15 instead of the suggested one
+  (slot 9 is a region-list position owned by a retail region)`).
 
 `region_slot_assignment::assign_region_slots` owns the batch the loader holds. It sorts requests by
 region id before allocating, so two regions suggesting the same slot diverge deterministically
@@ -338,11 +407,11 @@ so an invalid region id, a duplicate region, or an exhausted map leaves the call
 `RegionSlotMap::to_text` writes one `region,slot` line per assignment, ordered by region id, and
 `parse_text` restores it. A map therefore always renders the same bytes, and the sidecar is
 diff-friendly. `parse_text` rejects the whole file on a malformed line, an id the grammar cannot
-represent, a repeated region, a repeated slot, or a retail slot; a partially trusted map would let
-two regions share a slot on the next run. Storing the sidecar is a document write, not a new store:
-the loader uses the shared `simoder-formats::persist::write_atomic`, and reads it through the shared
-`simoder_formats::load_strict_text` (same link rejection and size bound, because the body is the
-`region,slot` grammar rather than TOON).
+represent, a repeated region, a repeated slot, or a retail city box slot; a partially trusted map
+would let two regions share a slot on the next run. Storing the sidecar is a document write, not a
+new store: the loader uses the shared `simoder-formats::persist::write_atomic`, and reads it through
+the shared `simoder_formats::load_strict_text` (same link rejection and size bound, because the body
+is the `region,slot` grammar rather than TOON).
 
 The sidecar lives at `simoder/region_slots.toon`, beside `state.toon`, `native_trust.toon`, and
 `keybinds.toon`.
@@ -351,6 +420,27 @@ The sidecar lives at `simoder/region_slots.toon`, beside `state.toon`, `native_t
 reserved slot when registration fails, so a rejected declaration leaves neither a slot nor a profile
 behind. The startup pass assigns the slot for the whole run first, so a slot already stored for the
 region makes `apply_region` report `Existing` and the stored slot is kept.
+
+### Coexistence rules for a region mod
+
+A mod author who installs a region alongside other region mods must satisfy:
+
+1. **Unique region id** — `region.id` keys the `region,slot` sidecar. Two enabled mods declaring the
+   same id cannot both apply; the later enabled declaration is skipped with a `Warning`.
+2. **Unique city environment** — `city.environment` must match what the mod's region package bakes
+   (the EcoGame state resource group) and must not be shared with another enabled mod. Two mods that
+   bake the same environment cannot both be active; the later declaration is rejected with the
+   actionable diagnostic described in
+   [One city environment per active mod](#one-city-environment-per-active-mod). The installed
+   SuperFlat packages all bake `3776914469` (`0xE11F2425`), so they are mutually exclusive until they
+   are rebuilt with distinct city environments and region-template identities.
+3. **`preferredSlot` is a suggestion** — it names a region-list position, not a dimension, template
+   key, or environment. Positions `0..=14` belong to the retail catalogue and `1026..=1041` to retail
+   city boxes; a value inside either range is remapped to the lowest free position with a logged
+   reason, and a legacy stored retail position is migrated on the next startup.
+4. **One slot per region, persisted** — the loader owns the decided slot in
+   `simoder/region_slots.toon`; a mod cannot pin a slot by declaration, and removing the mod does not
+   release the slot.
 
 ## Installed native surface (`SimCity.exe 10.3.6.0`)
 
@@ -1131,16 +1221,20 @@ unit tests keep the vanilla mount byte-identical and the mount fingerprint sensi
 substituted dimension. `crates/simoder-d3d9/src/region_engine/save_environments`
 unit tests cover the observation-first scope order, the city-scoped and region-wide scans, and the
 rule that only one unanimous environment is adopted. The `region_slots` and
-`region_slot_assignment` unit tests cover the reserved predicate over `1026..=1041`, a preferred slot
-being honoured, two identical preferences diverging, a reserved preference being remapped with its
-reason, re-assignment reporting `Existing`, the `to_text`/`parse_text` round trip, and the same
-request set in two orders producing the same map; `region_apply` tests cover applying a declaration
-twice and releasing only a newly reserved slot on failure. `crates/simoder-mods/src/region_document.rs`
+`region_slot_assignment` unit tests cover both reserved ranges (`0..=14` and `1026..=1041`), a free
+preference being honoured, a retail region-list and a retail city-box preference being remapped with
+their reasons, two identical preferences diverging, a legacy stored retail slot being migrated once
+(and then reported `Existing`), allocation starting at `15`, the `to_text`/`parse_text` round trip,
+and the same request set in two orders producing the same map; `region_apply` tests cover applying a
+declaration twice and releasing only a newly reserved slot on failure. `crates/simoder-mods/src/region_document.rs`
 unit tests cover the `region.toon` schema, an absent document, an optional `preferredSlot`, an unknown
 field, and a declaration rejected by validation (reserved environment, retail package).
 `crates/simoder-d3d9/tests/region_declarations.rs` covers the startup pass with real mod directories:
 a declaration applied and the sidecar written, a second startup reusing the slot without rewriting the
-map, two mods with the same preference diverging and both applying, a malformed document reported
+map, two mods with the same preference diverging and both applying, a retail region-list preference
+remapped and persisted with its log line, a legacy `superflat,9` sidecar migrated and persisted with
+its `Warning`, two size mods sharing a city environment rejected with the actionable diagnostic
+(owning mod and region, decimal and hex environment, both resolutions), a malformed document reported
 without blocking another mod, a corrupt sidecar applying nothing and being left intact, an
 unrepresentable region id skipped, and a mod without a document logging `Debug` and writing nothing.
 `crates/simoder-d3d9/src/base_bridge/bindings.rs` unit tests cover

@@ -271,6 +271,19 @@ impl Default for RegionEnvironmentRegistry {
     }
 }
 
+/// Rejection text for a cross-owner environment collision.
+///
+/// One `environment_id` can only carry one dimension profile, so two mods cannot both drive the
+/// same city environment. The message names the owning mod and states both resolutions: enable only
+/// one of the declaring mods, or author the colliding package with a distinct city environment id.
+fn environment_already_owned(environment_id: u64, owner: &str) -> String {
+    format!(
+        "region environment {environment_id} (0x{environment_id:08X}) is already owned by '{owner}'; \
+         a city environment can only have one dimension profile, so enable only one of the mods \
+         that declare it, or rebuild the other package with a distinct city environment id"
+    )
+}
+
 impl RegionEnvironmentRegistry {
     /// Create an empty registry with no active custom environment.
     pub const fn new() -> Self {
@@ -415,10 +428,7 @@ impl RegionEnvironmentRegistry {
         let mut state = self.state.lock();
         if let Some(existing) = state.profiles.get(&environment_id) {
             if existing.owner != owner {
-                return Err(format!(
-                    "region environment {environment_id} is already owned by '{}'",
-                    existing.owner
-                ));
+                return Err(environment_already_owned(environment_id, &existing.owner));
             }
         } else {
             if state.profiles.len() >= MAX_TOTAL_PROFILES {
@@ -479,10 +489,7 @@ impl RegionEnvironmentRegistry {
             if let Some(existing) = state.profiles.get(&environment_id)
                 && existing.owner != owner
             {
-                return Err(format!(
-                    "region environment {environment_id} is already owned by '{}'",
-                    existing.owner
-                ));
+                return Err(environment_already_owned(environment_id, &existing.owner));
             }
         }
         let retained = state

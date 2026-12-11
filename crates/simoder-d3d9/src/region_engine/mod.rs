@@ -84,7 +84,8 @@ pub use {
     region_slot_assignment::{RegionSlotAssignment, RegionSlotRequest, assign_region_slots},
     region_slots::{
         RegionSlotError, RegionSlotMap, RegionSlotParseError, Reassignment, SlotOutcome,
-        VANILLA_SLOT_COUNT, VANILLA_SLOT_FIRST, VANILLA_SLOT_LAST, is_vanilla_slot,
+        VANILLA_REGION_SLOT_COUNT, VANILLA_SLOT_COUNT, VANILLA_SLOT_FIRST, VANILLA_SLOT_LAST,
+        is_reserved_slot, is_vanilla_region_slot, is_vanilla_slot,
     },
     shader_constants::{
         CONTROL_DECAL_NAME_PREFIXES, DATA_VIEW_OVERLAY_NAME_PREFIXES, DefConstant, FamilyRule,

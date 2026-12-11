@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Multi-region slot assignment rules for declared regions (`MiamiCenter/Simoder#50` item 3).
+//! Multi-region slot assignment rules for declared regions (`MiamiCenter/Simoder#50` item 3,
+//! `MiamiCenter/Simoder#75`).
 //!
 //! [`RegionSlotMap`] owns one decision at a time; this module owns the batch the loader actually
 //! holds: every declared region with its optional preference, assigned in one pass so that two
@@ -8,14 +9,19 @@
 //!
 //! # Rules
 //!
-//! 1. A preference is a suggestion. It is granted only when it is free and outside the retail city
-//!    slots ([`super::region_slots::is_vanilla_slot`]).
+//! 1. A preference is a suggestion. It is granted only when it is free and outside every retail
+//!    range ([`super::region_slots::is_reserved_slot`]): the retail region-list positions and the
+//!    retail city box slots.
 //! 2. A reserved or already-taken preference is **remapped**, never rejected, and the outcome names
-//!    the reason, so a typo cannot make a region unusable.
+//!    the reason, so a typo cannot make a region unusable. A preference cannot displace a retail
+//!    region's list position or another mod's slot.
 //! 3. Assignment order is region-id order, not request order, so the same set always produces the
 //!    same map. Results are returned in request order for the caller's convenience.
-//! 4. A region that already holds a slot keeps it and reports [`SlotOutcome::Existing`]; the batch
-//!    never rewrites a stored slot.
+//! 4. A region that already holds a free slot keeps it and reports [`SlotOutcome::Existing`]; the
+//!    batch never rewrites a stored free slot. A stored slot that lies in a retail range is the one
+//!    exception: it is migrated to a free slot and reported as
+//!    [`super::region_slots::Reassignment::VanillaStoredSlot`], because keeping it would keep the
+//!    mod's region in a retail position (the `superflat,9` case from `MiamiCenter/Simoder#75`).
 //! 5. The batch is all-or-nothing: it validates on a copy and commits only after every request
 //!    succeeded, so an invalid id, a duplicate region, or an exhausted map leaves the caller's map
 //!    untouched.
@@ -125,8 +131,11 @@ pub fn assign_region_slots(
 
 #[cfg(test)]
 mod tests {
-    use super::super::region_slots::Reassignment;
+    use super::super::region_slots::{Reassignment, VANILLA_REGION_SLOT_COUNT};
     use super::*;
+
+    /// First region-list position a custom region may take (`15`).
+    const FREE: u32 = VANILLA_REGION_SLOT_COUNT;
 
     fn request<'a>(region_id: &'a str, preferred: Option<u32>) -> RegionSlotRequest<'a> {
         RegionSlotRequest::new(region_id, preferred)
@@ -135,11 +144,26 @@ mod tests {
     #[test]
     fn a_free_preference_is_granted() {
         let mut map = RegionSlotMap::new();
-        let assigned = assign_region_slots(&mut map, &[request("superflat", Some(7))]).unwrap();
+        let assigned = assign_region_slots(&mut map, &[request("superflat", Some(FREE))]).unwrap();
         assert_eq!(assigned.len(), 1);
-        assert_eq!(assigned[0].slot(), 7);
+        assert_eq!(assigned[0].slot(), FREE);
         assert_eq!(assigned[0].outcome(), SlotOutcome::Preferred);
-        assert_eq!(map.assigned("superflat"), Some(7));
+        assert_eq!(map.assigned("superflat"), Some(FREE));
+    }
+
+    #[test]
+    fn a_preference_owned_by_a_retail_region_is_remapped() {
+        let mut map = RegionSlotMap::new();
+        let assigned = assign_region_slots(&mut map, &[request("superflat", Some(9))]).unwrap();
+        assert_eq!(
+            assigned[0].slot(),
+            FREE,
+            "slot 9 is a retail region-list position, so the region takes the first free one"
+        );
+        assert_eq!(
+            assigned[0].outcome(),
+            SlotOutcome::Reassigned(Reassignment::ReservedVanillaRegionSlot { preferred: 9 })
+        );
     }
 
     #[test]
@@ -147,7 +171,7 @@ mod tests {
         let mut map = RegionSlotMap::new();
         let assigned = assign_region_slots(
             &mut map,
-            &[request("beta", Some(5)), request("alpha", Some(5))],
+            &[request("beta", Some(FREE)), request("alpha", Some(FREE))],
         )
         .unwrap();
         let by_region = |region: &str| {
@@ -159,20 +183,23 @@ mod tests {
         };
         assert_eq!(
             by_region("alpha"),
-            (5, SlotOutcome::Preferred),
+            (FREE, SlotOutcome::Preferred),
             "the region-id-first claim wins, not the request-order-first"
         );
         assert_eq!(
             by_region("beta"),
-            (0, SlotOutcome::Reassigned(Reassignment::SlotTaken { preferred: 5 }))
+            (
+                FREE + 1,
+                SlotOutcome::Reassigned(Reassignment::SlotTaken { preferred: FREE })
+            )
         );
     }
 
     #[test]
-    fn a_reserved_preference_is_remapped_with_its_reason() {
+    fn a_reserved_city_box_preference_is_remapped_with_its_reason() {
         let mut map = RegionSlotMap::new();
         let assigned = assign_region_slots(&mut map, &[request("superflat", Some(1030))]).unwrap();
-        assert_eq!(assigned[0].slot(), 0);
+        assert_eq!(assigned[0].slot(), FREE);
         assert_eq!(
             assigned[0].outcome(),
             SlotOutcome::Reassigned(Reassignment::ReservedVanillaSlot { preferred: 1030 })
@@ -182,11 +209,23 @@ mod tests {
     #[test]
     fn re_assigning_returns_the_existing_slot() {
         let mut map = RegionSlotMap::new();
-        let first = assign_region_slots(&mut map, &[request("superflat", Some(9))]).unwrap();
-        let second = assign_region_slots(&mut map, &[request("superflat", Some(12))]).unwrap();
-        assert_eq!(first[0].slot(), 9);
-        assert_eq!(second[0].slot(), 9, "a stored slot is never rewritten");
+        let first = assign_region_slots(&mut map, &[request("superflat", Some(FREE))]).unwrap();
+        let second = assign_region_slots(&mut map, &[request("superflat", Some(FREE + 5))]).unwrap();
+        assert_eq!(first[0].slot(), FREE);
+        assert_eq!(second[0].slot(), FREE, "a stored free slot is never rewritten");
         assert_eq!(second[0].outcome(), SlotOutcome::Existing);
+    }
+
+    #[test]
+    fn a_stored_retail_slot_is_migrated_by_the_batch() {
+        let mut map = RegionSlotMap::parse_text("superflat,9\n").unwrap();
+        let assigned = assign_region_slots(&mut map, &[request("superflat", Some(9))]).unwrap();
+        assert_eq!(assigned[0].slot(), FREE);
+        assert_eq!(
+            assigned[0].outcome(),
+            SlotOutcome::Reassigned(Reassignment::VanillaStoredSlot { stored: 9 })
+        );
+        assert_eq!(map.to_text(), format!("superflat,{FREE}\n"));
     }
 
     #[test]
@@ -194,24 +233,24 @@ mod tests {
         let mut map = RegionSlotMap::new();
         assign_region_slots(
             &mut map,
-            &[request("alpha", None), request("beta", Some(4))],
+            &[request("alpha", None), request("beta", Some(FREE + 2))],
         )
         .unwrap();
         let restored = RegionSlotMap::parse_text(&map.to_text()).unwrap();
         assert_eq!(restored, map);
-        assert_eq!(restored.assigned("beta"), Some(4));
+        assert_eq!(restored.assigned("beta"), Some(FREE + 2));
 
         let mut restored = restored;
-        let again = assign_region_slots(&mut restored, &[request("beta", Some(4))]).unwrap();
+        let again = assign_region_slots(&mut restored, &[request("beta", Some(FREE + 2))]).unwrap();
         assert_eq!(again[0].outcome(), SlotOutcome::Existing);
-        assert_eq!(again[0].slot(), 4);
+        assert_eq!(again[0].slot(), FREE + 2);
     }
 
     #[test]
     fn the_same_set_in_two_orders_produces_the_same_map() {
         let requests = [
-            request("alpha", Some(3)),
-            request("beta", Some(3)),
+            request("alpha", Some(FREE)),
+            request("beta", Some(FREE)),
             request("gamma", None),
             request("delta", Some(1035)),
         ];
@@ -227,8 +266,14 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(
             first.assignments().collect::<Vec<_>>(),
-            vec![("alpha", 3), ("beta", 0), ("delta", 1), ("gamma", 2)],
-            "allocation follows region-id order: alpha keeps 3, beta diverges, then lowest-free"
+            vec![
+                ("alpha", FREE),
+                ("beta", FREE + 1),
+                ("delta", FREE + 2),
+                ("gamma", FREE + 3)
+            ],
+            "allocation follows region-id order: alpha keeps the preference, beta diverges, \
+             then lowest-free"
         );
     }
 
@@ -262,19 +307,23 @@ mod tests {
     #[test]
     fn a_stored_slot_is_kept_when_the_rest_of_the_batch_changes() {
         let mut map = RegionSlotMap::new();
-        assign_region_slots(&mut map, &[request("alpha", Some(1))]).unwrap();
+        assign_region_slots(&mut map, &[request("alpha", Some(FREE))]).unwrap();
         let assigned = assign_region_slots(
             &mut map,
-            &[request("alpha", Some(2)), request("beta", Some(1))],
+            &[request("alpha", Some(FREE + 1)), request("beta", Some(FREE))],
         )
         .unwrap();
         assert_eq!(assigned[0].outcome(), SlotOutcome::Existing);
-        assert_eq!(assigned[0].slot(), 1);
+        assert_eq!(assigned[0].slot(), FREE);
         assert_eq!(
             assigned[1].outcome(),
-            SlotOutcome::Reassigned(Reassignment::SlotTaken { preferred: 1 })
+            SlotOutcome::Reassigned(Reassignment::SlotTaken { preferred: FREE })
         );
-        assert_eq!(assigned[1].slot(), 0, "the remapped claim takes the lowest free slot");
+        assert_eq!(
+            assigned[1].slot(),
+            FREE + 1,
+            "the remapped claim takes the lowest free slot"
+        );
         assert_ne!(assigned[1].slot(), assigned[0].slot());
     }
 }

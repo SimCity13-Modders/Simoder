@@ -24,7 +24,11 @@
 //! `region` is the [`RegionDeclaration`] parser and validator, so an unknown field, an empty id, a
 //! reserved environment `0`, a duplicate environment, an invalid raster combination, or a retail
 //! package name fails here before the loader sees a declaration. `preferredSlot` is a suggestion the
-//! loader may remap; it cannot force a slot.
+//! loader may remap; it cannot force a slot. Retail owns the region-list positions `0..=14` and the
+//! city box slots `1026..=1041`, so a preference inside either range is remapped to the lowest free
+//! position with a logged reason (and a legacy stored retail position is migrated on the next
+//! startup). Two coexisting region mods also need distinct region ids and distinct city
+//! environments, because the engine keys one dimension profile per environment.
 
 use std::path::Path;
 
@@ -54,8 +58,9 @@ impl RegionDeclarationDocument {
 
     /// The slot the document suggests, if any.
     ///
-    /// The loader grants a suggestion only when it is free and outside the reserved retail range; a
-    /// reserved or taken suggestion is remapped with a reported reason.
+    /// The loader grants a suggestion only when it is free and outside the reserved retail ranges
+    /// (region-list positions `0..=14` and city box slots `1026..=1041`); a reserved or taken
+    /// suggestion is remapped with a reported reason and never displaces a retail region.
     pub const fn preferred_slot(&self) -> Option<u32> {
         self.preferred_slot
     }

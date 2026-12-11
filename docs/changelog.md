@@ -19,16 +19,23 @@ are the same line; component repositories version themselves (see [releases.md](
 - The document parser lives in `simoder-mods` (`region_document.rs`, over `region_manifest.rs`)
   because a declaration is a mod authoring document, not a file-format.
 - The loader owns the slot: `region_engine::region_slot_assignment` assigns one persistent slot per
-  declared region, honouring a suggested slot only when it is free and outside the retail city slots
-  `1026..=1041`. A reserved or taken suggestion is remapped with a typed reason instead of rejected,
-  and each region reports `Preferred`, `Reassigned` or `Existing`. `RegionSlotMap` stores the choice
-  as `region,slot` text ordered by region id.
+  declared region, honouring a suggested slot only when it is free and outside both retail ranges —
+  the retail region-list positions `0..=14` and the retail city box slots `1026..=1041`. A reserved,
+  taken, or legacy stored retail suggestion is remapped with a typed reason instead of rejected, and
+  each region reports `Preferred`, `Reassigned` or `Existing`. A sidecar written before the
+  region-list range existed (e.g. `superflat,9`) is migrated to a free slot, logged once, and
+  persisted. `RegionSlotMap` stores the choice as `region,slot` text ordered by region id.
 - `region_engine::region_declaration_loader` closes the loop at loader startup: every enabled mod's
   `region.toon` is read, slots are assigned for the whole run, `simoder/region_slots.toon` is written
   only when it changed, and each declaration is applied with `owner = mod id`. A mod without a
   document is normal, a malformed one is reported against its mod without blocking the others, a
   duplicate region id keeps the first enabled mod, and an unreadable sidecar applies nothing and is
   left intact.
+- A declaration whose city environment an earlier enabled mod already declares is rejected with one
+  actionable `Warning` (owning mod and region, decimal and hex environment, both resolutions) instead
+  of a partial load. One environment can only have one dimension profile; the installed SuperFlat
+  `4 km`/`8 km`/`32 km` packages all bake `3776914469` (`0xE11F2425`), so only one size mod can be
+  active until they are rebuilt with distinct city environments and region-template identities.
 
 ### City environment resolution
 
@@ -55,6 +62,9 @@ are the same line; component repositories version themselves (see [releases.md](
 
 - Region declarations are read at loader startup only: enabling a mod at runtime applies its
   declaration on the next start, and removing a declaration does not release its stored slot.
+- Two region mods whose packages bake the same city environment cannot both be active; the later
+  declaration is rejected with an actionable diagnostic. Coexistence needs a per-mod package rebuild
+  with a distinct city environment id and region-template identity.
 - A region whose template the installed catalogue does not know resolves to no environment; it
   needs an explicit declaration.
 - Environment adoption is driven by the runtime's own observation of the entered city, with the

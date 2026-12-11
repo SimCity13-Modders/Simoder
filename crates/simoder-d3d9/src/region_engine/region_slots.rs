@@ -1,13 +1,27 @@
 #![forbid(unsafe_code)]
 
-//! Persistent slot allocation for declared regions (`MiamiCenter/Simoder#50` item 3).
+//! Persistent slot allocation for declared regions (`MiamiCenter/Simoder#50` item 3,
+//! `MiamiCenter/Simoder#75`).
 //!
-//! A city slot is a position inside a region template, not a city identity: every retail template
-//! numbers its boxes `1026`, `1027`, … so the same slot exists in every region. A custom region may
-//! only take a slot outside that retail range, which is what [`is_vanilla_slot`] answers; the
-//! observed `10.3.6.0` range is [`VANILLA_SLOT_FIRST`]`..=`[`VANILLA_SLOT_LAST`].
+//! A slot names a position in the game's region list, and the installed game already owns the
+//! positions its own regions occupy. Two disjoint retail ranges are held out of reach:
 //!
-//! A declaration never carries a slot. The loader allocates one slot per declared region and
+//! - the region-list positions of the retail region catalogue
+//!   ([`VANILLA_REGION_SLOT_COUNT`], [`is_vanilla_region_slot`]): `region_bootstrap::catalog`
+//!   enumerates 15 installed retail region templates in `10.3.6.0`, and the recorded live catalogue
+//!   lists 14 ACTIVE templates with `priorityOrder` `1..=14` plus the tutorial entry, so the first
+//!   15 positions (`0..=14`) belong to the retail catalogue;
+//! - the retail **city box** slots ([`is_vanilla_slot`]): every retail template numbers its boxes
+//!   `1026..=1041`, so a custom region can never claim one of those either.
+//!
+//! [`is_reserved_slot`] is the single predicate over both ranges. A `preferredSlot` is a suggestion
+//! that is honoured only when it is free and outside both ranges; otherwise the loader remaps it and
+//! reports the typed reason. A stored slot that turned out to be a retail position (a sidecar written
+//! before this rule, e.g. `superflat,9`) is migrated to the lowest free position on the next run and
+//! reported as [`Reassignment::VanillaStoredSlot`], so a declaration can never keep displacing a
+//! retail region.
+//!
+//! A declaration never carries a decided slot. The loader allocates one slot per declared region and
 //! [`RegionSlotMap`] is the persistent sidecar for it: [`RegionSlotMap::to_text`] writes
 //! `region,slot` lines ordered by region id and [`RegionSlotMap::parse_text`] restores them,
 //! rejecting a file it cannot trust whole. Allocation is pure — no clock, randomness, or I/O — so
@@ -15,7 +29,7 @@
 //!
 //! The multi-region rules (sorting, duplicate detection, all-or-nothing batches and per-region
 //! outcomes) live in [`super::region_slot_assignment`]; this module owns the single-region decision,
-//! the reserved range and the text form.
+//! the reserved ranges and the text form.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,6 +54,32 @@ pub const VANILLA_SLOT_COUNT: u32 = VANILLA_SLOT_LAST - VANILLA_SLOT_FIRST + 1;
 /// template starts at `1026`, and Gallia's 16 boxes end at `1041`.
 pub const fn is_vanilla_slot(slot: u32) -> bool {
     slot >= VANILLA_SLOT_FIRST && slot <= VANILLA_SLOT_LAST
+}
+
+/// Number of region-list positions the retail `10.3.6.0` catalogue occupies.
+///
+/// `region_bootstrap::catalog` enumerates 15 installed retail region templates, and the recorded
+/// live catalogue lists 14 ACTIVE templates with `priorityOrder` `1..=14` plus the tutorial entry.
+/// The retail catalogue therefore owns positions `0..`[`VANILLA_REGION_SLOT_COUNT`], and a custom
+/// region is only guaranteed a free position at `15` or above.
+pub const VANILLA_REGION_SLOT_COUNT: u32 = 15;
+
+/// Whether `slot` is a region-list position owned by the retail region catalogue.
+///
+/// This is the range a `preferredSlot` most often hits by mistake: `preferredSlot: 9` names a
+/// retail region's list position, not a free one. Honouring it would put the mod's region where an
+/// installed retail region already is, which is exactly what `MiamiCenter/Simoder#75` reported.
+pub const fn is_vanilla_region_slot(slot: u32) -> bool {
+    slot < VANILLA_REGION_SLOT_COUNT
+}
+
+/// Whether `slot` is unavailable to a declared region: a retail region-list position or a retail
+/// city box slot.
+///
+/// This is the single reserved-slot predicate allocation, preference validation and stored-slot
+/// migration all consult, so the two retail ranges cannot drift apart.
+pub const fn is_reserved_slot(slot: u32) -> bool {
+    is_vanilla_region_slot(slot) || is_vanilla_slot(slot)
 }
 
 /// How the loader decided one region's slot.
@@ -68,6 +108,20 @@ pub enum Reassignment {
         /// The rejected suggestion.
         preferred: u32,
     },
+    /// The suggestion named a region-list position owned by the retail region catalogue.
+    ReservedVanillaRegionSlot {
+        /// The rejected suggestion.
+        preferred: u32,
+    },
+    /// The region's stored slot is a retail position, so it is migrated to a free one.
+    ///
+    /// A sidecar written before [`is_reserved_slot`] existed can hold such a slot (for example
+    /// `superflat,9`). Keeping it would let the declaration keep displacing a retail region, so the
+    /// loader migrates the assignment once and persists the new value.
+    VanillaStoredSlot {
+        /// The stored slot that was replaced.
+        stored: u32,
+    },
 }
 
 impl std::fmt::Display for Reassignment {
@@ -79,6 +133,18 @@ impl std::fmt::Display for Reassignment {
             }
             Self::SlotTaken { preferred } => {
                 write!(formatter, "slot {preferred} is already held by another region")
+            }
+            Self::ReservedVanillaRegionSlot { preferred } => {
+                write!(
+                    formatter,
+                    "slot {preferred} is a region-list position owned by a retail region"
+                )
+            }
+            Self::VanillaStoredSlot { stored } => {
+                write!(
+                    formatter,
+                    "stored slot {stored} is a region-list position owned by a retail region"
+                )
             }
         }
     }
@@ -180,16 +246,21 @@ impl RegionSlotMap {
 
     /// Assign one slot to `region_id`, honouring `preferred` only when it is usable.
     ///
-    /// A region that already holds a slot keeps it and reports [`SlotOutcome::Existing`], so a
-    /// reload is stable no matter what the declaration now prefers. Otherwise:
+    /// A region that already holds a **free** slot keeps it and reports [`SlotOutcome::Existing`],
+    /// so a reload is stable no matter what the declaration now prefers. A stored slot that lies in
+    /// a retail range is migrated once and reported as
+    /// [`Reassignment::VanillaStoredSlot`]. Otherwise:
     ///
-    /// 1. a preference that is free and outside [`is_vanilla_slot`] is granted
+    /// 1. a preference that is free and outside [`is_reserved_slot`] is granted
     ///    ([`SlotOutcome::Preferred`]);
-    /// 2. a preference naming a retail slot is remapped to the lowest free slot and reported as
-    ///    [`Reassignment::ReservedVanillaSlot`] — a typo must not make a region unusable;
-    /// 3. a preference held by another region is remapped and reported as
+    /// 2. a preference naming a retail city box slot is remapped to the lowest free slot and
+    ///    reported as [`Reassignment::ReservedVanillaSlot`] — a typo must not make a region
+    ///    unusable;
+    /// 3. a preference naming a retail region-list position is remapped and reported as
+    ///    [`Reassignment::ReservedVanillaRegionSlot`];
+    /// 4. a preference held by another region is remapped and reported as
     ///    [`Reassignment::SlotTaken`];
-    /// 4. no preference allocates the lowest free slot ([`Reassignment::NoPreference`]).
+    /// 5. no preference allocates the lowest free slot ([`Reassignment::NoPreference`]).
     ///
     /// # Errors
     ///
@@ -201,12 +272,24 @@ impl RegionSlotMap {
         preferred: Option<u32>,
     ) -> Result<(u32, SlotOutcome), RegionSlotError> {
         check_region_id(region_id)?;
-        if let Some(slot) = self.assigned(region_id) {
-            return Ok((slot, SlotOutcome::Existing));
+        if let Some(stored) = self.assigned(region_id) {
+            if !is_reserved_slot(stored) {
+                return Ok((stored, SlotOutcome::Existing));
+            }
+            self.release(region_id);
+            let slot = self.lowest_free()?;
+            self.commit(region_id, slot);
+            return Ok((
+                slot,
+                SlotOutcome::Reassigned(Reassignment::VanillaStoredSlot { stored }),
+            ));
         }
         let outcome = match preferred {
             Some(preferred) if is_vanilla_slot(preferred) => {
                 Reassignment::ReservedVanillaSlot { preferred }
+            }
+            Some(preferred) if is_vanilla_region_slot(preferred) => {
+                Reassignment::ReservedVanillaRegionSlot { preferred }
             }
             Some(preferred) if self.taken.contains(&preferred) => {
                 Reassignment::SlotTaken { preferred }
@@ -246,11 +329,14 @@ impl RegionSlotMap {
         text
     }
 
-    /// Read back a file written by [`Self::to_text`], reserving the retail city slots.
+    /// Read back a file written by [`Self::to_text`], rejecting a retail city box slot.
     ///
     /// Blank lines are ignored. A malformed line, an unrepresentable region id, a repeated region, a
     /// repeated slot or a slot owned by a retail city rejects the whole file: a partially trusted
-    /// slot map would let two regions share a slot on the next run.
+    /// slot map would let two regions share a slot on the next run. A retail **region-list** slot is
+    /// accepted instead of rejected, because a sidecar written before [`is_reserved_slot`] existed
+    /// can contain one; the next [`Self::assign`] for that region migrates it
+    /// ([`Reassignment::VanillaStoredSlot`]) and the loader persists the migrated map.
     ///
     /// # Errors
     ///
@@ -301,7 +387,7 @@ impl RegionSlotMap {
     fn lowest_free(&self) -> Result<u32, RegionSlotError> {
         let mut candidate = 0_u32;
         loop {
-            if !self.taken.contains(&candidate) && !is_vanilla_slot(candidate) {
+            if !self.taken.contains(&candidate) && !is_reserved_slot(candidate) {
                 return Ok(candidate);
             }
             let Some(next) = candidate.checked_add(1) else {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use simoder_core::DiagnosticLogPipeline;
 use simoder_d3d9::region_engine::{
     EnrolledModDirectory, Reassignment, RegionDeclarationReport, RegionEnvironmentRegistry,
-    SlotOutcome, load_and_apply_region_declarations,
+    SlotOutcome, VANILLA_REGION_SLOT_COUNT, load_and_apply_region_declarations,
 };
 use simoder_formats::config::DeveloperConsoleConfig;
 
@@ -70,7 +70,7 @@ fn a_valid_declaration_is_applied_and_the_sidecar_written() {
     let root = tempfile::tempdir().expect("temporary workspace");
     let state_dir = root.path().join("simoder");
     let directory = mod_directory(root.path(), "mod.alpha");
-    declare(&directory, &document("superflat", Some(7), 4096));
+    declare(&directory, &document("superflat", Some(15), 4096));
 
     let registry = RegionEnvironmentRegistry::new();
     let logs = DiagnosticLogPipeline::new();
@@ -81,14 +81,14 @@ fn a_valid_declaration_is_applied_and_the_sidecar_written() {
     let applied = &report.applied()[0];
     assert_eq!(applied.mod_id, "mod.alpha");
     assert_eq!(applied.region.region_id(), "superflat");
-    assert_eq!(applied.region.slot(), 7, "a free preference is granted");
+    assert_eq!(applied.region.slot(), 15, "a free region-list position is granted");
     assert_eq!(applied.outcome, SlotOutcome::Preferred);
     assert_eq!(applied.region.cities().len(), 1);
     assert!(report.slot_map_written());
     assert!(!report.slot_map_unreadable());
     assert_eq!(report.rejected_declarations(), 0);
 
-    assert_eq!(sidecar(&state_dir).as_deref(), Some("superflat,7\n"));
+    assert_eq!(sidecar(&state_dir).as_deref(), Some("superflat,15\n"));
     assert_eq!(
         registry.get_profile(4096).map(|profile| profile.side_meters()),
         Some(4096),
@@ -100,7 +100,7 @@ fn a_valid_declaration_is_applied_and_the_sidecar_written() {
     assert!(
         lines.iter().any(|line| line.contains("[MOD] [mod.alpha] [INFO]")
             && line.contains("applied region 'superflat'")
-            && line.contains("slot 7")
+            && line.contains("slot 15")
             && line.contains("1 cities")),
         "one Info names the mod, region, slot and city count: {lines:?}"
     );
@@ -111,21 +111,21 @@ fn a_second_startup_reuses_the_same_slot_without_touching_the_sidecar() {
     let root = tempfile::tempdir().expect("temporary workspace");
     let state_dir = root.path().join("simoder");
     let directory = mod_directory(root.path(), "mod.alpha");
-    declare(&directory, &document("superflat", Some(7), 4096));
+    declare(&directory, &document("superflat", Some(15), 4096));
     let mods = [EnrolledModDirectory::new("mod.alpha", &directory)];
 
     let first_registry = RegionEnvironmentRegistry::new();
     let first_logs = DiagnosticLogPipeline::new();
     let first = run(&mods, &state_dir, &first_registry, &first_logs);
     assert!(first.slot_map_written());
-    assert_eq!(sidecar(&state_dir).as_deref(), Some("superflat,7\n"));
+    assert_eq!(sidecar(&state_dir).as_deref(), Some("superflat,15\n"));
 
     let second_registry = RegionEnvironmentRegistry::new();
     let second_logs = DiagnosticLogPipeline::new();
     let second = run(&mods, &state_dir, &second_registry, &second_logs);
 
     assert_eq!(second.applied().len(), 1);
-    assert_eq!(second.applied()[0].region.slot(), 7);
+    assert_eq!(second.applied()[0].region.slot(), 15);
     assert_eq!(
         second.applied()[0].outcome,
         SlotOutcome::Existing,
@@ -135,7 +135,7 @@ fn a_second_startup_reuses_the_same_slot_without_touching_the_sidecar() {
         !second.slot_map_written(),
         "a stored slot is reused, so the map is not rewritten"
     );
-    assert_eq!(sidecar(&state_dir).as_deref(), Some("superflat,7\n"));
+    assert_eq!(sidecar(&state_dir).as_deref(), Some("superflat,15\n"));
     assert_eq!(
         second_registry
             .get_profile(4096)
@@ -150,8 +150,8 @@ fn two_mods_with_the_same_preferred_slot_diverge_and_both_apply() {
     let state_dir = root.path().join("simoder");
     let beta = mod_directory(root.path(), "mod.beta");
     let alpha = mod_directory(root.path(), "mod.alpha");
-    declare(&beta, &document("beta", Some(5), 8192));
-    declare(&alpha, &document("alpha", Some(5), 4096));
+    declare(&beta, &document("beta", Some(15), 8192));
+    declare(&alpha, &document("alpha", Some(15), 4096));
 
     let registry = RegionEnvironmentRegistry::new();
     let logs = DiagnosticLogPipeline::new();
@@ -179,23 +179,23 @@ fn two_mods_with_the_same_preferred_slot_diverge_and_both_apply() {
     };
     assert_eq!(
         by_region("alpha"),
-        ("mod.alpha".to_string(), 5, SlotOutcome::Preferred)
+        ("mod.alpha".to_string(), 15, SlotOutcome::Preferred)
     );
     assert_eq!(
         by_region("beta"),
         (
             "mod.beta".to_string(),
-            0,
-            SlotOutcome::Reassigned(Reassignment::SlotTaken { preferred: 5 })
+            16,
+            SlotOutcome::Reassigned(Reassignment::SlotTaken { preferred: 15 })
         )
     );
-    assert_eq!(sidecar(&state_dir).as_deref(), Some("alpha,5\nbeta,0\n"));
+    assert_eq!(sidecar(&state_dir).as_deref(), Some("alpha,15\nbeta,16\n"));
 
     let lines = log_lines(&logs);
     assert!(
         lines.iter().any(|line| line.contains("[MOD] [mod.beta] [INFO]")
             && line.contains("instead of the suggested one")
-            && line.contains("slot 5 is already held")),
+            && line.contains("slot 15 is already held")),
         "the reassigned slot is reported with its reason: {lines:?}"
     );
     assert!(registry.get_profile(4096).is_some(), "alpha's city is live");
@@ -229,7 +229,7 @@ fn a_malformed_declaration_is_reported_and_does_not_block_the_other_mod() {
         Some(4096),
         "the healthy mod still applies"
     );
-    assert_eq!(sidecar(&state_dir).as_deref(), Some("beta,0\n"));
+    assert_eq!(sidecar(&state_dir).as_deref(), Some("beta,15\n"));
 
     let lines = log_lines(&logs);
     assert!(
@@ -293,7 +293,7 @@ fn a_region_id_the_sidecar_cannot_store_is_skipped_without_blocking_others() {
 
     assert_eq!(report.rejected_declarations(), 1);
     assert_eq!(report.applied().len(), 1);
-    assert_eq!(sidecar(&state_dir).as_deref(), Some("beta,0\n"));
+    assert_eq!(sidecar(&state_dir).as_deref(), Some("beta,15\n"));
     let lines = log_lines(&logs);
     assert!(
         lines.iter().any(|line| line.contains("[MOD] [mod.alpha] [WARN]")
@@ -321,4 +321,110 @@ fn a_mod_without_a_declaration_is_not_an_error_and_writes_nothing() {
             && line.contains("ships no region.toon")),
         "{lines:?}"
     );
+}
+
+#[test]
+fn a_preference_owned_by_a_retail_region_is_remapped_logged_and_persisted() {
+    let root = tempfile::tempdir().expect("temporary workspace");
+    let state_dir = root.path().join("simoder");
+    let directory = mod_directory(root.path(), "mod.alpha");
+    // `preferredSlot: 9` names a retail region-list position (`MiamiCenter/Simoder#75`).
+    declare(&directory, &document("superflat", Some(9), 4096));
+
+    let registry = RegionEnvironmentRegistry::new();
+    let logs = DiagnosticLogPipeline::new();
+    let mods = [EnrolledModDirectory::new("mod.alpha", &directory)];
+    let report = run(&mods, &state_dir, &registry, &logs);
+
+    assert_eq!(report.applied().len(), 1);
+    let applied = &report.applied()[0];
+    assert_eq!(applied.region.slot(), VANILLA_REGION_SLOT_COUNT);
+    assert_eq!(
+        applied.outcome,
+        SlotOutcome::Reassigned(Reassignment::ReservedVanillaRegionSlot { preferred: 9 })
+    );
+    assert_eq!(
+        sidecar(&state_dir).as_deref(),
+        Some(format!("superflat,{VANILLA_REGION_SLOT_COUNT}\n").as_str()),
+        "the remapped assignment is persisted"
+    );
+
+    let lines = log_lines(&logs);
+    assert!(
+        lines.iter().any(|line| line.contains("[MOD] [mod.alpha] [INFO]")
+            && line.contains("assigned slot 15")
+            && line.contains("retail region")),
+        "one Info names the mod, the given slot and the reason: {lines:?}"
+    );
+}
+
+#[test]
+fn a_stored_retail_slot_is_migrated_logged_and_persisted() {
+    let root = tempfile::tempdir().expect("temporary workspace");
+    let state_dir = root.path().join("simoder");
+    fs::create_dir_all(&state_dir).expect("state directory is creatable");
+    // A sidecar written before the reserved region-list range existed (`MiamiCenter/Simoder#75`).
+    fs::write(state_dir.join(SIDECAR), "superflat,9\n").expect("fixture sidecar is writable");
+    let directory = mod_directory(root.path(), "mod.alpha");
+    declare(&directory, &document("superflat", Some(9), 4096));
+
+    let registry = RegionEnvironmentRegistry::new();
+    let logs = DiagnosticLogPipeline::new();
+    let mods = [EnrolledModDirectory::new("mod.alpha", &directory)];
+    let report = run(&mods, &state_dir, &registry, &logs);
+
+    assert_eq!(report.applied().len(), 1);
+    assert_eq!(report.applied()[0].region.slot(), VANILLA_REGION_SLOT_COUNT);
+    assert!(report.slot_map_written(), "the migrated slot is persisted");
+    assert_eq!(
+        sidecar(&state_dir).as_deref(),
+        Some(format!("superflat,{VANILLA_REGION_SLOT_COUNT}\n").as_str())
+    );
+
+    let lines = log_lines(&logs);
+    assert!(
+        lines.iter().any(|line| line.contains("[MOD] [mod.alpha] [WARN]")
+            && line.contains("stored on slot 9")
+            && line.contains("retail region")),
+        "one Warning names the stored slot and the retail owner: {lines:?}"
+    );
+}
+
+#[test]
+fn two_size_mods_sharing_a_city_environment_are_rejected_with_an_actionable_diagnostic() {
+    let root = tempfile::tempdir().expect("temporary workspace");
+    let state_dir = root.path().join("simoder");
+    let eight = mod_directory(root.path(), "simoder.superflat-region");
+    let four = mod_directory(root.path(), "simoder.superflat-region-4km");
+    // The installed SuperFlat packages all bake the same city environment E11F2425.
+    declare(&eight, &document("superflat", Some(9), 3_776_914_469));
+    declare(&four, &document("superflat-4km", Some(10), 3_776_914_469));
+
+    let registry = RegionEnvironmentRegistry::new();
+    let logs = DiagnosticLogPipeline::new();
+    let mods = [
+        EnrolledModDirectory::new("simoder.superflat-region", &eight),
+        EnrolledModDirectory::new("simoder.superflat-region-4km", &four),
+    ];
+    let report = run(&mods, &state_dir, &registry, &logs);
+
+    assert_eq!(report.applied().len(), 1, "only the first enabled mod applies");
+    assert_eq!(report.skipped_colliding_environments(), 1);
+    assert_eq!(report.applied()[0].mod_id, "simoder.superflat-region");
+    assert!(
+        registry.get_profile(3_776_914_469).is_some(),
+        "the first mod owns the environment"
+    );
+
+    let lines = log_lines(&logs);
+    let line = lines
+        .iter()
+        .find(|line| line.contains("[MOD] [simoder.superflat-region-4km] [WARN]"))
+        .expect("the colliding mod is reported");
+    assert!(line.contains("3776914469"), "decimal id: {line}");
+    assert!(line.contains("0xE11F2425"), "hex id: {line}");
+    assert!(line.contains("already driven by region 'superflat'"), "{line}");
+    assert!(line.contains("mod 'simoder.superflat-region'"), "{line}");
+    assert!(line.contains("Disable all but one"), "{line}");
+    assert!(line.contains("distinct city environment id"), "{line}");
 }

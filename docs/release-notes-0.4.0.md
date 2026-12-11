@@ -14,8 +14,18 @@ separate, explicit step.
   so an impossible profile is rejected when the file is read rather than when the city loads.
 - The loader assigns every declared region a **persistent slot** and keeps it in
   `simoder/region_slots.toon`. A declaration may suggest a slot; it cannot force one. A suggested
-  slot that is taken, or that belongs to the retail range (`1026..=1041`), is remapped with the
-  reason logged. Re-running the game reuses the stored slot without rewriting the file.
+  slot that is taken, that belongs to the retail region-list positions (`0..=14`), or that belongs
+  to the retail city box slots (`1026..=1041`), is remapped with the reason logged; a slot stored
+  before the region-list range existed (for example `superflat,9`) is migrated to a free slot and
+  the sidecar is rewritten. Re-running the game then reuses the stored slot without rewriting the
+  file.
+- Two region mods can only coexist if their packages bake **distinct city environments**. The
+  environment is a property of the region package, not of the declaration, and the engine keys one
+  dimension profile per environment; a second enabled mod that declares an environment already in
+  use is rejected with an actionable warning (owner, environment, and the two resolutions) instead
+  of a partial load. The installed SuperFlat `4 km`/`8 km`/`32 km` packages all bake `E11F2425`,
+  so only one of them can be active at a time until they are rebuilt with distinct environments and
+  region-template identities.
 - A broken declaration is reported against the mod that owns it and does not stop other mods. A
   corrupt slot file is reported and **nothing is applied** — the file is left untouched instead of
   being overwritten with a partial state.
