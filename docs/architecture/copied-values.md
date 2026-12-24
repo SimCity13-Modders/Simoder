@@ -105,7 +105,8 @@ effects and cannot be used as proof of that later gate.
 The U3b `simoder-copied-value-tests` harness named in the original design is not a
 target in this Rust workspace; no automated test in `crates/**` currently covers the
 C++ codec below. The live cross-VM transport's coverage is
-`crates/simoder-scripting/tests/{cross_vm_hooks,cross_mod_collab}.rs`.
+`crates/simoder-scripting/tests/cross_mod_collab.rs` (the unwired `cross_vm_hooks.rs` test was
+removed with `CrossVmHookHub` by [ADR-0012](decisions/0012-host-built-mod-api-surface.md)).
 
 No claim of gameplay, Lua scheduling, permission enforcement or crash handling
 follows from these native codec tests. Those remain separate accepted units.

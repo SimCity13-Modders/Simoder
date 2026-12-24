@@ -31,7 +31,10 @@ struct LuauCrossProxy {
 impl UserData for LuauCrossProxy {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: mlua::LuaString| {
-            let host = this.bridge.cross_mod_host().map_err(mlua::Error::external)?;
+            let host = this
+                .bridge
+                .cross_mod_host()
+                .map_err(mlua::Error::external)?;
             let val = host
                 .proxy_get(&this.handle, &key.to_str()?)
                 .map_err(mlua::Error::external)?;
@@ -40,7 +43,10 @@ impl UserData for LuauCrossProxy {
         methods.add_meta_method(
             MetaMethod::NewIndex,
             |lua, this, (key, value): (mlua::LuaString, Value)| {
-                let host = this.bridge.cross_mod_host().map_err(mlua::Error::external)?;
+                let host = this
+                    .bridge
+                    .cross_mod_host()
+                    .map_err(mlua::Error::external)?;
                 let hook_val = lua_to_hook_value(lua, value)?;
                 host.proxy_set(&this.handle, &key.to_str()?, hook_val)
                     .map_err(mlua::Error::external)
@@ -55,9 +61,11 @@ pub(super) fn install_cross_mod_apis(
     bridge: &Arc<HostBridge>,
 ) -> Result<(), ScriptError> {
     let ev_tbl = lua.create_table().map_luau(None)?;
-    lua.set_named_registry_value(REG_EVENT_HANDLERS, ev_tbl).map_luau(None)?;
+    lua.set_named_registry_value(REG_EVENT_HANDLERS, ev_tbl)
+        .map_luau(None)?;
     let if_tbl = lua.create_table().map_luau(None)?;
-    lua.set_named_registry_value(REG_INTERFACE_HANDLERS, if_tbl).map_luau(None)?;
+    lua.set_named_registry_value(REG_INTERFACE_HANDLERS, if_tbl)
+        .map_luau(None)?;
 
     let events = lua.create_table().map_luau(None)?;
     install_events(lua, &events, bridge)?;
@@ -90,11 +98,7 @@ pub(super) fn install_cross_mod_apis(
     simoder.set("proxy", proxy_fn).map_luau(None)
 }
 
-fn install_events(
-    lua: &Lua,
-    events: &Table,
-    bridge: &Arc<HostBridge>,
-) -> Result<(), ScriptError> {
+fn install_events(lua: &Lua, events: &Table, bridge: &Arc<HostBridge>) -> Result<(), ScriptError> {
     let rb = Arc::clone(bridge);
     events
         .set(
@@ -128,17 +132,22 @@ fn install_events(
     events
         .set(
             "subscribe",
-            lua.create_function(move |lua, (owner_mod_id, name, cb): (String, String, Function)| {
-                let host = sb.cross_mod_host().map_err(mlua::Error::external)?;
-                let key = EventKey::new(owner_mod_id, name).map_err(mlua::Error::external)?;
-                let cb_id = format!("luau_ev_{}", NEXT_LUAU_CB_ID.fetch_add(1, Ordering::Relaxed));
-                let token = host
-                    .subscribe_event(&sb.identity, &key, cb_id.clone())
-                    .map_err(mlua::Error::external)?;
-                let handlers: Table = lua.named_registry_value(REG_EVENT_HANDLERS)?;
-                handlers.set(cb_id, cb)?;
-                Ok(token)
-            })
+            lua.create_function(
+                move |lua, (owner_mod_id, name, cb): (String, String, Function)| {
+                    let host = sb.cross_mod_host().map_err(mlua::Error::external)?;
+                    let key = EventKey::new(owner_mod_id, name).map_err(mlua::Error::external)?;
+                    let cb_id = format!(
+                        "luau_ev_{}",
+                        NEXT_LUAU_CB_ID.fetch_add(1, Ordering::Relaxed)
+                    );
+                    let token = host
+                        .subscribe_event(&sb.identity, &key, cb_id.clone())
+                        .map_err(mlua::Error::external)?;
+                    let handlers: Table = lua.named_registry_value(REG_EVENT_HANDLERS)?;
+                    handlers.set(cb_id, cb)?;
+                    Ok(token)
+                },
+            )
             .map_luau(None)?,
         )
         .map_luau(None)?;
@@ -197,23 +206,25 @@ fn install_interfaces(
     interfaces
         .set(
             "register",
-            lua.create_function(move |lua, (name, version, handlers): (String, u32, Table)| {
-                let host = rb.cross_mod_host().map_err(mlua::Error::external)?;
-                let mut methods = Vec::new();
-                let stored = lua.create_table()?;
-                for pair in handlers.pairs::<String, Value>() {
-                    let (k, v) = pair?;
-                    if matches!(v, Value::Function(_)) {
-                        stored.set(k.as_str(), v)?;
-                        methods.push(k);
+            lua.create_function(
+                move |lua, (name, version, handlers): (String, u32, Table)| {
+                    let host = rb.cross_mod_host().map_err(mlua::Error::external)?;
+                    let mut methods = Vec::new();
+                    let stored = lua.create_table()?;
+                    for pair in handlers.pairs::<String, Value>() {
+                        let (k, v) = pair?;
+                        if matches!(v, Value::Function(_)) {
+                            stored.set(k.as_str(), v)?;
+                            methods.push(k);
+                        }
                     }
-                }
-                host.register_interface(&rb.identity, &name, version, methods)
-                    .map_err(mlua::Error::external)?;
-                let reg: Table = lua.named_registry_value(REG_INTERFACE_HANDLERS)?;
-                reg.set(name, stored)?;
-                Ok(())
-            })
+                    host.register_interface(&rb.identity, &name, version, methods)
+                        .map_err(mlua::Error::external)?;
+                    let reg: Table = lua.named_registry_value(REG_INTERFACE_HANDLERS)?;
+                    reg.set(name, stored)?;
+                    Ok(())
+                },
+            )
             .map_luau(None)?,
         )
         .map_luau(None)?;
@@ -222,10 +233,14 @@ fn install_interfaces(
     interfaces
         .set(
             "has",
-            lua.create_function(move |_, (target_mod_id, name, min_version): (String, String, Option<u32>)| {
-                let host = hb.cross_mod_host().map_err(mlua::Error::external)?;
-                Ok(host.resolve_interface(&target_mod_id, &name, min_version).is_ok())
-            })
+            lua.create_function(
+                move |_, (target_mod_id, name, min_version): (String, String, Option<u32>)| {
+                    let host = hb.cross_mod_host().map_err(mlua::Error::external)?;
+                    Ok(host
+                        .resolve_interface(&target_mod_id, &name, min_version)
+                        .is_ok())
+                },
+            )
             .map_luau(None)?,
         )
         .map_luau(None)?;
@@ -234,37 +249,41 @@ fn install_interfaces(
     interfaces
         .set(
             "get",
-            lua.create_function(move |lua, (target_mod_id, name, min_version): (String, String, Option<u32>)| {
-                let host = gb.cross_mod_host().map_err(mlua::Error::external)?;
-                let desc = host
-                    .resolve_interface(&target_mod_id, &name, min_version)
-                    .map_err(mlua::Error::external)?;
-                let iface = lua.create_table()?;
-                iface.set("__version", desc.version)?;
-                iface.set("__owner", desc.owner.mod_id.clone())?;
-                for method in desc.methods {
-                    let cb_host = Arc::clone(&host);
-                    let cb_caller = gb.identity.clone();
-                    let cb_target = target_mod_id.clone();
-                    let cb_name = name.clone();
-                    let cb_gen = desc.owner.generation.get();
-                    let cb_method = method.clone();
-                    let cb_bridge = Arc::clone(&gb);
-                    let func = lua.create_function(move |lua, args: MultiValue| {
-                        let mut hook_args = Vec::with_capacity(args.len());
-                        for arg in args {
-                            hook_args.push(lua_to_hook_value(lua, arg)?);
-                        }
-                        let ret = cb_host
-                            .call_interface(&cb_caller, &cb_target, &cb_name, cb_gen, &cb_method, hook_args)
-                            .map_err(mlua::Error::external)?;
-                        hook_to_lua_value(lua, ret, &cb_bridge)
-                    })?;
-                    iface.set(method, func)?;
-                }
-                iface.set_readonly(true);
-                Ok(iface)
-            })
+            lua.create_function(
+                move |lua, (target_mod_id, name, min_version): (String, String, Option<u32>)| {
+                    let host = gb.cross_mod_host().map_err(mlua::Error::external)?;
+                    let desc = host
+                        .resolve_interface(&target_mod_id, &name, min_version)
+                        .map_err(mlua::Error::external)?;
+                    let iface = lua.create_table()?;
+                    iface.set("__version", desc.version)?;
+                    iface.set("__owner", desc.owner.mod_id.clone())?;
+                    for method in desc.methods {
+                        let cb_host = Arc::clone(&host);
+                        let cb_caller = gb.identity.clone();
+                        let cb_target = target_mod_id.clone();
+                        let cb_name = name.clone();
+                        let cb_gen = desc.owner.generation.get();
+                        let cb_method = method.clone();
+                        let cb_bridge = Arc::clone(&gb);
+                        let func = lua.create_function(move |lua, args: MultiValue| {
+                            let mut hook_args = Vec::with_capacity(args.len());
+                            for arg in args {
+                                hook_args.push(lua_to_hook_value(lua, arg)?);
+                            }
+                            let ret = cb_host
+                                .call_interface(
+                                    &cb_caller, &cb_target, &cb_name, cb_gen, &cb_method, hook_args,
+                                )
+                                .map_err(mlua::Error::external)?;
+                            hook_to_lua_value(lua, ret, &cb_bridge)
+                        })?;
+                        iface.set(method, func)?;
+                    }
+                    iface.set_readonly(true);
+                    Ok(iface)
+                },
+            )
             .map_luau(None)?,
         )
         .map_luau(None)

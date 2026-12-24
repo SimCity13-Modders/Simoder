@@ -38,7 +38,7 @@ pub enum CityStateUnavailableReason {
     Stale,
 }
 
-/// Result returned by `Utils.IsCityLoaded` preserving qualified `false` vs unavailable states (`Simoder-Base#9`).
+/// Result returned by `Utils.IsCityLoaded` preserving qualified `false` vs unavailable states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CityLoadedVerdict {
     /// Qualified boolean city-loaded truth directly observed from authoritative game state.
@@ -142,7 +142,9 @@ impl UiCommand {
     pub fn new(raw: impl Into<String>) -> Result<Self, ScriptError> {
         let raw = raw.into();
         if raw.is_empty() {
-            return Err(ScriptError::InvalidConfig("UI command must not be empty".into()));
+            return Err(ScriptError::InvalidConfig(
+                "UI command must not be empty".into(),
+            ));
         }
         if raw.len() > MAX_UI_COMMAND_BYTES {
             return Err(ScriptError::InvalidConfig(format!(

@@ -16,16 +16,20 @@ use strum::{EnumString, IntoStaticStr, VariantArray};
 
 use crate::types::{ModError, is_valid_mod_id};
 
-const MAX_UI_NODE_DEPTH: usize = 32;
-const MAX_UI_NODES_PER_PATCH: usize = 2048;
-const MAX_UI_COLLECTION_LEN: usize = 256;
-const MAX_UI_OBJECT_KEYS: usize = 64;
-const MAX_UI_KEY_LEN: usize = 64;
-const MAX_UI_TEXT_LEN: usize = 4096;
-const MAX_UI_CLASS_NAME_LEN: usize = 256;
-const MAX_UI_STYLE_ENTRIES: usize = 32;
-const MAX_UI_STYLE_KEY_LEN: usize = 64;
-const MAX_UI_STYLE_VALUE_LEN: usize = 128;
+// Anti-DoS structural bounds for one untrusted UI patch descriptor. These are deliberately
+// generous for legitimate rich components (256 style properties, 64 KiB text, 8k nodes) while
+// still bounding recursion, element counts and bytes so a malicious manifest cannot exhaust
+// memory or stack during validation.
+const MAX_UI_NODE_DEPTH: usize = 64;
+const MAX_UI_NODES_PER_PATCH: usize = 8192;
+const MAX_UI_COLLECTION_LEN: usize = 4096;
+const MAX_UI_OBJECT_KEYS: usize = 256;
+const MAX_UI_KEY_LEN: usize = 128;
+const MAX_UI_TEXT_LEN: usize = 65_536;
+const MAX_UI_CLASS_NAME_LEN: usize = 1024;
+const MAX_UI_STYLE_ENTRIES: usize = 256;
+const MAX_UI_STYLE_KEY_LEN: usize = 128;
+const MAX_UI_STYLE_VALUE_LEN: usize = 1024;
 
 /// Placement operation specifying how a [`UiPatchDescriptor`] composes into a `(view, slot)` container.
 #[derive(
@@ -254,7 +258,11 @@ impl UiPatchRegistry {
             )));
         }
         validate_patch_descriptor(&mut patch)?;
-        if let Some(existing) = self.patches.iter_mut().find(|p| p.patch_id == patch.patch_id) {
+        if let Some(existing) = self
+            .patches
+            .iter_mut()
+            .find(|p| p.patch_id == patch.patch_id)
+        {
             if existing.owner_mod_id != patch.owner_mod_id {
                 return Err(ModError::Lifecycle(format!(
                     "UI patch ID collision '{}': owned by '{}', rejected for '{}'",
@@ -279,7 +287,9 @@ impl UiPatchRegistry {
     ) -> Result<u64, ModError> {
         validate_node_tree(&node)?;
         let Some(existing) = self.patches.iter_mut().find(|p| p.patch_id == patch_id) else {
-            return Err(ModError::Lifecycle(format!("unknown UI patch '{patch_id}'")));
+            return Err(ModError::Lifecycle(format!(
+                "unknown UI patch '{patch_id}'"
+            )));
         };
         if existing.owner_mod_id != owner_mod_id || existing.owner_generation != owner_generation {
             return Err(ModError::Lifecycle(format!(
@@ -437,10 +447,7 @@ fn is_forbidden_dom_key(key: &str) -> bool {
         return true;
     }
     // Block camelCase event handlers (`onClick`, `onChange`, ...) and lowercase DOM event attrs.
-    if key.len() >= 3
-        && key.starts_with("on")
-        && key.as_bytes()[2].is_ascii_uppercase()
-    {
+    if key.len() >= 3 && key.starts_with("on") && key.as_bytes()[2].is_ascii_uppercase() {
         return true;
     }
     matches!(
@@ -521,15 +528,26 @@ pub fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
                 validate_class_name(cls)?;
                 continue;
             }
-            if matches!(key.as_str(), "icon" | "image") && let Some(data) = value.as_str().and_then(|v| v.strip_prefix("data:image/png;base64,")) {
+            if matches!(key.as_str(), "icon" | "image")
+                && let Some(data) = value
+                    .as_str()
+                    .and_then(|v| v.strip_prefix("data:image/png;base64,"))
+            {
                 if data.len() > (1024 * 1024usize).div_ceil(3) * 4
                     || !data.starts_with("iVBORw0KGgo")
-                    || !data.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')) {
-                    return Err(ModError::ManifestValidation("invalid inline PNG image".into()));
+                    || !data.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                    })
+                {
+                    return Err(ModError::ManifestValidation(
+                        "invalid inline PNG image".into(),
+                    ));
                 }
                 *image_bytes += data.len();
                 if *image_bytes > 6 * 1024 * 1024 {
-                    return Err(ModError::ManifestValidation("inline images exceed the UI patch budget".into()));
+                    return Err(ModError::ManifestValidation(
+                        "inline images exceed the UI patch budget".into(),
+                    ));
                 }
                 continue;
             }
@@ -538,7 +556,12 @@ pub fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
         Ok(())
     }
 
-    fn walk_value(value: &Value, depth: usize, objects: &mut usize, image_bytes: &mut usize) -> Result<(), ModError> {
+    fn walk_value(
+        value: &Value,
+        depth: usize,
+        objects: &mut usize,
+        image_bytes: &mut usize,
+    ) -> Result<(), ModError> {
         if depth > MAX_UI_NODE_DEPTH {
             return Err(ModError::ManifestValidation(format!(
                 "UI node tree exceeds max depth {MAX_UI_NODE_DEPTH}"

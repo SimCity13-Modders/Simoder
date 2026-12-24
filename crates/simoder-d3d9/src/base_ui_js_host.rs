@@ -43,18 +43,17 @@ impl BaseUiQuickJsHost {
         let catalog = load_base_localization(base_dir, "en-us")?;
         let catalog_arc = Arc::new(Mutex::new(catalog));
 
-        let runtime = Runtime::new()
-            .map_err(|e| format!("failed creating QuickJS UI runtime: {e}"))?;
+        let runtime =
+            Runtime::new().map_err(|e| format!("failed creating QuickJS UI runtime: {e}"))?;
         let context = Context::full(&runtime)
             .map_err(|e| format!("failed creating QuickJS UI context: {e}"))?;
 
-        context
-            .with(|ctx| -> Result<(), String> {
-                install_i18n_binding(&ctx, Arc::clone(&catalog_arc))?;
-                ctx.eval::<Value, _>(bundle_code.as_str())
-                    .map_err(|e| format!("failed evaluating mods-ui.bundle.js: {e}"))?;
-                Ok(())
-            })?;
+        context.with(|ctx| -> Result<(), String> {
+            install_i18n_binding(&ctx, Arc::clone(&catalog_arc))?;
+            ctx.eval::<Value, _>(bundle_code.as_str())
+                .map_err(|e| format!("failed evaluating mods-ui.bundle.js: {e}"))?;
+            Ok(())
+        })?;
 
         // Set memory limit outside `context.with` to avoid re-entrant `Runtime` lock under `parallel`.
         runtime.set_memory_limit(BASE_JS_UI_MEMORY_LIMIT);
@@ -129,8 +128,8 @@ fn load_base_localization(
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+            let bytes =
+                fs::read(&path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
             files_owned.push((stem.to_string(), format!("locs/{stem}.toon"), bytes));
         }
     }

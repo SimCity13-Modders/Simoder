@@ -8,8 +8,14 @@ fn the_reserved_predicate_covers_the_observed_retail_ranges() {
     for slot in VANILLA_SLOT_FIRST..=VANILLA_SLOT_LAST {
         assert!(is_vanilla_slot(slot), "retail city box {slot} is reserved");
     }
-    assert!(!is_vanilla_slot(VANILLA_SLOT_FIRST - 1), "1025 is not a city box");
-    assert!(!is_vanilla_slot(VANILLA_SLOT_LAST + 1), "1042 is not a city box");
+    assert!(
+        !is_vanilla_slot(VANILLA_SLOT_FIRST - 1),
+        "1025 is not a city box"
+    );
+    assert!(
+        !is_vanilla_slot(VANILLA_SLOT_LAST + 1),
+        "1042 is not a city box"
+    );
     assert!(!is_vanilla_slot(0));
 
     assert_eq!(VANILLA_REGION_SLOT_COUNT, 15);
@@ -25,7 +31,10 @@ fn the_reserved_predicate_covers_the_observed_retail_ranges() {
         !is_reserved_slot(VANILLA_REGION_SLOT_COUNT),
         "slot 15 is the first free region-list position"
     );
-    assert!(is_reserved_slot(VANILLA_SLOT_FIRST), "city boxes stay reserved too");
+    assert!(
+        is_reserved_slot(VANILLA_SLOT_FIRST),
+        "city boxes stay reserved too"
+    );
 }
 
 #[test]
@@ -90,7 +99,10 @@ fn a_reserved_city_box_preference_is_remapped_and_reported() {
 fn a_taken_preference_is_a_suggestion_only() {
     let mut map = RegionSlotMap::new();
     let free = VANILLA_REGION_SLOT_COUNT;
-    assert_eq!(map.assign("first", Some(free)), Ok((free, SlotOutcome::Preferred)));
+    assert_eq!(
+        map.assign("first", Some(free)),
+        Ok((free, SlotOutcome::Preferred))
+    );
     assert_eq!(
         map.assign("second", Some(free)),
         Ok((
@@ -116,7 +128,10 @@ fn re_assigning_a_region_is_idempotent_and_ignores_a_new_preference() {
         map.assign("superflat", None),
         Ok((free, SlotOutcome::Reassigned(Reassignment::NoPreference)))
     );
-    assert_eq!(map.assign("superflat", Some(42)), Ok((free, SlotOutcome::Existing)));
+    assert_eq!(
+        map.assign("superflat", Some(42)),
+        Ok((free, SlotOutcome::Existing))
+    );
     assert_eq!(
         map.assign("superflat", Some(1030)),
         Ok((free, SlotOutcome::Existing))
@@ -126,7 +141,8 @@ fn re_assigning_a_region_is_idempotent_and_ignores_a_new_preference() {
 
 #[test]
 fn a_stored_retail_region_list_slot_is_migrated_once() {
-    let mut map = RegionSlotMap::parse_text("superflat,9\n").expect("a legacy sidecar still parses");
+    let mut map =
+        RegionSlotMap::parse_text("superflat,9\n").expect("a legacy sidecar still parses");
     assert_eq!(
         map.assign("superflat", Some(9)),
         Ok((
@@ -183,7 +199,10 @@ fn allocation_never_hands_out_a_retail_position() {
 fn releasing_a_slot_makes_it_available_again() {
     let mut map = RegionSlotMap::new();
     let free = VANILLA_REGION_SLOT_COUNT;
-    assert_eq!(map.assign("superflat", Some(free)), Ok((free, SlotOutcome::Preferred)));
+    assert_eq!(
+        map.assign("superflat", Some(free)),
+        Ok((free, SlotOutcome::Preferred))
+    );
     assert!(map.release("superflat"));
     assert!(!map.release("superflat"));
     assert_eq!(
@@ -217,7 +236,10 @@ fn ids_the_sidecar_cannot_represent_are_refused() {
     let mut map = RegionSlotMap::new();
     for id in ["", " padded", "trailing ", "two,parts"] {
         assert!(
-            matches!(map.assign(id, None), Err(RegionSlotError::InvalidRegionId { .. })),
+            matches!(
+                map.assign(id, None),
+                Err(RegionSlotError::InvalidRegionId { .. })
+            ),
             "{id:?} must be refused"
         );
     }

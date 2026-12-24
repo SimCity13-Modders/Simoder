@@ -9,15 +9,9 @@ use std::mem::size_of;
 use std::ptr::write_volatile;
 
 use parking_lot::Mutex;
-#[cfg(any(
-    feature = "game-automation",
-    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
-))]
+#[cfg(windows)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(any(
-    feature = "game-automation",
-    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
-))]
+#[cfg(windows)]
 use windows_sys::Win32::System::Memory::{
     MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, VirtualProtect, VirtualQuery,
@@ -67,10 +61,8 @@ pub(crate) fn patch_pointer_slot(slot_addr: usize, value: usize) -> bool {
 }
 
 /// Outcome of an aligned native dispatch-slot exchange.
-#[cfg(any(
-    feature = "game-automation",
-    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
-))]
+#[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) struct PointerSlotExchange {
     /// Previous pointer, including the actual value if the compare rejected the update.
     pub(crate) previous: usize,
@@ -85,10 +77,9 @@ pub(crate) struct PointerSlotExchange {
 /// The caller must pass a slot in live, committed memory owned by the process and keep all
 /// reachable originals and callbacks alive independently of page-protection restoration.
 /// Other modules must respect the game's normal page protection while this writer runs.
-#[cfg(any(
-    feature = "game-automation",
-    all(target_arch = "x86", any(test, feature = "engine-hook-probe"))
-))]
+// SAFETY: Caller passes a live committed pointer slot owned by the process, keeps reachable originals/callbacks alive, and the function validates alignment and restores page protection under the slot lock.
+#[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) unsafe fn compare_exchange_pointer_slot(
     slot_addr: usize,
     expected: usize,

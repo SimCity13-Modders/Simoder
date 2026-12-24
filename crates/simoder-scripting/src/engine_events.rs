@@ -7,8 +7,8 @@
 //! fail closed in the companion [`crate::engine_catalog`], which binds each [`EngineEventId`] to a
 //! verified resolution profile and payload schema.
 
-use std::sync::Arc;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use slotmap::new_key_type;
@@ -17,8 +17,8 @@ use strum::{EnumString, IntoStaticStr, VariantArray};
 use crate::hooks::rank_in_load_order;
 use crate::types::{ModIdentity, ScriptError};
 mod subscriptions;
-pub use subscriptions::{DeferredEngineDelivery, DeferredEngineEvents};
 use subscriptions::SubscriptionTable;
+pub use subscriptions::{DeferredEngineDelivery, DeferredEngineEvents};
 
 /// Version of the engine-event subscription API surface (`simoder.engineEvents.apiVersion`).
 pub const ENGINE_EVENT_API_VERSION: u32 = 1;
@@ -209,7 +209,11 @@ pub enum EngineEventPayload {
         progress: LoadingProgress,
         /// Remaining work-item count when a source can verify its meaning.
         /// Without a verified total, subscribers render indeterminate progress.
-        #[serde(rename = "remaining-items", skip_serializing_if = "Option::is_none", default)]
+        #[serde(
+            rename = "remaining-items",
+            skip_serializing_if = "Option::is_none",
+            default
+        )]
         remaining_items: Option<u32>,
     },
 }
@@ -322,7 +326,11 @@ impl EngineEventBus {
         load_order: &[String],
     ) -> EngineEventPublishOutcome {
         let event = payload.event_id();
-        let mut ordered: Vec<_> = self.subscribers.listeners(event).map(|(_, entry)| entry).collect();
+        let mut ordered: Vec<_> = self
+            .subscribers
+            .listeners(event)
+            .map(|(_, entry)| entry)
+            .collect();
         ordered.sort_by(|a, b| {
             rank_in_load_order(load_order, &a.owner.mod_id)
                 .cmp(&rank_in_load_order(load_order, &b.owner.mod_id))
@@ -370,11 +378,15 @@ pub fn supported_engine_event(
     name: &str,
     supports: impl FnOnce(EngineEventId) -> bool,
 ) -> Result<EngineEventId, ScriptError> {
-    let id = name.parse().map_err(|_| ScriptError::EventError(format!("unknown engine event '{name}'")))?;
+    let id = name
+        .parse()
+        .map_err(|_| ScriptError::EventError(format!("unknown engine event '{name}'")))?;
     if supports(id) {
         Ok(id)
     } else {
-        Err(ScriptError::EventError(format!("engine event '{name}' is unavailable")))
+        Err(ScriptError::EventError(format!(
+            "engine event '{name}' is unavailable"
+        )))
     }
 }
 
@@ -412,8 +424,10 @@ mod tests {
             serde_json::to_value(progress).unwrap(),
             serde_json::json!({ "event": "loading-progress", "progress": { "kind": "indeterminate" } })
         );
-        let determinate =
-            EngineEventPayload::loading_progress(LoadingProgress::Determinate { completed: 2, total: 5 });
+        let determinate = EngineEventPayload::loading_progress(LoadingProgress::Determinate {
+            completed: 2,
+            total: 5,
+        });
         assert_eq!(
             serde_json::to_value(determinate).unwrap(),
             serde_json::json!({
@@ -445,24 +459,31 @@ mod tests {
 
         let sa = {
             let seen = Arc::clone(&seen);
-            bus.subscribe(a.clone(), EngineEventId::LoadingStage, Arc::new(move |p| {
-                seen.lock().unwrap().push(("a", *p));
-                Ok(())
-            }))
+            bus.subscribe(
+                a.clone(),
+                EngineEventId::LoadingStage,
+                Arc::new(move |p| {
+                    seen.lock().unwrap().push(("a", *p));
+                    Ok(())
+                }),
+            )
             .unwrap()
         };
         let sb = {
             let seen = Arc::clone(&seen);
-            bus.subscribe(b.clone(), EngineEventId::LoadingStage, Arc::new(move |p| {
-                seen.lock().unwrap().push(("b", *p));
-                Ok(())
-            }))
+            bus.subscribe(
+                b.clone(),
+                EngineEventId::LoadingStage,
+                Arc::new(move |p| {
+                    seen.lock().unwrap().push(("b", *p));
+                    Ok(())
+                }),
+            )
             .unwrap()
         };
 
         let payload = EngineEventPayload::loading_stage(LoadingStage::Complete);
-        let outcome =
-            bus.publish(&payload, &["author.b".to_string(), "author.a".to_string()]);
+        let outcome = bus.publish(&payload, &["author.b".to_string(), "author.a".to_string()]);
         assert_eq!(outcome.delivered, 2);
         assert!(outcome.diagnostics.is_empty());
 
@@ -470,7 +491,12 @@ mod tests {
         let observed = seen.lock().unwrap().clone();
         assert_eq!(observed[0].0, "b");
         assert_eq!(observed[1].0, "a");
-        assert!(matches!(observed[0].1, EngineEventPayload::LoadingStage { stage: LoadingStage::Complete }));
+        assert!(matches!(
+            observed[0].1,
+            EngineEventPayload::LoadingStage {
+                stage: LoadingStage::Complete
+            }
+        ));
 
         bus.unsubscribe(&a, sa).unwrap();
         bus.unsubscribe(&b, sb).unwrap();
@@ -501,7 +527,11 @@ mod tests {
         let a = id("author.a", 1);
         let b = id("author.b", 2);
         let sid = bus
-            .subscribe(a.clone(), EngineEventId::LoadingProgress, Arc::new(|_| Ok(())))
+            .subscribe(
+                a.clone(),
+                EngineEventId::LoadingProgress,
+                Arc::new(|_| Ok(())),
+            )
             .unwrap();
         assert!(matches!(
             bus.unsubscribe(&b, sid),

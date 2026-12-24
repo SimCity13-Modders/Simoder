@@ -11,8 +11,8 @@
 //!
 //! # Consumption stage
 //!
-//! The accessor surface below is the deferred-consumer seam mandated by `MiamiCenter/Simoder#32`
-//! item 3: the `Init`/`Shutdown` detours really allocate and release these buffers, while the five
+//! The accessor surface below is the deferred-consumer seam mandated
+//! The `Init`/`Shutdown` detours really allocate and release these buffers, while the five
 //! `cZoningGrid` inner consumers only start reading them once
 //! [`super::ZONING_GRID_INNER_DISPATCH`] becomes `true`. Until then the accessors are exercised by
 //! [`super`]'s integration tests, not by live game code.
@@ -120,7 +120,7 @@ fn footprint_contains(bounds: [f32; 4], point: (f32, f32)) -> bool {
 
 /// The six static 64-bit raster mask tables the retail zoning walkers index by quadrants.
 ///
-/// Recovered from the live image (`MiamiCenter/Simoder#41`): four 9-entry tables and two 17-entry
+/// Recovered from the live image: four 9-entry tables and two 17-entry
 /// shifted tables. `PolyQuery` reads `0xD2BB70` / `0xD2BBC0`; `AddOrUpdateParcel` reads `0xD2BC08`,
 /// `0xD2BC90`, `0xD2BD18`, `0xD2BDA0`. Each lookup feeds the bit-set helper at `0x696C60` inside an
 /// eight-step loop that accumulates a 64-bit quadrant mask.
@@ -161,11 +161,7 @@ impl RasterMasks {
     /// `PointQuery` calls it to build its quadrant masks from `(EDX:EAX) << CL`; a count at or above
     /// 64 yields zero, exactly like the helper's `jae` branch.
     pub const fn allshl(value: u64, count: u32) -> u64 {
-        if count >= 64 {
-            0
-        } else {
-            value << count
-        }
+        if count >= 64 { 0 } else { value << count }
     }
 
     /// `PointQuery`'s query mask for the sub-cell containing the point:
@@ -549,13 +545,7 @@ impl ExternalZoningGrid {
     /// the AABB's cell span — `max(lo - 1, 0) ..= min(hi, grid_side - 1)` — clipped to the grid.
     /// The coordinates saturate exactly like the retail clamp, so an AABB west/north of the origin
     /// folds into cell 0 and one east/south of the last spatial unit folds into the last chunk.
-    pub fn query_rect_indices(
-        &self,
-        min_x: f32,
-        min_z: f32,
-        max_x: f32,
-        max_z: f32,
-    ) -> Vec<usize> {
+    pub fn query_rect_indices(&self, min_x: f32, min_z: f32, max_x: f32, max_z: f32) -> Vec<usize> {
         if self.grid_side == 0
             || !min_x.is_finite()
             || !min_z.is_finite()
@@ -564,8 +554,16 @@ impl ExternalZoningGrid {
         {
             return Vec::new();
         }
-        let (lo_x, hi_x) = if min_x <= max_x { (min_x, max_x) } else { (max_x, min_x) };
-        let (lo_z, hi_z) = if min_z <= max_z { (min_z, max_z) } else { (max_z, min_z) };
+        let (lo_x, hi_x) = if min_x <= max_x {
+            (min_x, max_x)
+        } else {
+            (max_x, min_x)
+        };
+        let (lo_z, hi_z) = if min_z <= max_z {
+            (min_z, max_z)
+        } else {
+            (max_z, min_z)
+        };
         let (Some((cell_x0, cell_z0)), Some((cell_x1, cell_z1))) = (
             self.world_to_query_cell(lo_x, lo_z),
             self.world_to_query_cell(hi_x, hi_z),
@@ -700,9 +698,7 @@ fn sub_cell_index(offset: f32, chunk_width: f32) -> u32 {
     if !offset.is_finite() || !chunk_width.is_finite() || chunk_width <= 0.0 {
         return 0;
     }
-    (offset / (chunk_width / 8.0))
-        .trunc()
-        .clamp(0.0, 8.0) as u32
+    (offset / (chunk_width / 8.0)).trunc().clamp(0.0, 8.0) as u32
 }
 
 /// Thread-safe owner of all active [`ExternalZoningGrid`] buffers keyed by native `cZoningGrid*`.
@@ -749,7 +745,11 @@ impl ZoningGridManager {
     }
 
     /// Borrow an external grid by `grid_ptr`.
-    pub fn with_grid<R>(&self, grid_ptr: usize, f: impl FnOnce(&ExternalZoningGrid) -> R) -> Option<R> {
+    pub fn with_grid<R>(
+        &self,
+        grid_ptr: usize,
+        f: impl FnOnce(&ExternalZoningGrid) -> R,
+    ) -> Option<R> {
         let guard = self.grids.lock();
         guard.get(&grid_ptr).map(f)
     }
@@ -769,24 +769,18 @@ impl ZoningGridManager {
         self.grids.lock().len()
     }
 
-    /// Total element count of every live external grid's off-grid (unplaced) store.
+    /// Dimensions of every live external zoning grid as `(grid_side, chunk_count)` pairs.
     ///
-    /// `zoning-grid-probe` only: the probe summary reports this as `unplaced_now`, the analogue of
-    /// the retail `mUnplacedParcels` element count at `[cZoningGrid + 0x6F4]` (see
-    /// [`super::zoning_grid_probe_sites`]). `None` while no external grid is owned, so a vanilla
-    /// `2048 m` city never reports an unplaced length it does not have.
-    #[cfg(feature = "zoning-grid-probe")]
-    pub fn unplaced_element_count(&self) -> Option<usize> {
-        let guard = self.grids.lock();
-        if guard.is_empty() {
-            return None;
-        }
-        Some(
-            guard
-                .values()
-                .map(|grid| grid.unplaced_slots().len())
-                .sum(),
-        )
+    /// Read-only introspection helper for the MCP `region-runtime` snapshot: each entry is the
+    /// per-axis chunk count (`grid_side`) and the total allocated chunk slots (`chunk_count`) of
+    /// one live [`ExternalZoningGrid`]. Empty when no external grid is owned (a vanilla `2048 m`
+    /// city keeps the retail inline array).
+    pub fn active_grid_dimensions(&self) -> Vec<(u32, usize)> {
+        self.grids
+            .lock()
+            .values()
+            .map(|grid| (grid.grid_side(), grid.chunk_count()))
+            .collect()
     }
 }
 
@@ -956,7 +950,10 @@ mod raster_tests {
         // A freed slot no longer matches and its captured id is cleared.
         grid.slot_store_mut(0).unwrap().free(slot);
         assert_eq!(grid.slot_store(0).unwrap().element_id(slot), None);
-        assert_eq!(grid.point_query(-1024.0 + 10.0, -1024.0 + 10.0, &mut out, 8), 0);
+        assert_eq!(
+            grid.point_query(-1024.0 + 10.0, -1024.0 + 10.0, &mut out, 8),
+            0
+        );
         // A point beyond the grid saturates to the last spatial cell, where the sub-cell offset is
         // clamped to 8 and the retail mask is zero, so nothing is collected.
         assert_eq!(grid.point_query(1_000_000.0, 1_000_000.0, &mut out, 8), 0);
@@ -1115,7 +1112,10 @@ mod raster_tests {
         assert_eq!(grid.point_query(inside, inside, &mut out, 8), 1);
         assert_eq!(out, vec![0xE1]);
         // A point west of the origin reaches chunk 0 and finds the clamped parcel.
-        assert_eq!(grid.point_query(-1024.0 - 100.0, -1024.0 - 100.0, &mut out, 8), 1);
+        assert_eq!(
+            grid.point_query(-1024.0 - 100.0, -1024.0 - 100.0, &mut out, 8),
+            1
+        );
         assert_eq!(out, vec![0xE2]);
     }
 
@@ -1128,12 +1128,21 @@ mod raster_tests {
         // A point AABB at cell (3, 3): retail walks cells (2, 2)..=(3, 3).
         let x = -1024.0 + 3.0 * 256.0 + 10.0;
         let indices = grid.query_rect_indices(x, x, x, x);
-        assert_eq!(indices, vec![2 * 15 + 2, 2 * 15 + 3, 3 * 15 + 2, 3 * 15 + 3]);
+        assert_eq!(
+            indices,
+            vec![2 * 15 + 2, 2 * 15 + 3, 3 * 15 + 2, 3 * 15 + 3]
+        );
         // An AABB entirely west/north of the origin saturates to cell 0 instead of an empty set.
-        assert_eq!(grid.query_rect_indices(-1.0e9, -1.0e9, -1.0e9, -1.0e9), vec![0]);
+        assert_eq!(
+            grid.query_rect_indices(-1.0e9, -1.0e9, -1.0e9, -1.0e9),
+            vec![0]
+        );
         // An AABB east/south of the last spatial unit saturates to the last chunk.
         let edge = -1024.0 + 15.0 * 256.0 + 100.0;
-        assert_eq!(grid.query_rect_indices(edge, edge, edge, edge), vec![14 * 15 + 14]);
+        assert_eq!(
+            grid.query_rect_indices(edge, edge, edge, edge),
+            vec![14 * 15 + 14]
+        );
     }
 
     /// The insert primitives place records in the target chunk or the off-grid store.
@@ -1155,31 +1164,6 @@ mod raster_tests {
         assert_eq!(grid.unplaced_slots().element_id(unplaced), Some(0xCD));
     }
 
-    /// `zoning-grid-probe`: the manager reports the off-grid store length and `None` when no
-    /// external grid is owned, so a vanilla city never claims an unplaced list it does not have.
-    #[cfg(feature = "zoning-grid-probe")]
-    #[test]
-    fn unplaced_element_count_reports_the_off_grid_store() {
-        let profile = CityDimensionProfile::new(4096, 256, 512, 512, 2048).unwrap();
-        let manager = ZoningGridManager::new();
-        assert_eq!(manager.unplaced_element_count(), None);
-        assert_eq!(
-            manager.allocate_for_grid(0x1234, -1024.0, -1024.0, &profile),
-            Some(225)
-        );
-        assert_eq!(manager.unplaced_element_count(), Some(0));
-        let slot = manager
-            .with_grid_mut(0x1234, |grid| grid.insert_unplaced(0xAB))
-            .unwrap();
-        assert_eq!(slot, 0);
-        manager
-            .with_grid_mut(0x1234, |grid| grid.insert_unplaced(0xCD))
-            .unwrap();
-        assert_eq!(manager.unplaced_element_count(), Some(2));
-        assert!(manager.release_grid(0x1234));
-        assert_eq!(manager.unplaced_element_count(), None);
-    }
-
     /// Placing by world position lands the element id in the chunk that contains it.
     #[test]
     fn insert_world_places_the_element_id_in_its_chunk() {
@@ -1190,7 +1174,11 @@ mod raster_tests {
         let (chunk, slot) = grid.insert_world(0x77, x, z).expect("inside the grid");
         assert_eq!(chunk, 3 * 15 + 2);
         assert_eq!(
-            grid.slot_store(chunk).unwrap().record(slot).unwrap().element_id,
+            grid.slot_store(chunk)
+                .unwrap()
+                .record(slot)
+                .unwrap()
+                .element_id,
             0x77
         );
         // A far point saturates into the last chunk like the retail write clamp.
@@ -1276,7 +1264,10 @@ mod raster_tests {
         assert_eq!(grid.slot_store(chunk).unwrap().element_id(slot), None);
         assert_eq!(grid.point_query(x, z, &mut out, 8), 0);
         // Re-inserting in the same slot captures the new retail id.
-        let reused = grid.slot_store_mut(chunk).unwrap().alloc(0x5151, Some([x, z, x + 5.0, z + 5.0]));
+        let reused = grid
+            .slot_store_mut(chunk)
+            .unwrap()
+            .alloc(0x5151, Some([x, z, x + 5.0, z + 5.0]));
         assert_eq!(reused, slot);
         assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
         assert_eq!(out, vec![0x5151]);
@@ -1305,6 +1296,9 @@ mod raster_tests {
         let mut out = Vec::new();
         assert_eq!(grid.point_query(x, z, &mut out, 8), 1);
         assert_eq!(out, vec![0x7777]);
-        assert_eq!(grid.slot_store(chunk).unwrap().element_id(slot), Some(0x7777));
+        assert_eq!(
+            grid.slot_store(chunk).unwrap().element_id(slot),
+            Some(0x7777)
+        );
     }
 }

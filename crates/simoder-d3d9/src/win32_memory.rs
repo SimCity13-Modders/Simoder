@@ -1,8 +1,7 @@
 #![allow(unsafe_code)]
 
 //! Single owner of Win32 memory and instruction-cache primitives for every Simoder hook and
-//! trampoline writer (`MiamiCenter/Simoder#61`), resolved through the `windows-sys` binding family
-//! (`#63`).
+//! trampoline writer, resolved through the `windows-sys` binding family.
 //!
 //! [`VirtualProtect`] rounds its scope to a page, so callers serialize page-protection transitions
 //! through [`crate::win32_pointer_slot::with_slot_protection`] before entering
@@ -13,11 +12,11 @@
 use std::ffi::c_void;
 
 pub(crate) use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-pub(crate) use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 #[cfg(all(windows, target_arch = "x86", not(test)))]
 pub(crate) use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualAlloc,
 };
+pub(crate) use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 pub(crate) use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// RAII guard ensuring [`VirtualProtect`] restores `old_protect` on every exit path.
@@ -39,6 +38,8 @@ impl PageProtectGuard {
     ///
     /// The caller must hold [`crate::win32_pointer_slot::with_slot_protection`] and ensure
     /// `[addr, addr + len)` is committed memory it owns.
+    #[allow(dead_code)] // Consumed by the cfg-gated x86 hook/detour and test paths.
+    // SAFETY: Caller holds the slot writer lock and guarantees `[addr, addr + len)` is committed memory owned by the loader; the body restores page protection on failure.
     pub(crate) unsafe fn enter(
         addr: *mut c_void,
         len: usize,

@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 
-use simoder_core::{Digest, Sha256, fnv1_name_hash, hex};
+use simoder_core::{Digest, RelativePosixPath, Sha256, fnv1_name_hash, hex};
 use simoder_formats::{Format, PropertyFile, Rw4File, probe};
 use walkdir::WalkDir;
 
@@ -23,30 +23,27 @@ pub fn reject_reparse_or_symlink(path: &Path) -> Result<fs::Metadata, ModError> 
 
 /// Safely resolve a portable POSIX `relative` asset path inside `mod_dir`.
 ///
-/// Rejects backslashes, colons/drive letters, empty or traversal components (`.`, `..`), trailing
-/// dots/spaces, control characters, wildcard characters, and any intermediate symlink or reparse
-/// point before requiring the final target to be a regular file.
+/// Syntax validation is delegated to [`simoder_core::RelativePosixPath`], the workspace owner for
+/// relative POSIX path safety, which rejects backslashes, colons/drive letters, NUL/control
+/// characters, empty or traversal components (`.`, `..`), trailing dots/spaces and wildcard
+/// characters. This wrapper adds required-prefix containment (component-wise) and walks the
+/// resolved path, rejecting any intermediate symlink or reparse point before requiring the final
+/// target to be a regular file.
 pub fn resolve_safe_relative_path(
     mod_dir: &Path,
     relative: &str,
     required_prefix: Option<&str>,
 ) -> Result<PathBuf, ModError> {
-    if relative.is_empty()
-        || relative.starts_with('/')
-        || relative.ends_with('/')
-        || relative.contains('\\')
-        || relative.contains(':')
-    {
-        return Err(ModError::UnsafePath(format!(
-            "asset path must be a normalized relative POSIX path without backslashes or colons: '{relative}'"
-        )));
-    }
-    if let Some(prefix) = required_prefix
-        && !relative.starts_with(prefix)
-    {
-        return Err(ModError::UnsafePath(format!(
-            "asset path '{relative}' must reside under '{prefix}'"
-        )));
+    let safe = RelativePosixPath::parse(relative)
+        .map_err(|err| ModError::UnsafePath(format!("asset {err}")))?;
+    if let Some(prefix) = required_prefix {
+        let prefix_path = RelativePosixPath::parse_prefix(prefix)
+            .map_err(|err| ModError::UnsafePath(format!("asset prefix: {err}")))?;
+        if !safe.is_under(&prefix_path) {
+            return Err(ModError::UnsafePath(format!(
+                "asset path '{relative}' must reside under '{prefix}'"
+            )));
+        }
     }
 
     let root_meta = reject_reparse_or_symlink(mod_dir)?;
@@ -59,20 +56,7 @@ pub fn resolve_safe_relative_path(
 
     let mut current = mod_dir.to_path_buf();
     let mut final_meta = None;
-    for component in relative.split('/') {
-        if component.is_empty()
-            || component == "."
-            || component == ".."
-            || component.ends_with('.')
-            || component.ends_with(' ')
-            || component
-                .bytes()
-                .any(|b| b < 32 || matches!(b, b'*' | b'?' | b'"' | b'<' | b'>' | b'|'))
-        {
-            return Err(ModError::UnsafePath(format!(
-                "unsafe path component '{component}' in '{relative}'"
-            )));
-        }
+    for component in safe.as_str().split('/') {
         current.push(component);
         final_meta = Some(reject_reparse_or_symlink(&current)?);
     }
@@ -107,7 +91,10 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32], ModError> {
 
 /// Return `true` when `value` is a strictly lowercase 64-character SHA-256 hexadecimal digest.
 pub fn is_lowercase_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Validate asset headers and decoded structure for an [`AssetKind`] using dedicated external codecs.
@@ -174,9 +161,17 @@ fn validate_png(bytes: &[u8], path_hint: &str) -> Result<(), ModError> {
 /// Decode a bounded static PNG completely before replacing an image in a live window.
 pub fn validate_display_png(bytes: &[u8], path_hint: &str) -> Result<(), ModError> {
     let invalid = |e: png::DecodingError| ModError::AssetValidation(format!("{path_hint}: {e}"));
-    let mut reader = png::Decoder::new(Cursor::new(bytes)).read_info().map_err(invalid)?;
-    if reader.info().animation_control.is_some() || reader.output_buffer_size().is_none_or(|size| size > 16 * 1024 * 1024) {
-        return Err(ModError::AssetValidation(format!("{path_hint}: expected a static PNG of at most 16 MiB decoded")));
+    let mut reader = png::Decoder::new(Cursor::new(bytes))
+        .read_info()
+        .map_err(invalid)?;
+    if reader.info().animation_control.is_some()
+        || reader
+            .output_buffer_size()
+            .is_none_or(|size| size > 16 * 1024 * 1024)
+    {
+        return Err(ModError::AssetValidation(format!(
+            "{path_hint}: expected a static PNG of at most 16 MiB decoded"
+        )));
     }
     while reader.next_row().map_err(invalid)?.is_some() {}
     reader.finish().map_err(invalid)
@@ -245,9 +240,15 @@ pub fn audit_mod_directory_no_vanilla_copies(
     }
     let normalized = normalized_digest_set(known_vanilla_digests);
     let mut offenders = Vec::new();
-    for entry in WalkDir::new(mod_dir).follow_links(false).sort_by_file_name() {
+    for entry in WalkDir::new(mod_dir)
+        .follow_links(false)
+        .sort_by_file_name()
+    {
         let entry = entry.map_err(|err| {
-            let path = err.path().map(|p| p.display().to_string()).unwrap_or_default();
+            let path = err
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             ModError::UnsafePath(format!("directory walk error at '{path}': {err}"))
         })?;
         if entry.depth() == 0 {

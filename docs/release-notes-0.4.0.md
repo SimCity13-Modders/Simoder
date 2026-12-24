@@ -1,105 +1,109 @@
 # Simoder Alpha-0.4.0
 
 Release body for the `v0.4.0` line. Nothing here is published by writing this file: the artifacts and
-hashes below identify the candidate that was built and exercised locally, and the tag remains a
-separate, explicit step.
+hashes below identify the Alpha 0.4 release candidate on the `alpha-v0.4.0` branches, and tagging or
+publishing a GitHub Release remains a separate, explicit step. Public `main` is intentionally still
+at its pre-release commit until the Product Owner approves the release.
 
 ## What this line adds
 
-### Regions and cities can be declared by a mod
+### Regions and cities declared by a mod (Schema 4)
 
-- A mod carries `region.toon` in its directory: the region id, its resources, and one entry per city
-  with its `box`, `environment` and `sideMeters`. Optional `ecoSide`/`f0Side`/`physicsFace`/
-  `controlRtSide` overrides are validated against the same `CityDimensionProfile` rules as the API,
-  so an impossible profile is rejected when the file is read rather than when the city loads.
-- The loader assigns every declared region a **persistent slot** and keeps it in
-  `simoder/region_slots.toon`. A declaration may suggest a slot; it cannot force one. A suggested
-  slot that is taken, that belongs to the retail region-list positions (`0..=14`), or that belongs
-  to the retail city box slots (`1026..=1041`), is remapped with the reason logged; a slot stored
-  before the region-list range existed (for example `superflat,9`) is migrated to a free slot and
-  the sidecar is rewritten. Re-running the game then reuses the stored slot without rewriting the
-  file.
-- Two region mods can only coexist if their packages bake **distinct city environments**. The
-  environment is a property of the region package, not of the declaration, and the engine keys one
-  dimension profile per environment; a second enabled mod that declares an environment already in
-  use is rejected with an actionable warning (owner, environment, and the two resolutions) instead
-  of a partial load. The installed SuperFlat `4 km`/`8 km`/`32 km` packages all bake `E11F2425`,
-  so only one of them can be active at a time until they are rebuilt with distinct environments and
-  region-template identities.
-- A broken declaration is reported against the mod that owns it and does not stop other mods. A
-  corrupt slot file is reported and **nothing is applied** — the file is left untouched instead of
-  being overwritten with a partial state.
+- A Schema 4 region mod declares its region, cities, environment, extents and rasters in plain
+  `region.toml` / `city.toml` plus lossless PNG fields; the runtime loader validates, allocates and
+  synthesizes the region at startup. Declared regions get persistent slots in
+  `simoder/region_slots.toon`; conflicting environments and broken declarations fail closed per mod
+  without stopping other mods.
+- Enabled/disabled region mods apply live without a restart; `simoder-convert` migrates legacy
+  packages to Schema 4. The published Examples set ships the migrated 8 km **SuperFlat** example and
+  the region-engine/environment probes; the unfinished Poznań region is not published.
+- Region-view city/Great Work markers, portal/edge-marker elevation, authored EcoMaps and the
+  region terrain as the single city-height source are covered by the full changelog.
 
-### A city's environment activates the profile a mod registered for it
+### All-runtime API parity: `api.renderer` / `api.uiActions` (R-05)
 
-- Simoder reads the environment from the **city's own saved state** on disk, not from the region
-  name, and activates the dimension profile a mod registered for that environment.
-- This happens without a hotkey and without an INI entry. The identity of the city comes from the
-  loader's own observation of `regionId` + `cityUid`, with the UI report and a whole-region scan as
-  fallbacks; a missing identity never clears an existing selection.
-- Fail-closed: if nobody registered that environment, the previous city's dimensions are cleared and
-  vanilla dimensions apply. A mod can deliberately register the vanilla profile; that is a legal
-  selection.
+- Base-hosted Luau, standalone Luau, standalone JavaScript/TypeScript and native modules share the
+  same renderer and generic UI-action contract: `api.renderer` (`status`, `packs`, `programs`,
+  `inspect`, `select`, `reload`, `refresh`, `errors`; `renderer.shader` capability-gated) and
+  owner-bound `api.uiActions.set/get` plus the `simoder.renderer`/`simoder.uiActions` aliases.
+- Native modules consume `SdRendererApiV1` / `SdUiActionsApiV1` from the host extension table; the
+  SDK pins the parity matrix and the cross-repository verifier checks standalone host source.
 
-### Mod lifecycle
+### Host-owned mod updates + Base update UI
 
-- Scripted mods now receive `onTick` and `onDisable` with the same interrupt budget as other hooks,
-  and a sandboxed `print` reaches the attributed mod log. Before this line a mod could register an
-  environment and still appear silent.
-- One failing mod is reported and isolated; the other mods keep ticking and loading.
+- Simoder owns update transport, trust and installation behind an abstract `UpdateProvider` and a
+  concrete `GitHubProvider`: allowlisted `SimCity13-Modders/*` repositories, release ZIP assets with
+  a trusted SHA-256 (GitHub asset digest or checksum asset), staging, safe extraction, manifest-id
+  validation and atomic swap/rollback. Plans are one-shot and expire after 10 minutes.
+- `Simoder-Base` restores the Provider contract, update service, Mods UI update cards, manual
+  release-notes modal and locales while performing no download/extraction/installation itself. The
+  old Base self-install path remains removed (R-01); Core `simoder` and commit-channel updates are
+  check-only and Core updates ship with the release package.
 
-### Developer tooling (not shipped in the game installation)
+### Diagnostics, automation and mods
 
-- The UI Inspector gained `click`, `dispatch` and `eval_js` operations with declared MCP tools and a
-  manifest contract test. They exist because native game UI ignores posted mouse messages and a
-  covered window cannot be screenshotted.
-- The MCP devtool captures the game window without taking focus: when a visible window covers the
-  game rectangle, the failure names those windows instead of returning somebody else's image. A
-  click no longer requires a fresh screenshot.
+- Probe Cargo features and host layer-streaming remain removed; runtime-armed diagnostic seams stay
+  in the host. Slice 2 and the `rt-dump` capture port live in the separate Diagnostics mod
+  (`layer_scaling`, `hook_profile`, `render_capture` plus five read-only tools).
+- The production MCP automation host (semantic table v7) is compiled into every build; the MCP
+  server supports session/lifecycle, region, renderer, settings, UI inspection and capture tools.
+- `Simoder-SkipIntro` v1.1.0 automates the Base `intro.skip` UI action via `api.uiActions`; the
+  skip capability and `simcity_skip_intro` MCP tool remain available without the mod.
 
-## Fixes
+## Fixes and hardening
 
-- The reported region template is read from `GetRegionDetails`' `template.name` (the top-level field
-  never exists), so environment resolution is no longer silently disabled.
-- A malformed inspector tool manifest no longer removes every inspector tool silently: the manifest
-  is parsed and cross-checked by tests.
+- Removed the Base updater/installer (R-01) and restored updates through the host-owned service.
+- Added canonical-symbol-first handling, configurable decal cap, dynamic region declarations and
+  dictionary-first examples; removed the retired per-city height source and legacy EGB paths.
+- Corrected documentation truthfulness, release hygiene, ownership boundaries and CI coverage across
+  the ecosystem; link/hygiene/docs checks pass on every Alpha branch.
+- All SimCity13-Modders repositories are MIT-licensed and carry the shared sponsor file
+  (`.github/FUNDING.yml`, `ko_fi: miamicenter`).
 
-## Installation
+## Installation (Alpha candidate)
 
-1. Replace `d3d9.dll` beside `SimCity.exe` with the artifact below. It is the only file this
-   repository installs into the game.
-2. `Simoder-Base` and the optional devtool mod version themselves; both must be `0.4.0` for this
-   line. Earlier Base builds do not report the region template.
-3. Restart the game. The loader reads `region.toon` and `region_slots.toon` at startup, so a mod
-   change needs a restart.
+1. Build or download `d3d9.dll` for the candidate below and replace the file beside `SimCity.exe`;
+   it is the only file this repository installs into the game.
+2. Install `Simoder-Base`, `Simoder-UI-Gallery` and `Simoder-SDK` from their `alpha-v0.4.0` branches.
+   Enable `Simoder-SkipIntro` only if automatic intro skipping is wanted (the MCP tool works without it).
+3. Optional developer tools: `Simoder-DevTools` (converter, packager), MCP, Diagnostics and REA from
+   their Alpha branches/releases.
+4. Start SimCity. Review the known limitations below before using this candidate as a release.
 
 ## Candidate artifacts
 
 | File | SHA-256 |
 | --- | --- |
-| `d3d9.dll` (12 000 256 bytes, built from `a0aea14`, `i686-pc-windows-msvc`, release) | `8562442becdcd405364913929f4e2e563c6b9345497d561538eb6499061631aa` |
+| `d3d9.dll` (18,895,360 bytes; `i686-pc-windows-msvc`, release; built from the Alpha 0.4 release code; this release-notes commit adds documentation only) | `6B8C9E21C884EE87B16EF15E5B57FAF0A124B8A46125B5A3493ACAD3FC0B8876` |
 
-A published release also carries `SHA256SUMS.txt` and `licenses.zip`; see
-[releases.md](releases.md). No release was published as part of preparing this note.
+A published release also carries `SHA256SUMS.txt` and `licenses.zip`; see `releases.md`. No tag or
+GitHub Release was published as part of preparing this note.
 
 ## Known limitations
 
-- Zoning outside the vanilla footprint does **not** work in this line. The retail zoning grid is
-  located and probeable behind the `engine-hook-probe` feature, but inner dispatch is off.
-- Environment adoption happens at the end of a city load (`finalizing`), so engine hooks use the
-  adopted profile from the moment of activation rather than from the first frame of the city that is
-  loading. Moving the trigger to city selection in the region view is open work.
-- A region whose template the installed catalogue does not know resolves to no environment and needs
-  an explicit declaration.
-- Visual acceptance of the developer tools in a running game is a manual step; the click-through is
-  not automated in CI.
+- **Live re-acceptance of the final artifact is NOT_RUN.** The previous R-05 artifact (`74DAA1F3…`)
+  was live-accepted for entry, intro skip, city load, UI/capture, save and R-05 runtime parity; the
+  final candidate adds the host-owned update service and test/CI fixes. The running game instance
+  still had the prior DLL loaded when this candidate was built, and no MCP restart action exists.
+- **Update flow live NOT_RUN:** GitHub release install with a real ZIP asset + digest has not been
+  exercised live; provider selection, digest mismatch, check-only channels, staging/swap/rollback and
+  Base UI actions are covered by unit/contract tests. Core and commit-channel updates are check-only.
+- **Diagnostics slice 2 live NOT_RUN:** `layer_scaling`, `hook_profile` and `render_capture` are
+  offline-verified; live readback/hook/render capture remains to be run.
+- **MCP world interaction tools are unavailable:** `simcity_click`, `simcity_drag`,
+  `simcity_build_road`, `simcity_assign_zone`, `simcity_place_building` remain `missing-interaction-seam`;
+  camera movement, tool selection, build-tool inspection, world/session/region/UI tools are available.
+  Tracked as an Alpha follow-up.
+- The Poznań region is not published; only the SuperFlat example and region probes are in Examples.
+- Zoning outside the vanilla footprint and environment adoption at city-load finalization remain
+  open as recorded in the changelog. Developer-tool visual acceptance is manual.
 
 ## What was verified
 
-- Workspace gates on the tagged tree: `cargo test --workspace` (361 tests), `cargo clippy
-  --all-targets -D warnings`, `cargo doc --workspace --no-deps`, `cargo check --target
-  i686-pc-windows-msvc`.
-- Live, retail `10.3.6.0`: a declared region applied on its preferred slot with the slot file
-  created; a city's environment adopted a mod-registered 4096 m profile
-  (`Adopted environment 0x80ED9B57 … activated its registered 4096-m profile`) and the engine
-  reported `side=4096`. The vanilla fail-closed path was observed on the same installation.
+- Alpha CI runs on public branches: Simoder `51655756761`, SDK `51655789793`, Examples `51655801325`,
+  MCP `51655811635`, DevTools `51643644528` — all green (x64/x86 clippy + tests, x86 release build,
+  docs check, SDK contracts, Examples tests/provenance, MCP tests, DevTools clippy/docs/tests).
+- Simoder host update module unit tests (8), Base Node suite (67) and Base Luau/packager suites pass.
+- Local live acceptance of R-05 artifact `74DAA1F3…`: enter game, skip intro via Base `intro.skip`,
+  load city (region 114 Poznań R7f, box 404, uid 16386), UI/capture, save/return; standalone JS and
+  Base-hosted Luau `api.renderer`/`api.uiActions` parity observed. Final artifact live re-run pending.

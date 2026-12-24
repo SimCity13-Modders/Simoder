@@ -80,8 +80,8 @@ impl RelocatedPrologue {
             .checked_add(out.len() as u32)
             .ok_or(RelocateError::Overflow { offset: out.len() })?;
         let displacement = (resume as i64) - ((jump_at as i64) + 5);
-        let displacement =
-            i32::try_from(displacement).map_err(|_| RelocateError::Overflow { offset: out.len() })?;
+        let displacement = i32::try_from(displacement)
+            .map_err(|_| RelocateError::Overflow { offset: out.len() })?;
         out.push(0xE9);
         out.extend_from_slice(&displacement.to_le_bytes());
         Ok(out)
@@ -122,12 +122,8 @@ pub fn relocate_prologue(
             .ok_or(RelocateError::Overflow { offset })?;
         let target = if fixup.is_relative_32 {
             let at = offset + fixup.displacement_at;
-            let original = i32::from_le_bytes([
-                bytes[at],
-                bytes[at + 1],
-                bytes[at + 2],
-                bytes[at + 3],
-            ]);
+            let original =
+                i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
             i64::from(next) + i64::from(original)
         } else {
             let original = i8::from_le_bytes([bytes[offset + fixup.displacement_at]]);
@@ -219,7 +215,11 @@ mod tests {
         let source = [0xEB, 0xFE, 0x90, 0x90];
         let relocated = relocate_prologue(&source, 0x0040_1000, 0x2000_0000, 4).unwrap();
         assert_eq!(relocated.stolen_len(), 4);
-        assert_eq!(relocated.bytes(), &source, "an internal branch keeps its displacement");
+        assert_eq!(
+            relocated.bytes(),
+            &source,
+            "an internal branch keeps its displacement"
+        );
     }
 
     #[test]

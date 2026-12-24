@@ -8,24 +8,47 @@
 //!
 //! # Installed surface
 //!
-//! The installer writes exactly these 27 bootstrap patches, and
+//! The installer writes exactly these 44 bootstrap patches, and
 //! [`RegionEngineHooks::installed`] is accumulated from the patches that actually
 //! succeed, so the loader report cannot drift from this list:
 //!
-//! - nine detours that own process state: `cZoningGrid::Init` / `cZoningGrid::Shutdown`
-//!   (RAII external chunk buffer), the `cTerrainGfx` `flatScale` / `maxScale` setters, and the
-//!   five `cZoningGrid` inner consumers;
-//! - five `imm32` operand redirects: shader slot `730`, the camera glide constraint, the
+//! - ten detours: eight that own process state — `cZoningGrid::Init` / `cZoningGrid::Shutdown`
+//!   (RAII external chunk buffer), the `cTerrainGfx` `flatScale` setter (the horizontal UV half
+//!   extent) and the five `cZoningGrid` inner consumers — plus the two passive load-result
+//!   observers `SendRegionLoadResult` / `EndRegionLoad` that emit the shipped
+//!   `region-load stage=load-result` diagnostics;
+//! - eleven `imm32` operand redirects: the six `cRegionDecals` extent/transform readers, shader
+//!   slot `730`, the camera glide constraint, the
 //!   `cTerrainGfx` terrain height-cell unit (pinned to the retail F0 tile extent, see below) and
 //!   the two `SetupOrthoViewForControlMap` extent readers [`RegionSeam::ControlExtentX`] /
 //!   [`RegionSeam::ControlExtentY`] (redirected to the process-owned `side_meters` word);
-//! - thirteen mid-function stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the `cTerrainGfx`
-//!   physics face (which sizes the raster `UpdatePhysicsMap` reads, below) and the
-//!   `cPhysicsWorld::AddTerrain` collision bounds, the `PointSampleOriginalHeight` coordinate
-//!   converter and its F0 row stride (the `f0_side`-column mapping, below), the two terrain
-//!   `MapBounds` property-pair readers, the four `cTerrainPage::StampTheMaps` write-back sites
-//!   (half extent, ortho align X/Y and the source-width bound) and `CreatePixelShaderCache` (the
-//!   `4 km`..`32 km` `ps_3_0` substitution);
+//! - twenty-two mid-function/entry stubs: the `cEcoGame` grid pair and `PlayArea` mirror, the
+//!   `cTerrainGfx` physics face (which sizes the raster `UpdatePhysicsMap` reads, below) and the
+//!   `cPhysicsWorld::AddTerrain` collision bounds, the paired `cTerrainHeightMap::Init` height and
+//!   normal RTT side pushes (`TerrainHeightRtSide` / `TerrainNormalRtSide`, H6/H7), the region-grid
+//!   cell-scale clamp (`TerrainRegionGridScale`, the visible `cTerrainRegion` LOD grid), the
+//!   `PointSampleOriginalHeight` coordinate converter and its F0 row stride (the `f0_side`-column
+//!   mapping, below), the two terrain `MapBounds` property-pair readers, the four
+//!   `cTerrainPage::StampTheMaps` write-back sites (half extent, ortho align X/Y and the
+//!   source-width bound), `CreatePixelShaderCache` (the `4 km`..`32 km` `ps_3_0` substitution),
+//!   `CreateVertexShaderCache` (the terrain `vs_3_0` control-map UV retarget, including the
+//!   inserted `def` that completes the revisions the length-preserving in-memory lane leaves
+//!   retail), `D3DXCompileShader` (the runtime `vs_3_0` compiler the grass billboard bypasses the
+//!   shader cache with — the seam that retargets the runtime-authored billboard before the
+//!   wrapper's inline `CreateVertexShader`), `TerrainRenderScriptInit` (`pathsTopDown` veto), and
+//!   `ControlMapRtSide` (the render-target-manager `controlMapRT` record's w/h resolution, which
+//!   keeps the shared terrain control map at the configured texel density instead of the retail
+//!   `512 px` size that is `16 m/px` on an `8 km` city), plus the two loader-owned entry detours
+//!   `TerrainForestTopDownTextures` (`cTerrainForest2::RenderTopDownTreeTextures`,
+//!   `RVA 0x007F_FEF0`) and `TerrainPageUpdate` (`cTerrainPage::Update`, `RVA 0x0080_C0C0`), which
+//!   invalidate the per-page forest render target after a terrain-context change and one clearing
+//!   `EcoMapUpdate` after every `Create` (see
+//!   [`super::forest_rt`]);
+//! - one IAT pointer slot: `D3DXCompileShaderIat` exchanges the single
+//!   `d3dx9_43!D3DXCompileShader` import slot both compile wrappers call, so the pixel wrapper
+//!   (`0x0042_2E20`) the seam-28 call site does not cover is reached as well. The IAT seam is
+//!   observational: it verifies the live slot against the loaded exporter's `GetProcAddress` result
+//!   and forwards every compile untouched;
 //! - **no data cells**: the retail environment cells `[0x00D23738] = 2048.0f`,
 //!   `[0x00D037FC] = 1024.0f` and `[0x00D229EC] = -1024.0f` are never written.
 //!
@@ -59,56 +82,69 @@
 //!   physicsFace` (control-map samples per cell) — so the map's cell count and stride follow the
 //!   profile without any further `.text` constant.
 //! - `CollisionAddTerrain` (`0x0028_ABF1`) sets the `cPhysicsWorld::AddTerrain` extents box from
-//!   the terrain-config properties; the gated stub widens its horizontal half extent to
+//!   the terrain-config properties; the stub widens its horizontal half extent to
 //!   `side_meters / 2`, so the Bullet height field the placement raycasts hit covers the whole
-//!   custom city instead of the retail `±1024 m` square.
+//!   custom city instead of the retail `±1024 m` square. This is the one seam gated on the
+//!   profile level alone: it runs in `cGraphicsGame::StartGame` before `cEcoGame::InitGame`
+//!   publishes the city environment, so the two-level gate would always be closed here (see the
+//!   emitted stub's docs and `docs/architecture/region-engine.md` for the trade-off). The
+//!   `CreateVertexShaderCache` seam uses the profile level plus the published-city check *when the
+//!   city environment is already known*, because the cold shader-item load also precedes
+//!   `InitGame`; its gate is emitted by [`stubs::emit_create_vertex_shader_stub`].
+//!
+//! The **vertical** span is not a city dimension and no site scales it: `cPhysicsWorld::AddTerrain`
+//! keeps the retail `2048` z extent and `UpdatePhysicsMap` keeps dividing by the retail
+//! `[0x0103E884] = 2048.0f` height span, which is also the authored height contract
+//! (`z = word / 65535 * 2048 - 1024`). The `maxScale` setter that writes that cell is deliberately
+//! left unpatched so all three height decoders keep the same retail span; only the raster's
+//! *cell count* and the collision box's *x/y extents* are profile-derived. The raster decode
+//! constants `[0x00DA46D8] = 2048/255`, `[0x00DA46D4] = 2048/255²` and `[0x00CFA0E8] = 65535.0f`
+//! therefore stay retail as well, and the height scale cancels against the BVH z extent only
+//! because both are `2048`.
 //!
 //! # Verified but not patched
 //!
-//! The other 6 of the 33 [`RegionSeam`] entries are resolved and prefix-checked only. They are
+//! The other 7 of the 51 [`RegionSeam`] entries are resolved and prefix-checked only. They are
 //! inventory and verification anchors, not silent no-ops: `TerrainSlot658` (a constant-buffer
 //! slot id, not a dimension), `UpdatePhysicsMap` (both divisors are derived from patched runtime
 //! fields, so it needs no site), `TerrainGfxFillFromProps`, `ZoningGameInitCall`,
-//! `CombineEcomapsForActiveLayer` and `StampTheMaps` `StampPageUnit` (the destination page rect is
-//! the fixed `2048 m` lattice, so the site must always execute the retail
-//! `mulss xmm2, [0xD23738]`; the ghost diagnosis in `.analysis/ghost-roadbed.md` shows the
-//! city-side substitution squeezed the city surface into a page). See
-//! `docs/architecture/region-engine.md` for the split.
+//! `CombineEcomapsForActiveLayer`, `TerrainMaxScaleSetter` (the written cell is the **vertical**
+//! height span; it must stay the retail `2048.0f` because the authored height contract, the F0
+//! sampler decode and the Bullet `AddTerrain` z extent all assume it — substituting the horizontal
+//! city side made the three decoders disagree) and `StampTheMaps` `StampPageUnit` (the destination
+//! page rect is the fixed `2048 m` lattice, so the site must always execute the retail
+//! `mulss xmm2, [0xD23738]`; the city-side substitution squeezed the city surface into a page).
+//! See `docs/architecture/region-engine.md` for the split.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::ptr::{copy_nonoverlapping, write_unaligned};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 
-use crate::hooks::seams::{RegionSeam, ResolvedRegionSeams};
-#[cfg(any(feature = "engine-hook-probe", feature = "zoning-grid-probe"))]
-use crate::hooks::spec::{InstallKind, TargetProfile, TargetSpec, resolve_target};
+use super::save_environments::{
+    AliasStateLayout, alias_state_layout, alias_state_layout_for_alias_sharing,
+    saved_city_states_for_environment,
+};
+use super::save_root::simcity_save_root;
 use super::shader_ps30::{
-    COPY_CONTROL_MAP_FLOAT32_PS30, COPY_CONTROL_MAP_SHADER_NAME, is_copy_control_map_shader,
+    COPY_CONTROL_MAP_PROGRAM_SLOT_LEN, COPY_CONTROL_MAP_RECORD_SAMPLE_LEN,
+    copy_control_map_control_side_for_runtime, copy_control_map_name_offset,
+    copy_control_map_program_kind, shader_patch_enabled, validated_copy_control_map_ptr,
 };
-use super::terrain_page::terrain_height_cell_extent_va;
-use super::stubs::{
-    COLLISION_TERRAIN_BOUNDS_STOLEN_LEN, GateAddresses, MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET,
-    MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN, MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET,
-    MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN, ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN,
-    emit_collision_terrain_bounds_stub, emit_create_pixel_shader_stub, emit_ecogame_bounds_stub,
-    emit_ecogame_grid_stub, emit_f0_shift_stub, emit_map_bounds_terrain_bounds_stub,
-    emit_map_bounds_terrain_mip_stub, emit_original_height_sampler_stub, emit_physics_face_stub,
-    emit_stamp_align_stub, emit_stamp_half_stub, emit_stamp_width_stub,
-};
-#[cfg(feature = "engine-hook-probe")]
-use super::stubs::{emit_caller_capture_stub, emit_read_failure_marker_stub};
 use super::{
-    ZONING_GRID_INNER_DISPATCH, global_region_registry, global_zoning_grid_manager,
+    StateEnvironmentLayout, global_region_registry, global_zoning_grid_manager,
     original_height_sample_index,
 };
-#[cfg(feature = "zoning-grid-probe")]
-use super::zoning_grid_probe::{self, Consumer};
-use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
-#[cfg(feature = "zoning-grid-probe")]
-use std::time::{Duration, Instant};
+use crate::hooks::seams::{RegionSeam, ResolvedRegionSeams};
+use crate::shader_bytecode::{
+    BillboardRewrite, HEIGHT_MAP_UV_MARKER, INV_2048_BITS, RewriteMechanism,
+    TerrainControlMapRewrite, VS_3_0_VERSION_TOKEN, rewrite_grass_billboard_uv,
+    rewrite_terrain_control_map_uv, vs30_legality_error,
+};
+use crate::win32_hook_util::read_bytes_exact;
 use crate::win32_memory::{PAGE_EXECUTE_READWRITE, PageProtectGuard};
 use crate::win32_pointer_slot::with_slot_protection;
 
@@ -117,6 +153,9 @@ static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// `.text` detours, mid-function stubs and `imm32` operand patches written by the first successful
 /// installation.
 static INSTALLED_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Dormant free-entry adapters installed immediately after the fixed-base batch in the same
+/// loader bootstrap. Bounded by the three free-entry targets and installed once per process.
+static FREE_ENTRY_ADAPTER_COUNT: OnceLock<usize> = OnceLock::new();
 static RESOLVED_SEAMS: OnceLock<ResolvedRegionSeams> = OnceLock::new();
 
 /// Process-lifetime W^X trampoline batch builder (`PAGE_READWRITE` -> `PAGE_EXECUTE_READ`).
@@ -135,11 +174,13 @@ fn rel32(site: u32, dest: usize) -> i32 {
 /// # Safety
 ///
 /// `imm_va` must point to a verified 4-byte immediate/displacement operand in live `.text`.
+// SAFETY: Caller guarantees `imm_va` points to a writable 4-byte immediate/displacement operand in a validated `.text` window, protected through the slot writer lock.
 unsafe fn patch_imm32(imm_va: u32, value: u32) -> Result<(), String> {
     with_slot_protection(|| {
         let ptr = imm_va as *mut u8;
         // SAFETY: Caller verified `imm_va` is a 4-byte operand in live `.text`.
-        let _guard = unsafe { PageProtectGuard::enter(ptr.cast::<c_void>(), 4, PAGE_EXECUTE_READWRITE) }?;
+        let _guard =
+            unsafe { PageProtectGuard::enter(ptr.cast::<c_void>(), 4, PAGE_EXECUTE_READWRITE) }?;
         // SAFETY: Page is writable under `SLOT_PROTECTION` and restored by `PageProtectGuard::drop`.
         unsafe { write_unaligned(ptr.cast::<u32>(), value) };
         Ok(())
@@ -158,6 +199,7 @@ unsafe fn patch_imm32(imm_va: u32, value: u32) -> Result<(), String> {
 /// `Direct3DCreate9`/`Direct3DCreate9Ex` on an already-live game thread, so the precondition is
 /// that the game has not yet reached the patched terrain/zoning code paths (no city loaded)
 /// rather than that no game thread exists. That assumption needs runtime validation.
+// SAFETY: `site` must point to `stolen_len` verified position-independent bytes in `.text`; the caller holds the slot writer lock and validates the target before patching.
 unsafe fn write_detour_jump(site: u32, stolen_len: usize, dest: usize) -> Result<(), String> {
     if stolen_len < 5 {
         return Err("detour requires at least 5 stolen bytes".into());
@@ -191,6 +233,7 @@ unsafe fn write_detour_jump(site: u32, stolen_len: usize, dest: usize) -> Result
 /// # Safety
 ///
 /// `site` must point to `stolen_len` (>= 5) complete position-independent bytes in `.text`.
+// SAFETY: `site` must point to `stolen_len` (>= 5) verified position-independent bytes in `.text`, and `page` must own a sealed executable trampoline page.
 unsafe fn prepare_trampoline(
     page: &mut TrampolinePage,
     site: u32,
@@ -238,7 +281,8 @@ type TerrainScaleSetterFn = unsafe extern "thiscall" fn(usize, f32);
 type ZoningGridRemoveParcelFn = unsafe extern "thiscall" fn(usize, usize);
 type ZoningGridPointQueryFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> usize;
 type ZoningGridAddOrUpdateParcelFn = unsafe extern "thiscall" fn(usize, usize);
-type ZoningGridPolyQueryFn = unsafe extern "thiscall" fn(usize, usize, usize, usize, usize) -> usize;
+type ZoningGridPolyQueryFn =
+    unsafe extern "thiscall" fn(usize, usize, usize, usize, usize) -> usize;
 type ZoningGridParcelQueryFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> usize;
 
 static ORIG_ZONING_INIT: OnceLock<ZoningGridInitFn> = OnceLock::new();
@@ -249,467 +293,556 @@ static ORIG_ZONING_ADD_OR_UPDATE: OnceLock<ZoningGridAddOrUpdateParcelFn> = Once
 static ORIG_ZONING_POLY_QUERY: OnceLock<ZoningGridPolyQueryFn> = OnceLock::new();
 static ORIG_ZONING_PARCEL_QUERY: OnceLock<ZoningGridParcelQueryFn> = OnceLock::new();
 static ORIG_TERRAIN_SCALE: OnceLock<TerrainScaleSetterFn> = OnceLock::new();
-static ORIG_TERRAIN_MAX_SCALE: OnceLock<TerrainScaleSetterFn> = OnceLock::new();
-
-#[cfg(feature = "engine-hook-probe")]
-type EcoGameReadFn = unsafe extern "thiscall" fn(usize, usize, usize, usize, usize, usize) -> u8;
-#[cfg(feature = "engine-hook-probe")]
-type EcoMapCountCheckFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> u8;
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_ECO_GAME_READ: OnceLock<EcoGameReadFn> = OnceLock::new();
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_ECO_MAP_COUNT_CHECK: OnceLock<EcoMapCountCheckFn> = OnceLock::new();
-
-/// `engine-hook-probe` observer for `cEcoGame::Read` (`0x005ED820`).
-///
-/// Forwards the exact `thiscall` (five stack words, `AL` result) to the verified trampoline and
-/// logs one `REGION_ECO_READ` line after the retail body returns. That is the moment the
-/// `EcoGameBounds` write and the derived play-cell fields are already in place and the per-map
-/// count checks inside `Read` have run.
-///
-/// # Safety
-///
-/// Only reachable through the emitted `E9` detour: `ECX = this` is a live `cEcoGame`, the five
-/// stack words are the caller's untouched arguments, and the trampoline replays the verified
-/// `sub esp,38Ch` prologue.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "thiscall" fn hook_eco_game_read(
-    this: usize,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-    arg4: usize,
-    arg5: usize,
-) -> u8 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
-
-    bounds_probe::READ_CALLS.fetch_add(1, Ordering::AcqRel);
-    bounds_probe::FAILURE_SITE.store(0, Ordering::Release);
-    let result = match ORIG_ECO_GAME_READ.get().copied() {
-        // SAFETY: The trampoline and the five forwarded words reproduce the verified retail call.
-        Some(original) => unsafe { original(this, arg1, arg2, arg3, arg4, arg5) },
-        None => 0,
-    };
-    probe_eco_game_read(this, result);
-    result
-}
-
-/// Read six `f32` values at `this + offset` through the bounded memory helper.
-#[cfg(feature = "engine-hook-probe")]
-fn read_six_floats(this: usize, offset: usize) -> Option<[f32; 6]> {
-    let mut raw = [0u8; 24];
-    if !read_bytes_exact(this + offset, &mut raw) {
-        return None;
-    }
-    let mut values = [0f32; 6];
-    for (index, value) in values.iter_mut().enumerate() {
-        let base = index * 4;
-        *value = f32::from_le_bytes([raw[base], raw[base + 1], raw[base + 2], raw[base + 3]]);
-    }
-    Some(values)
-}
-
-/// Log the post-`InitGame` `cEcoGame` PlayArea state and the `Read` result.
-#[cfg(feature = "engine-hook-probe")]
-fn probe_eco_game_read(this: usize, result: u8) {
-    use crate::region_engine::bounds_probe::{self, EcoGameReadSample};
-    use std::sync::atomic::Ordering;
-
-    let mut grid_raw = [0u8; 8];
-    let grid = read_bytes_exact(this + bounds_probe::MAP_BOUNDS_OFFSET, &mut grid_raw).then(|| {
-        [
-            i32::from_le_bytes([grid_raw[0], grid_raw[1], grid_raw[2], grid_raw[3]]),
-            i32::from_le_bytes([grid_raw[4], grid_raw[5], grid_raw[6], grid_raw[7]]),
-        ]
-    });
-    let sample = EcoGameReadSample {
-        this_ptr: this,
-        result,
-        failure_site: bounds_probe::FAILURE_SITE.load(Ordering::Acquire),
-        grid,
-        play_area: read_six_floats(this, bounds_probe::PLAY_AREA_MIRROR_OFFSET),
-        play_cell: read_six_floats(this, bounds_probe::PLAY_CELL_FIELDS_OFFSET),
-    };
-    crate::win32_loader::emit_log(
-        simoder_core::LogLevel::Info,
-        simoder_core::LogSourceType::Loader,
-        "simoder.region.probe",
-        &sample.record(),
-    );
-}
-
-/// `engine-hook-probe` observer for the per-EcoMap serialized-cell-count check (`0x00618030`).
-///
-/// Forwards the exact `thiscall` (three stack words, `AL` result) to the verified trampoline and
-/// logs the map object's expected `width x height` together with the check result.
-///
-/// # Safety
-///
-/// Only reachable through the emitted `E9` detour: `ECX = this` is the `cEcoMap` being read and the
-/// trampoline replays the verified three-push prologue.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "thiscall" fn hook_eco_map_count_check(
-    this: usize,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-) -> u8 {
-    let result = match ORIG_ECO_MAP_COUNT_CHECK.get().copied() {
-        // SAFETY: The trampoline and the three forwarded words reproduce the verified retail call.
-        Some(original) => unsafe { original(this, arg1, arg2, arg3) },
-        None => 0,
-    };
-    probe_eco_map_count_check(this, result);
-    result
-}
-
-/// Log the per-map expected dimensions and the serialized-cell-count check result.
-#[cfg(feature = "engine-hook-probe")]
-fn probe_eco_map_count_check(this: usize, result: u8) {
-    use crate::region_engine::bounds_probe::EcoMapCheckSample;
-
-    let read_i32 = |offset: usize| -> Option<i32> {
-        let mut raw = [0u8; 4];
-        read_bytes_exact(this + offset, &mut raw)
-            .then(|| i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
-    };
-    let sample = EcoMapCheckSample {
-        this_ptr: this,
-        width: read_i32(8),
-        height: read_i32(0x0C),
-        result,
-    };
-    crate::win32_loader::emit_log(
-        simoder_core::LogLevel::Info,
-        simoder_core::LogSourceType::Loader,
-        "simoder.region.probe",
-        &sample.record(),
-    );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Load-result and terrain-stage observers (`engine-hook-probe` only).
-//
-// Each entry detour is installed through a caller-capture stub, so the observer can log the
-// retail return address (`caller_rva = caller_va - image_base`) of the code that reached it.
-// ---------------------------------------------------------------------------------------------
-
-#[cfg(feature = "engine-hook-probe")]
-type SendRegionLoadResultFn = unsafe extern "stdcall" fn(u32) -> u32;
-#[cfg(feature = "engine-hook-probe")]
-type EndRegionLoadFn = unsafe extern "thiscall" fn(usize, u32, u32) -> u32;
-#[cfg(feature = "engine-hook-probe")]
-type MapBoundsPropertyFn = unsafe extern "cdecl" fn(usize, u32, usize, usize) -> u8;
-#[cfg(feature = "engine-hook-probe")]
-type TerrainBoundsStageFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> u32;
-#[cfg(feature = "engine-hook-probe")]
-type TerrainMapBuildFn = unsafe extern "thiscall" fn(usize, u32, u32, u32, u32) -> u32;
-#[cfg(feature = "engine-hook-probe")]
-type ReadBe32Fn = unsafe extern "cdecl" fn(usize, usize, u32) -> u8;
-#[cfg(feature = "engine-hook-probe")]
-type EcoGameInitFn = unsafe extern "thiscall" fn(usize, usize, usize, usize) -> u8;
-
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_SEND_REGION_LOAD_RESULT: OnceLock<SendRegionLoadResultFn> = OnceLock::new();
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_END_REGION_LOAD: OnceLock<EndRegionLoadFn> = OnceLock::new();
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_MAP_BOUNDS_PROPERTY: OnceLock<MapBoundsPropertyFn> = OnceLock::new();
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_TERRAIN_BOUNDS_STAGE: OnceLock<TerrainBoundsStageFn> = OnceLock::new();
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_TERRAIN_MAP_BUILD: OnceLock<TerrainMapBuildFn> = OnceLock::new();
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_READ_BE32: OnceLock<ReadBe32Fn> = OnceLock::new();
-#[cfg(feature = "engine-hook-probe")]
-static ORIG_ECO_GAME_INIT: OnceLock<EcoGameInitFn> = OnceLock::new();
-
-/// Read a little-endian `i32` through the bounded memory helper.
-#[cfg(feature = "engine-hook-probe")]
-fn read_i32_at(address: usize) -> Option<i32> {
-    let mut raw = [0u8; 4];
-    read_bytes_exact(address, &mut raw).then(|| i32::from_le_bytes(raw))
-}
 
 /// Read a little-endian `u32` through the bounded memory helper.
-#[cfg(feature = "engine-hook-probe")]
 fn read_u32_at(address: usize) -> Option<u32> {
     let mut raw = [0u8; 4];
     read_bytes_exact(address, &mut raw).then(|| u32::from_le_bytes(raw))
 }
 
-/// Log one probe record line.
-#[cfg(feature = "engine-hook-probe")]
-fn log_probe_record(record: &str) {
-    crate::win32_loader::emit_log(
-        simoder_core::LogLevel::Info,
-        simoder_core::LogSourceType::Loader,
-        "simoder.region.probe",
-        record,
-    );
+/// Read one byte through the bounded memory helper.
+fn read_u8_at(address: usize) -> Option<u8> {
+    let mut raw = [0u8; 1];
+    read_bytes_exact(address, &mut raw).then_some(raw[0])
 }
 
-/// `SC::cGameAppMode::SendRegionLoadResult` observer: logs the result code and caller.
+type SendRegionLoadResultFn = unsafe extern "stdcall" fn(u32) -> u32;
+type EndRegionLoadFn = unsafe extern "thiscall" fn(usize, u32, u32) -> u32;
+type ForestTopDownTexturesFn = unsafe extern "thiscall" fn(usize, u32, u32);
+type TerrainPageUpdateFn = unsafe extern "thiscall" fn(usize, u32, u32);
+
+static ORIG_SEND_REGION_LOAD_RESULT: OnceLock<SendRegionLoadResultFn> = OnceLock::new();
+static ORIG_END_REGION_LOAD: OnceLock<EndRegionLoadFn> = OnceLock::new();
+static ORIG_FOREST_TOP_DOWN_TEXTURES: OnceLock<ForestTopDownTexturesFn> = OnceLock::new();
+static ORIG_TERRAIN_PAGE_UPDATE: OnceLock<TerrainPageUpdateFn> = OnceLock::new();
+
+/// Native instance-gate adopter: activate the profile provisioned for the state being initialized.
+///
+/// The emitted `cEcoGame::InitGame` gate publishes `[cEcoGame+0x3D4]` into
+/// [`super::ActiveRegionScalars::city_environment`] and then calls this slot, so the adopter reads
+/// the just-published word instead of receiving an argument (the emitted call stays a bare
+/// `call dword ptr [slot]`). A UI-click load never runs the native host's
+/// `publish_load_dispatch_city_scope`, so this is the earliest point the engine names the loaded
+/// city's environment; activating its provisioned profile here lets the gate apply the custom
+/// dimensions instead of replaying retail and failing the state read.
+///
+/// It only ever *activates* a provisioned custom environment; an unprovisioned id leaves the
+/// registry untouched and the gate below fails closed, so a vanilla city still replays retail and
+/// never inherits the previous city's dimensions.
 ///
 /// # Safety
 ///
-/// Only reachable through the caller-capture stub + `E9` detour: the verified `stdcall` argument
-/// and return convention (`ret 4`) are preserved, and the trampoline replays the verified entry.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "stdcall" fn hook_send_region_load_result(result: u32) -> u32 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
+/// Only reachable from the emitted gate on the game thread. All general-purpose registers and
+/// `EFLAGS` are saved around the call, the function reads only Simoder's atomics and registry, and
+/// it never calls back into retail game code.
+// SAFETY: Emitted `cdecl` detour target with no arguments; reached only through the verified `E9` detour and touches only Simoder atomics and registry.
+unsafe extern "cdecl" fn adopt_state_environment_from_state_header() {
+    let registry = global_region_registry();
+    // Every `cEcoGame::InitGame` is a city ↔ region terrain-context transition. Request one
+    // forest top-down invalidation generation so the next render pass forces every active page's
+    // EcoMap to be re-stamped and its forest render target re-baked (with a clear) from the new
+    // context.
+    super::forest_rt::request_forest_rebake();
+    // Registered list captured once for the refusal and the deferred failure attribution below; a
+    // registry edit cannot change the list mid-`InitGame` (both run on the game thread).
+    let registered = registry.registered_environment_ids();
+    // Every `cEcoGame::InitGame` starts a new load epoch, so the production gate diagnostics can
+    // rate-limit themselves to one line per gate identity (and one acceptance line) per load even
+    // though the process-wide gate sites run dozens of times after this point.
+    let _ = super::gate_log::begin_load();
+    // Pending refusal/cause belong to the load epoch that set them; a new `InitGame` starts fresh.
+    super::load_diagnostics::clear_pending_load_causes();
+    let environment = registry
+        .active_scalars()
+        .city_environment
+        .load(Ordering::Acquire);
+    // A declared-region alias provisioned on more than one profile (the Schema-4 donor site-0
+    // group `0x6BEC5DFF` used by every installed region) cannot identify one region's profile.
+    // Its site-0 state must keep the retail layout and leave the active city's profile, scope,
+    // side, UV upload and chunk space untouched.
+    let shared_alias = registry.state_environment_is_shared_alias(environment);
+    // Capture both sides of the scope publication for the diagnostics line: a failed load must
+    // name the previous city's scope and the one this instance gate published. The mapping
+    // is resolved before the adoption because an accepted region alias publishes its **owning
+    // profile's** city environment, so the line must name both ids.
+    let scope_previous = registry.city_scope();
+    let owner = registry.state_environment_owner(environment);
+    // A declared `2 km` custom city is dimensionally vanilla yet still a custom environment: the
+    // adopter must accept it (and decide its alias layout) so the emitted gate opens and the
+    // authored state is not read under the retail replay path. A plain registered vanilla profile
+    // stays non-custom (`state_environment_is_custom` is false).
+    let owner_is_custom = registry.state_environment_is_custom(environment);
+    // Crash guard: an unregistered state environment is only
+    // safe to fall back to retail when the saved state is retail-sized (`128 x 128` maps). The
+    // state header cannot expose the map side at `InitGame`; read the matching saved city states
+    // from disk (same bounded walk as `alias_state_layout`). Any custom-size match means loading
+    // the state under vanilla dims would crash the engine, so the load is refused instead.
+    // Side effects (record + ring + pending refusal + pending cause) happen inside
+    // `refuse_unknown_custom_state`; the `Some` value only gates the deferred attribution below so
+    // the refusal identity is not overwritten by the generic state-header cause.
+    let refused_custom_state = if owner.is_none() && environment != 0 && !shared_alias {
+        simcity_save_root().and_then(|save_root| {
+            let mut custom = saved_city_states_for_environment(save_root, environment)
+                .into_iter()
+                .filter_map(|saved| {
+                    let side = super::load_diagnostics::unknown_custom_state_side(
+                        environment,
+                        false,
+                        saved.first_map_side,
+                    )?;
+                    Some((saved, side))
+                })
+                .collect::<Vec<_>>();
+            custom.sort_by_key(|(saved, side)| (saved.region, saved.city, *side));
+            custom.pop().map(|(saved, side)| {
+                super::load_diagnostics::refuse_unknown_custom_state(
+                    environment,
+                    side,
+                    Some(saved.region),
+                    Some(saved.city),
+                    &registered,
+                )
+            })
+        })
+    } else {
+        None
+    };
+    if shared_alias {
+        let runtime = crate::proxy_ffi::global_simoder_runtime();
+        let active_region = crate::win32_ui_sync::last_load_dispatch_region().or_else(|| {
+            runtime
+                .active_region()
+                .and_then(|id| id.trim().parse::<u32>().ok())
+                .filter(|id| *id != 0)
+        });
+        let decision = alias_state_layout_for_alias_sharing(
+            simcity_save_root(),
+            environment,
+            active_region,
+            true,
+            std::time::SystemTime::now(),
+        );
+        // An existing saved profile-side site-0 state (for example the 8 km SuperFlat region 67
+        // whose site-0 state carries 512-side maps) must still be read at its serialized side. A
+        // fresh/short state stays on the retail layout; a non-authoritative
+        // `NewestRegionState` never selects the shared alias so a fresh 4 km region can never pick
+        // up another region's 8 km state. The preparation never
+        // publishes a scope, defers a UV upload or switches the chunk renderer world space.
+        let site_layout = registry.prepare_shared_alias_site_state(
+            environment,
+            decision.observed_side,
+            decision.source,
+        );
+        let side_text = decision
+            .observed_side
+            .map_or_else(|| "unknown".to_string(), |side| side.to_string());
+        let active_text = decision
+            .active_region
+            .map_or_else(|| "none".to_string(), |region| region.to_string());
+        let (expected_side, site_suffix) = match site_layout {
+            super::profile::SharedAliasSiteLayout::Retail => ("retail".to_string(), String::new()),
+            super::profile::SharedAliasSiteLayout::ActiveProfile
+            | super::profile::SharedAliasSiteLayout::ProvisionedProfile => (
+                side_text.clone(),
+                format!(" site0={}", site_layout.as_str()),
+            ),
+        };
+        crate::win32_loader::emit_log(
+            simoder_core::LogLevel::Info,
+            simoder_core::LogSourceType::Loader,
+            "simoder.region",
+            &format!(
+                "region-alias layout={} state_side={side_text} expected_side={expected_side} \
+                 source={} env=0x{environment:08X} profile=shared alias=0x{environment:08X} \
+                 active_region={active_text}{site_suffix}",
+                decision.layout.as_str(),
+                decision.source.as_str(),
+            ),
+        );
+        return;
+    }
+    // A custom region's site-0 state is either the fresh `128 x 128` package bootstrap or a saved
+    // state with the profile's `eco_side` maps. Resolve which one is on disk before adopting the
+    // state environment so a freshly created region keeps its region instance retail and the
+    // following city instance opens the profile.
+    let alias_decision = owner.as_ref().and_then(|(profile_env, profile)| {
+        (u64::from(environment) != *profile_env && owner_is_custom).then(|| {
+            let runtime = crate::proxy_ffi::global_simoder_runtime();
+            let active_region = crate::win32_ui_sync::last_load_dispatch_region().or_else(|| {
+                runtime
+                    .active_region()
+                    .and_then(|id| id.trim().parse::<u32>().ok())
+                    .filter(|id| *id != 0)
+            });
+            let decision = alias_state_layout(
+                simcity_save_root(),
+                environment,
+                active_region,
+                std::time::SystemTime::now(),
+            );
+            (decision, *profile_env, profile.eco_side())
+        })
+    });
+    let layout = match alias_decision {
+        Some((decision, _, _)) => match decision.layout {
+            AliasStateLayout::Bootstrap => StateEnvironmentLayout::AliasBootstrap,
+            AliasStateLayout::Profile => StateEnvironmentLayout::Profile,
+            // A shared alias is handled by the early return above; keep the fallback retail.
+            AliasStateLayout::SharedRetail => StateEnvironmentLayout::AliasBootstrap,
+        },
+        None => StateEnvironmentLayout::Profile,
+    };
+    // Whether this state header's environment was accepted for the profile layout; an accepted
+    // custom environment publishes the owning profile's scope below, anything else clears it.
+    let accepted = layout == StateEnvironmentLayout::Profile && owner_is_custom;
+    // Deferred load-failure attribution: the adopter runs in the shipped build before any
+    // per-map read, so it is the first place that knows whether the state-header environment was
+    // accepted. A custom-size refusal already stored its own cause + `outcome=refuse` record above;
+    // otherwise an absent environment (`no-environment-source`) or an unregistered environment
+    // (`unknown-state-environment`) is stored as a pending cause with the registered list. It is
+    // **not** logged here: a retail-size or map-less state with an unregistered environment falls
+    // back quietly (false-positive WARN fix — `city-scope custom=false …
+    // reason=environment-unregistered` already explains it), and only a failed `load-result` record
+    // consumes the cause and names it. A registered environment (accepted or a deliberate vanilla
+    // replay) stores nothing.
+    if refused_custom_state.is_none()
+        && let Some(cause) =
+            super::load_diagnostics::state_header_failure_cause(environment, accepted, &registered)
+    {
+        super::load_diagnostics::set_pending_load_cause(cause);
+    }
+    let mapping = match &owner {
+        Some((profile_env, profile)) => {
+            let alias = if u64::from(environment) == *profile_env {
+                "none".to_string()
+            } else {
+                format!("0x{environment:08X}")
+            };
+            format!(
+                "alias={alias} profile_env=0x{profile_env:08X} side={} variant={}",
+                profile.side_meters(),
+                profile.layer_variant(),
+            )
+        }
+        None => "alias=none profile_env=none".to_string(),
+    };
+    if let Some((decision, profile_env, expected_side)) = alias_decision {
+        let side_text = decision
+            .observed_side
+            .map_or_else(|| "unknown".to_string(), |side| side.to_string());
+        let active_text = decision
+            .active_region
+            .map_or_else(|| "none".to_string(), |region| region.to_string());
+        crate::win32_loader::emit_log(
+            simoder_core::LogLevel::Info,
+            simoder_core::LogSourceType::Loader,
+            "simoder.region",
+            &format!(
+                "region-alias layout={} state_side={side_text} expected_side={expected_side} \
+                 source={} env=0x{environment:08X} profile=0x{profile_env:08X} \
+                 alias=0x{environment:08X} active_region={active_text}",
+                decision.layout.as_str(),
+                decision.source.as_str(),
+            ),
+        );
+    }
+    let profile = registry.adopt_state_environment_with_layout(environment, layout);
+    // The adopter runs before the emitted gate compares and has just published/adopted the state
+    // environment, so the registry words are exactly the ones the gate tests: re-running the
+    // decision here names the branch a successful load takes, once per load.
+    super::gate_log::log_instance_gate_accept();
+    let scope_current = registry.city_scope();
+    let scope_text = |scope: Option<u32>| {
+        scope.map_or_else(|| "none".to_string(), |value| format!("0x{value:08X}"))
+    };
+    // An accepted state environment publishes the owning profile's scope (activation, or an
+    // idempotent confirmation of a scope that was cleared since); anything else clears it.
+    let (reason, side, adopted_profile) = if accepted {
+        let reason = if profile.is_some() {
+            "instance-gate-adoption"
+        } else {
+            "instance-gate-confirmed"
+        };
+        (
+            reason,
+            owner
+                .as_ref()
+                .map_or(super::profile::VANILLA_CITY_SIDE_METERS, |(_, profile)| {
+                    profile.side_meters()
+                }),
+            owner.as_ref().map(|(_, profile)| *profile),
+        )
+    } else {
+        (
+            "instance-gate-cleared",
+            super::profile::VANILLA_CITY_SIDE_METERS,
+            None,
+        )
+    };
+    let world_environment = super::activation::city_world_environment(
+        environment,
+        owner.as_ref().map(|(profile_env, _)| *profile_env),
+    );
+    if scope_previous == scope_current {
+        // Re-initializing the already-active custom region (for example Play from Region View after
+        // the region map adopted the profile scope) publishes the same scope, so no `city-scope`
+        // line is due; the chunk renderer and reserved uniform scope must still return to City
+        // space. The state header's environment may be the profile's
+        // declared alias rather than the profile environment itself; accepting the instance gate
+        // is what permits the city load, so the switch must not depend on `environment` equalling
+        // the profile environment.
+        if accepted {
+            let is_custom = registry.is_city_scope_custom();
+            crate::region_engine::region_uv::defer_city_scope(is_custom, side);
+            crate::chunk_renderer::runtime::switch_world_space(
+                crate::chunk_renderer::ChunkWorldSpace::City {
+                    environment: world_environment,
+                    side_meters: side,
+                },
+                adopted_profile.as_ref(),
+                "instance-gate",
+            );
+        }
+        return;
+    }
+    let is_custom = registry.is_city_scope_custom();
+    // Defer constant-bank upload to the D3D9 render thread (`AUD-D3D9-M4`): never invoke
+    // `IDirect3DDevice9::SetVertexShaderConstantF` synchronously from `cEcoGame::InitGame`.
+    crate::region_engine::region_uv::defer_city_scope(is_custom, side);
+    crate::chunk_renderer::runtime::switch_world_space(
+        crate::chunk_renderer::ChunkWorldSpace::City {
+            environment: world_environment,
+            side_meters: side,
+        },
+        adopted_profile.as_ref(),
+        "instance-gate",
+    );
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &format!(
+            "city-scope custom={} env=0x{environment:08X} side={side} source=state-header \
+             reason={reason} {mapping} scope_prev={} scope_new={} scope_source=instance-gate",
+            is_custom,
+            scope_text(scope_previous),
+            scope_text(scope_current),
+        ),
+    );
+}
 
-    let caller_va = bounds_probe::SEND_RESULT_CALLER.load(Ordering::Acquire);
+/// Mark every active `cTerrainPage` forest target dirty for a requested terrain-context change.
+///
+/// Walks the live page list through the verified offsets from
+/// [`super::forest_rt`] (`[forest+0xf4]` region pointer, `region+0x23440` list sentinel, node next
+/// at `+0x0`, page at `+0x8`) and sets each active page's dirty byte (`page+0x54`, proven by
+/// `cTerrainPage::Update` `0x0080_C0C0`) when it is currently zero. Every read is bounded through
+/// [`read_bytes_exact`]; the page-list walk is capped at
+/// [`super::forest_rt::PAGE_LIST_WALK_GUARD`] nodes and stops at the first unreadable node
+/// (earlier writes remain applied). This runs only once per requested context generation, never on
+/// the steady-state per-frame path. Only `global_region_registry().is_custom_active()` callers
+/// invoke it, so a vanilla session keeps the retail stage machine unchanged.
+///
+/// # Safety
+///
+/// Runs on the game's render thread from the entry detours on `cTerrainForest2::RenderTopDownTreeTextures`
+/// or `cTerrainPage::Update`; the page and list pointers belong to the live engine pool and are
+/// only written after a bounded read proved the dirty byte address is mapped.
+// SAFETY: `forest` must be a live `cForest` object; page and list pointers are read only after bounded mapped-memory checks before any write.
+unsafe fn mark_forest_pages_dirty(forest: usize) -> usize {
+    use super::forest_rt::{
+        PAGE_DIRTY_OFFSET, PAGE_LIST_NEXT_OFFSET, PAGE_LIST_OFFSET, PAGE_LIST_PAGE_OFFSET,
+        PAGE_LIST_WALK_GUARD, PAGE_LOAD_STAGE_OFFSET, TERRAIN_REGION_POINTER_OFFSET,
+        forest_page_needs_dirty,
+    };
+
+    let Some(region) =
+        read_u32_at(forest.wrapping_add(TERRAIN_REGION_POINTER_OFFSET)).map(|value| value as usize)
+    else {
+        return 0;
+    };
+    if region == 0 {
+        return 0;
+    }
+    let sentinel = region.wrapping_add(PAGE_LIST_OFFSET);
+    let Some(mut node) = read_u32_at(sentinel).map(|value| value as usize) else {
+        return 0;
+    };
+    let mut walked = 0usize;
+    let mut marked = 0usize;
+    while node != 0 && node != sentinel && walked < PAGE_LIST_WALK_GUARD {
+        walked += 1;
+        let Some(next) =
+            read_u32_at(node.wrapping_add(PAGE_LIST_NEXT_OFFSET)).map(|value| value as usize)
+        else {
+            break;
+        };
+        let Some(page) =
+            read_u32_at(node.wrapping_add(PAGE_LIST_PAGE_OFFSET)).map(|value| value as usize)
+        else {
+            break;
+        };
+        if page != 0 {
+            let Some(stage) = read_u32_at(page.wrapping_add(PAGE_LOAD_STAGE_OFFSET)) else {
+                break;
+            };
+            if forest_page_needs_dirty(stage, true) {
+                let dirty = page.wrapping_add(PAGE_DIRTY_OFFSET);
+                match read_u8_at(dirty) {
+                    Some(0) => {
+                        // SAFETY: The bounded read above proved `dirty` is a mapped byte in the
+                        // active game page; this runs on the render thread that owns the page list.
+                        unsafe { write_unaligned(dirty as *mut u8, 1) };
+                        marked += 1;
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        }
+        node = next;
+    }
+    marked
+}
+
+/// Entry detour for `cTerrainForest2::RenderTopDownTreeTextures` (`RVA 0x007F_FEF0`).
+///
+/// Applies a requested terrain-context generation once and marks every active page dirty. The
+/// steady-state pass does no memory reads: when no generation is pending it only forwards the
+/// verified `__thiscall` call to the retail trampoline. Stage-7 `Create` marking is owned by
+/// [`observe_terrain_page_update`], so a `Create` is still followed by one clearing `EcoMapUpdate`.
+///
+/// # Safety
+///
+/// Only reachable through the loader's verified `E9` detour on the live `10.3.6.0` image, on the
+/// game's render thread. The receiver and both stack arguments are forwarded unchanged to the
+/// trampoline, which replays the verified six-byte prologue and returns through the retail
+/// epilogue.
+// SAFETY: Detour target invoked with the verified `thiscall` receiver and two stack arguments; `this` is a live terrain object and the trampoline replays the verified six-byte prologue.
+unsafe extern "thiscall" fn observe_forest_top_down_textures(this: usize, arg1: u32, arg2: u32) {
+    if global_region_registry().is_custom_active()
+        && let Some(generation) = super::forest_rt::take_forest_rebake_generation()
+    {
+        // SAFETY: `this` is the live `cTerrainForest2` receiver of the verified `10.3.6.0`
+        // entry and runs on the render thread that owns the active page list; the helper
+        // validates every pointer through bounded reads before writing a page dirty byte.
+        let marked = unsafe { mark_forest_pages_dirty(this) };
+        crate::win32_loader::emit_log(
+            simoder_core::LogLevel::Info,
+            simoder_core::LogSourceType::Loader,
+            "simoder.region",
+            &format!("REGION_FOREST rebake generation={generation} pages_marked={marked}"),
+        );
+    }
+    if let Some(original) = ORIG_FOREST_TOP_DOWN_TEXTURES.get().copied() {
+        // SAFETY: The trampoline replays the verified retail prologue and is entered with the
+        // receiver and both original stack arguments unchanged.
+        unsafe { original(this, arg1, arg2) };
+    }
+}
+
+/// Entry detour for `cTerrainPage::Update` (`RVA 0x0080_C0C0`).
+///
+/// Marks a page that is about to advance out of load stage `7` (`Create`) with the dirty byte
+/// `page+0x54`, so after `Create` the existing `cTerrainPage::Update` stage `9` branch triggers
+/// `StampTheMaps` and the clearing `RenderTopDownTextureForEcoMapUpdate`. The retail stage machine
+/// then runs unchanged through the trampoline.
+///
+/// # Safety
+///
+/// Only reachable through the loader's verified `E9` detour on the live `10.3.6.0` image, on the
+/// game's render thread. The receiver and both stack arguments are forwarded unchanged to the
+/// trampoline, which replays the verified six-byte prologue and returns through `ret 8`.
+// SAFETY: Detour target invoked with the verified `thiscall` receiver and two stack arguments; `this` is a live terrain page and the trampoline replays the verified prologue with `ret 8`.
+unsafe extern "thiscall" fn observe_terrain_page_update(this: usize, arg1: u32, arg2: u32) {
+    use super::forest_rt::{PAGE_DIRTY_OFFSET, PAGE_LOAD_STAGE_OFFSET, forest_page_needs_dirty};
+
+    if global_region_registry().is_custom_active() {
+        // SAFETY: `this` is the live `cTerrainPage` receiver passed in ECX to the verified
+        // `10.3.6.0` `cTerrainPage::Update` entry; `+0x44` is its verified u32 load-stage field and
+        // `+0x54` its verified dirty byte. Both are direct in-process accesses on the same render
+        // thread (no syscall on the per-frame path).
+        let stage = unsafe {
+            std::ptr::read_unaligned(this.wrapping_add(PAGE_LOAD_STAGE_OFFSET) as *const u32)
+        };
+        if forest_page_needs_dirty(stage, false) {
+            // SAFETY: Same live receiver and verified dirty-byte offset; the page is owned by
+            // the render thread until the retail Update body runs below.
+            unsafe {
+                write_unaligned(this.wrapping_add(PAGE_DIRTY_OFFSET) as *mut u8, 1);
+            }
+        }
+    }
+    if let Some(original) = ORIG_TERRAIN_PAGE_UPDATE.get().copied() {
+        // SAFETY: The trampoline replays the verified retail prologue and is entered with the
+        // receiver and both original stack arguments unchanged.
+        unsafe { original(this, arg1, arg2) };
+    }
+}
+
+/// Passive `SC::cGameAppMode::SendRegionLoadResult` observer.
+///
+/// Installed as an entry detour that forwards the verified `stdcall` argument to the trampoline and
+/// emits the mapped `region-load stage=load-result` line through
+/// [`super::load_diagnostics::emit_load_result_line`] (`0` -> `10013`, `3` -> `100142`, every other
+/// result -> `10014` + telemetry `102`).
+///
+/// # Safety
+///
+/// Only reachable through the emitted `E9` detour: the verified `stdcall` argument and return
+/// convention (`ret 4`) are preserved, and the trampoline replays the verified entry.
+// SAFETY: Emitted `E9` detour target with the verified `stdcall` `(u32) -> u32` (`ret 4`) contract; arguments and return value are passed through unchanged.
+unsafe extern "stdcall" fn observe_send_region_load_result(result: u32) -> u32 {
+    // A refused custom-size state must take the game's load-failure path (`result=1` -> message
+    // `10014` + telemetry `102`) instead of entering the city; both load-result seams peek the
+    // current load epoch's pending refusal so whichever fires first reports the same failure.
+    let pending = super::load_diagnostics::pending_load_refusal();
+    let result = super::load_diagnostics::load_result_for_refusal(result, pending.as_ref());
     let output = match ORIG_SEND_REGION_LOAD_RESULT.get().copied() {
         // SAFETY: The trampoline reproduces the verified retail entry for the forwarded argument.
         Some(original) => unsafe { original(result) },
         None => 0,
     };
-    log_probe_record(
-        &bounds_probe::LoadResultSample {
-            caller_va,
-            result,
-        }
-        .record(),
+    super::load_diagnostics::emit_load_result_line(
+        result,
+        pending
+            .as_ref()
+            .and_then(|refusal| refusal.region_id)
+            .or_else(crate::win32_ui_sync::last_load_dispatch_region),
+        pending.as_ref().and_then(|refusal| refusal.city_uid),
     );
     output
 }
 
-/// `SC::cGameAppMode::EndRegionLoad` observer: logs the caller, both arguments and post-return
-/// state fields of `cGameAppMode`.
+/// Passive `SC::cGameAppMode::EndRegionLoad` observer.
+///
+/// The outer load boundary forwards its first argument to `SendRegionLoadResult`; observing both
+/// seams ensures the mapped result line is still emitted if that forwarding changes. The bounded
+/// `(load epoch, region, result)` ledger in [`super::load_diagnostics`] keeps the pair to one line
+/// per load.
 ///
 /// # Safety
 ///
-/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
-/// two stack arguments and `ret 8` convention are preserved, and the trampoline replays the entry.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "thiscall" fn hook_end_region_load(this: usize, result: u32, flag: u32) -> u32 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
-
-    let caller_va = bounds_probe::END_LOAD_CALLER.load(Ordering::Acquire);
+/// Only reachable through the emitted `E9` detour: the verified `thiscall` receiver, two stack
+/// arguments and `ret 8` convention are preserved, and the trampoline replays the entry.
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `(this, u32, u32) -> u32` (`ret 8`) contract; receiver and arguments come from the retail caller.
+unsafe extern "thiscall" fn observe_end_region_load(this: usize, result: u32, flag: u32) -> u32 {
+    let pending = super::load_diagnostics::pending_load_refusal();
+    let result = super::load_diagnostics::load_result_for_refusal(result, pending.as_ref());
     let output = match ORIG_END_REGION_LOAD.get().copied() {
         // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
         Some(original) => unsafe { original(this, result, flag) },
         None => 0,
     };
-    let state = read_u32_at(this + 0x17C)
-        .zip(read_u32_at(this + 0x180))
-        .zip(read_u32_at(this + 0x1EC))
-        .map(|((pending, code), loading)| [pending, code, loading]);
-    log_probe_record(
-        &bounds_probe::EndRegionLoadSample {
-            caller_va,
-            this_ptr: this,
-            result,
-            flag,
-            state,
-        }
-        .record(),
+    super::load_diagnostics::emit_load_result_line(
+        result,
+        pending
+            .as_ref()
+            .and_then(|refusal| refusal.region_id)
+            .or_else(crate::win32_ui_sync::last_load_dispatch_region),
+        pending.as_ref().and_then(|refusal| refusal.city_uid),
     );
     output
-}
-
-/// `MapBounds` property-array observer: logs the script property values terrain code still reads.
-///
-/// # Safety
-///
-/// Only reachable through the caller-capture stub + `E9` detour: the verified `cdecl` layout (four
-/// stack arguments, caller cleanup, `AL` result) is preserved, and the trampoline replays the
-/// verified entry. The two out-parameters are only ever dereferenced through `read_*_at`.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "cdecl" fn hook_map_bounds_property(
-    manager: usize,
-    property_id: u32,
-    out_count: usize,
-    out_data: usize,
-) -> u8 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
-
-    let caller_va = bounds_probe::MAP_BOUNDS_CALLER.load(Ordering::Acquire);
-    let result = match ORIG_MAP_BOUNDS_PROPERTY.get().copied() {
-        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
-        Some(original) => unsafe { original(manager, property_id, out_count, out_data) },
-        None => 0,
-    };
-    if property_id == bounds_probe::MAP_BOUNDS_PROPERTY_ID {
-        let count = read_i32_at(out_count);
-        let values = read_u32_at(out_data)
-            .and_then(|data| {
-                read_i32_at(data as usize).zip(read_i32_at(data as usize + 4))
-            })
-            .map(|(x, y)| [x, y]);
-        log_probe_record(
-            &bounds_probe::MapBoundsReadSample {
-                caller_va,
-                count,
-                values,
-                ok: result != 0,
-            }
-            .record(),
-        );
-    }
-    result
-}
-
-/// Terrain bounds stage observer: logs the caller, `this` and the three forwarded arguments.
-///
-/// # Safety
-///
-/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
-/// three stack arguments and `ret 12` convention are preserved.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "thiscall" fn hook_terrain_bounds_stage(
-    this: usize,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-) -> u32 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
-
-    let caller_va = bounds_probe::TERRAIN_STAGE_CALLER.load(Ordering::Acquire);
-    log_probe_record(
-        &bounds_probe::TerrainStageSample {
-            caller_va,
-            this_ptr: this,
-            args: [arg1, arg2, arg3],
-        }
-        .record(),
-    );
-    match ORIG_TERRAIN_BOUNDS_STAGE.get().copied() {
-        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
-        Some(original) => unsafe { original(this, arg1, arg2, arg3) },
-        None => 0,
-    }
-}
-
-/// Terrain map builder observer: logs the mip-size stage's computed map dimensions.
-///
-/// # Safety
-///
-/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
-/// four stack arguments and `ret 16` convention are preserved.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "thiscall" fn hook_terrain_map_build(
-    this: usize,
-    width: u32,
-    height: u32,
-    count: u32,
-    mip_count: u32,
-) -> u32 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
-
-    let caller_va = bounds_probe::TERRAIN_MAP_CALLER.load(Ordering::Acquire);
-    let output = match ORIG_TERRAIN_MAP_BUILD.get().copied() {
-        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
-        Some(original) => unsafe { original(this, width, height, count, mip_count) },
-        None => 0,
-    };
-    let dims = read_i32_at(this + 0x10)
-        .zip(read_i32_at(this + 0x14))
-        .zip(read_i32_at(this + 0x18))
-        .zip(read_i32_at(this + 0x1C))
-        .map(|(((a, b), c), d)| [a, b, c, d]);
-    log_probe_record(
-        &bounds_probe::TerrainMapSample {
-            caller_va,
-            this_ptr: this,
-            args: [width, height, count, mip_count],
-            dims,
-        }
-        .record(),
-    );
-    output
-}
-
-/// Big-endian stream reader observer: logs the raw serialized EcoMap cell count that the per-map
-/// check at `0x00618030` compares with `width * height`.
-///
-/// # Safety
-///
-/// Only reachable through the caller-capture stub + `E9` detour: the verified `cdecl` layout
-/// (three stack arguments, caller cleanup, `AL` result) is preserved, and the trampoline replays
-/// the verified entry. The out-parameter is only dereferenced through `read_u32_at`.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "cdecl" fn hook_read_be32(stream: usize, out: usize, skip_swap: u32) -> u8 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
-
-    let caller_va = bounds_probe::READ_BE32_CALLER.load(Ordering::Acquire);
-    let result = match ORIG_READ_BE32.get().copied() {
-        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
-        Some(original) => unsafe { original(stream, out, skip_swap) },
-        None => 0,
-    };
-    let caller_rva = caller_va.wrapping_sub(bounds_probe::image_base());
-    let (header_start, header_end) = bounds_probe::ECO_GAME_HEADER_READ_RANGE;
-    if (header_start..=header_end).contains(&caller_rva) {
-        log_probe_record(
-            &bounds_probe::EcoStreamHeaderSample {
-                caller_va,
-                value: read_u32_at(out),
-                ok: result != 0,
-            }
-            .record(),
-        );
-    }
-    if caller_rva == bounds_probe::MAP_COUNT_READ_CALLER_RVA {
-        log_probe_record(
-            &bounds_probe::MapCountReadSample {
-                caller_va,
-                count: read_u32_at(out),
-                ok: result != 0,
-            }
-            .record(),
-        );
-    }
-    result
-}
-
-/// `cEcoGame::InitGame` observer: logs the caller, instance and three factory arguments.
-///
-/// # Safety
-///
-/// Only reachable through the caller-capture stub + `E9` detour: the verified `thiscall` receiver,
-/// three stack arguments and `ret 0Ch` convention are preserved, and the trampoline replays the
-/// verified entry.
-#[cfg(feature = "engine-hook-probe")]
-unsafe extern "thiscall" fn hook_eco_game_init(
-    this: usize,
-    arg1: usize,
-    arg2: usize,
-    arg3: usize,
-) -> u8 {
-    use crate::region_engine::bounds_probe;
-    use std::sync::atomic::Ordering;
-
-    let caller_va = bounds_probe::INIT_CALLER.load(Ordering::Acquire);
-    let result = match ORIG_ECO_GAME_INIT.get().copied() {
-        // SAFETY: The trampoline reproduces the verified retail entry for the forwarded arguments.
-        Some(original) => unsafe { original(this, arg1, arg2, arg3) },
-        None => 0,
-    };
-    let fields = read_u32_at(this + 0x10)
-        .zip(read_u32_at(this + 0x14))
-        .zip(read_u32_at(this + 0x404))
-        .zip(read_u32_at(this + 0x3D4))
-        .zip(read_u32_at(this + 0x544))
-        .map(|((((scripts, at14), at404), at3d4), at544)| [scripts, at14, at404, at3d4, at544]);
-    log_probe_record(
-        &bounds_probe::EcoGameInitSample {
-            caller_va,
-            this_ptr: this,
-            args: [arg1, arg2, arg3],
-            fields,
-        }
-        .record(),
-    );
-    result
 }
 
 /// `cZoningGrid::Init` detour: bind or drop the RAII external chunk buffer for `this`.
@@ -726,6 +859,7 @@ unsafe extern "thiscall" fn hook_eco_game_init(
 /// Only reachable through the emitted `E9` detour, which preserves the verified
 /// `cZoningGrid::Init` `thiscall` layout: `ECX = this`, then five `f32` stack arguments in the
 /// order declared here. `this` must be a live `cZoningGrid` instance.
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `cZoningGrid::Init` layout (`ECX = this` plus five `f32` stack arguments); `this` is a live `cZoningGrid`.
 unsafe extern "thiscall" fn hook_zoning_grid_init(
     this: usize,
     min_x: f32,
@@ -734,103 +868,16 @@ unsafe extern "thiscall" fn hook_zoning_grid_init(
     max_z: f32,
     chunk_size: f32,
 ) -> usize {
-    if let Some(profile) = global_region_registry().active_profile() {
+    if let Some(profile) = global_region_registry().active_city_scope_profile() {
         let _ = global_zoning_grid_manager().allocate_for_grid(this, min_x, min_z, &profile);
-        #[cfg(feature = "zoning-grid-probe")]
-        if let Some((grid_side, chunk_count, byte_size)) =
-            global_zoning_grid_manager().with_grid(this, |grid| {
-                (grid.grid_side(), grid.chunk_count(), grid.byte_size())
-            })
-        {
-            crate::win32_loader::emit_log(
-                simoder_core::LogLevel::Info,
-                simoder_core::LogSourceType::Loader,
-                "simoder.region",
-                &format!(
-                    "ZONING_GRID_PROBE init this=0x{this:08X} gridSide={grid_side} chunks={chunk_count} bytes={byte_size}"
-                ),
-            );
-        }
     } else {
         let _ = global_zoning_grid_manager().release_grid(this);
-    }
-    #[cfg(feature = "engine-hook-probe")]
-    {
-        // Nothing is logged here: the retail body has not filled the layout fields yet, and the first
-        // probe run reported a garbage `origin` for exactly this reason.
     }
     let Some(orig) = ORIG_ZONING_INIT.get().copied() else {
         return this;
     };
     // SAFETY: Forwards exact `thiscall` arguments to the verified `cZoningGrid::Init` trampoline.
-    let result = unsafe { orig(this, min_x, min_z, max_x, max_z, chunk_size) };
-    #[cfg(feature = "engine-hook-probe")]
-    probe_zoning_layout(this, min_x, min_z, max_x, max_z, chunk_size);
-    result
-}
-
-/// Log the retail `cZoningGrid` layout fields and the arguments `Init` received.
-///
-/// Read-only observation for stage 2 of `MiamiCenter/Simoder#41`: the raster step, the grid origin and
-/// the two float constants the retail body scales with are the three facts the analysis image cannot
-/// supply (it keeps only executable sections). Every read is bounded through `read_bytes_exact`, and a
-/// failed read yields `NaN` rather than a guess.
-#[cfg(feature = "engine-hook-probe")]
-fn probe_zoning_layout(
-    this: usize,
-    min_x: f32,
-    min_z: f32,
-    max_x: f32,
-    max_z: f32,
-    chunk_size: f32,
-) {
-    use crate::region_engine::zoning_probe::ZoningLayoutSample;
-
-    fn f32_at(addr: usize) -> f32 {
-        let mut raw = [0u8; 4];
-        if read_bytes_exact(addr, &mut raw) {
-            f32::from_le_bytes(raw)
-        } else {
-            f32::NAN
-        }
-    }
-
-    let sample = ZoningLayoutSample {
-        this_ptr: this,
-        origin_x: f32_at(this + 0x708),
-        origin_z: f32_at(this + 0x70C),
-        step: f32_at(this + 0x718),
-        scale_numerator: f32_at(0x00D8_4CDC),
-        subcell_scale: f32_at(0x00D0_41F8),
-    };
-    crate::win32_loader::emit_log(
-        simoder_core::LogLevel::Info,
-        simoder_core::LogSourceType::Loader,
-        "simoder.region",
-        &sample.record(),
-    );
-    crate::win32_loader::emit_log(
-        simoder_core::LogLevel::Info,
-        simoder_core::LogSourceType::Loader,
-        "simoder.region",
-        &format!(
-            "REGION_GRID_ARGS this=0x{this:08X} min=({min_x:.3},{min_z:.3}) max=({max_x:.3},{max_z:.3}) chunk_arg={chunk_size:.3}"
-        ),
-    );
-    // First slot of the inline 49 × 36 byte array: its words show how the retail body links a chunk,
-    // which is the ABI stage 2 has to reproduce.
-    let mut slot0 = [0u8; 36];
-    let slot_hex = if read_bytes_exact(this + 0x14, &mut slot0) {
-        slot0.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
-    } else {
-        "unreadable".to_string()
-    };
-    crate::win32_loader::emit_log(
-        simoder_core::LogLevel::Info,
-        simoder_core::LogSourceType::Loader,
-        "simoder.region",
-        &format!("REGION_GRID_SLOT0 this=0x{this:08X} bytes={slot_hex}"),
-    );
+    unsafe { orig(this, min_x, min_z, max_x, max_z, chunk_size) }
 }
 
 /// `cZoningGrid::Shutdown` detour: deterministically release the external chunk buffer for `this`.
@@ -839,38 +886,13 @@ fn probe_zoning_layout(
 ///
 /// Only reachable through the emitted `E9` detour with `ECX = this`, a live `cZoningGrid`
 /// instance whose external buffer (if any) belongs to [`global_zoning_grid_manager`].
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `cZoningGrid::Shutdown` layout; `this` is a live `cZoningGrid` whose buffer ownership is tracked by the grid manager.
 unsafe extern "thiscall" fn hook_zoning_grid_shutdown(this: usize) {
     let _ = global_zoning_grid_manager().release_grid(this);
     if let Some(orig) = ORIG_ZONING_SHUTDOWN.get().copied() {
         // SAFETY: Forwards `ECX` to the verified `cZoningGrid::Shutdown` trampoline.
         unsafe { orig(this) };
     }
-}
-
-/// Emit the accumulated [`zoning_grid_probe::Summary`] to the loader log at most once per second.
-///
-/// `zoning-grid-probe` only. The detours call this after they release the zoning-grid lock, so the
-/// summary reads the atomics without holding the storage mutex.
-#[cfg(feature = "zoning-grid-probe")]
-fn emit_zoning_grid_probe_summary_if_due() {
-    static LAST_EMIT: Mutex<Option<Instant>> = Mutex::new(None);
-    let now = Instant::now();
-    {
-        let mut last_emit = LAST_EMIT.lock();
-        if (*last_emit)
-            .is_some_and(|previous| now.duration_since(previous) < Duration::from_millis(1000))
-        {
-            return;
-        }
-        *last_emit = Some(now);
-    }
-    let summary = zoning_grid_probe::snapshot();
-    crate::win32_loader::emit_log(
-        simoder_core::LogLevel::Info,
-        simoder_core::LogSourceType::Loader,
-        "simoder.region",
-        &zoning_grid_probe::format_summary(&summary),
-    );
 }
 
 /// Free the parcel's slot in the external chunk storage and clear its retail identity.
@@ -883,6 +905,7 @@ fn emit_zoning_grid_probe_summary_if_due() {
 /// # Safety
 ///
 /// `parcel` must be the live `cLotParcel` the retail caller passed to `RemoveParcel`.
+// SAFETY: `grid` is a live `ExternalZoningGrid` owned by the caller and `parcel` is the live `cLotParcel` passed to `RemoveParcel`; field reads are non-null checked.
 unsafe fn remove_parcel_from_grid(grid: &mut super::ExternalZoningGrid, parcel: usize) {
     // SAFETY: The caller passes the live `cLotParcel`; both fields are `int32_t`.
     let (chunk_id, slot) = unsafe {
@@ -894,24 +917,9 @@ unsafe fn remove_parcel_from_grid(grid: &mut super::ExternalZoningGrid, parcel: 
     if slot >= 0 {
         if chunk_id >= 0 {
             if let Some(store) = grid.slot_store_mut(chunk_id as usize) {
-                #[cfg(feature = "zoning-grid-probe")]
-                {
-                    if store.free(slot as u32) {
-                        zoning_grid_probe::record_chunk(chunk_id as u32);
-                        zoning_grid_probe::record_removal();
-                    }
-                }
-                #[cfg(not(feature = "zoning-grid-probe"))]
                 store.free(slot as u32);
             }
         } else {
-            #[cfg(feature = "zoning-grid-probe")]
-            {
-                if grid.unplaced_slots_mut().free(slot as u32) {
-                    zoning_grid_probe::record_removal();
-                }
-            }
-            #[cfg(not(feature = "zoning-grid-probe"))]
             grid.unplaced_slots_mut().free(slot as u32);
         }
     }
@@ -931,6 +939,7 @@ unsafe fn remove_parcel_from_grid(grid: &mut super::ExternalZoningGrid, parcel: 
 ///
 /// Only reachable through the emitted `E9` detour, which preserves the verified `RemoveParcel`
 /// `thiscall` layout: `ECX = this`, then the `cLotParcel*` stack argument (`ret 4`).
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `cZoningGrid::RemoveParcel` layout; `this` and `parcel` are the live retail receiver and `cLotParcel*`.
 unsafe extern "thiscall" fn hook_zoning_grid_remove_parcel(this: usize, parcel: usize) {
     let dispatched = global_zoning_grid_manager()
         .with_grid_mut(this, |grid| {
@@ -938,11 +947,6 @@ unsafe extern "thiscall" fn hook_zoning_grid_remove_parcel(this: usize, parcel: 
             unsafe { remove_parcel_from_grid(grid, parcel) };
         })
         .is_some();
-    #[cfg(feature = "zoning-grid-probe")]
-    {
-        zoning_grid_probe::record_call(Consumer::RemoveParcel, dispatched);
-        emit_zoning_grid_probe_summary_if_due();
-    }
     if dispatched {
         return;
     }
@@ -963,6 +967,7 @@ unsafe extern "thiscall" fn hook_zoning_grid_remove_parcel(this: usize, parcel: 
 /// # Safety
 ///
 /// `point` must point to two live `f32`, and `out` to `max_results` writable `u32` slots.
+// SAFETY: `point` addresses two live `f32` values and `out` addresses `max_results` writable `u32` slots, as guaranteed by the caller.
 unsafe fn point_query_grid(
     grid: &super::ExternalZoningGrid,
     point: usize,
@@ -997,6 +1002,7 @@ unsafe fn point_query_grid(
 ///
 /// Only reachable through the emitted `E9` detour with the verified `PointQuery` `thiscall` layout:
 /// `ECX = this`, then `(const Vec2*, max_results, u32* out)` on the stack (`ret 12`).
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `PointQuery` layout; `this`, `point`, `max_results`, and `out` are the live retail arguments.
 unsafe extern "thiscall" fn hook_zoning_grid_point_query(
     this: usize,
     point: usize,
@@ -1007,11 +1013,6 @@ unsafe extern "thiscall" fn hook_zoning_grid_point_query(
         // SAFETY: `point` and `out` are the caller's live buffers.
         unsafe { point_query_grid(grid, point, max_results, out) }
     });
-    #[cfg(feature = "zoning-grid-probe")]
-    {
-        zoning_grid_probe::record_call(Consumer::PointQuery, dispatched.is_some());
-        emit_zoning_grid_probe_summary_if_due();
-    }
     if let Some(count) = dispatched {
         return count;
     }
@@ -1031,6 +1032,7 @@ unsafe extern "thiscall" fn hook_zoning_grid_point_query(
 /// # Safety
 ///
 /// `container` must be the live container from `[0xFE1400]`.
+// SAFETY: `container` must be the live `[0xFE1400]` container; `index` is bounds-checked before reading through the container layout.
 unsafe fn corner_point(container: usize, index: i32) -> Option<(f32, f32)> {
     if index < 0 || container == 0 {
         return None;
@@ -1067,6 +1069,7 @@ unsafe fn corner_point(container: usize, index: i32) -> Option<(f32, f32)> {
 /// # Safety
 ///
 /// `addr` must be a readable four-byte location in the game process.
+// SAFETY: Caller guarantees `addr` is a readable four-byte location in the game process.
 unsafe fn read_f32(addr: usize) -> f32 {
     // SAFETY: The caller guarantees `addr` is readable.
     unsafe { std::ptr::read_unaligned(addr as *const f32) }
@@ -1092,6 +1095,7 @@ unsafe fn read_f32(addr: usize) -> f32 {
 /// # Safety
 ///
 /// `this` must be the live `cZoningGrid` and `parcel` the live `cLotParcel` the retail caller passed.
+// SAFETY: `grid` is live, `this` is the live `cZoningGrid`, `parcel` is the live `cLotParcel`, and the global container pointer is read from the verified `0x00FE1400` slot.
 unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usize, parcel: usize) {
     // SAFETY: The retail global container getter `0x6382E0` reads `[0xFE1400]`.
     let container = unsafe { std::ptr::read_unaligned(0x00FE_1400usize as *const u32) as usize };
@@ -1120,8 +1124,9 @@ unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usiz
     // SAFETY: The live parcel's retail element id at +0x10.
     let element_id = unsafe { std::ptr::read_unaligned((parcel + 0x10) as *const u32) };
     let footprint = [min_x, min_z, max_x, max_z];
-    let oversized =
-        cell_size.is_finite() && cell_size > 0.0 && (max_x - min_x > cell_size || max_z - min_z > cell_size);
+    let oversized = cell_size.is_finite()
+        && cell_size > 0.0
+        && (max_x - min_x > cell_size || max_z - min_z > cell_size);
     let placement = if oversized {
         None
     } else {
@@ -1133,25 +1138,11 @@ unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usiz
             Some((chunk, slot)) => {
                 std::ptr::write_unaligned((parcel + 0x44) as *mut i32, chunk as i32);
                 std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
-                #[cfg(feature = "zoning-grid-probe")]
-                {
-                    zoning_grid_probe::record_chunk(chunk as u32);
-                    zoning_grid_probe::record_insert();
-                }
             }
             None => {
                 let slot = grid.insert_unplaced(element_id);
                 std::ptr::write_unaligned((parcel + 0x44) as *mut i32, -1);
                 std::ptr::write_unaligned((parcel + 0x48) as *mut i32, slot as i32);
-                #[cfg(feature = "zoning-grid-probe")]
-                {
-                    zoning_grid_probe::record_unplaced_insert(zoning_grid_probe::span_in_cells(
-                        max_x - min_x,
-                        max_z - min_z,
-                        cell_size,
-                    ));
-                    zoning_grid_probe::record_insert();
-                }
             }
         }
     }
@@ -1166,6 +1157,7 @@ unsafe fn upsert_parcel_in_grid(grid: &mut super::ExternalZoningGrid, this: usiz
 ///
 /// Only reachable through the emitted `E9` detour with the verified `AddOrUpdateParcel` `thiscall`
 /// layout: `ECX = this`, then the `cLotParcel*` stack argument (`ret 4`).
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `AddOrUpdateParcel` layout; `this` and `parcel` are the live retail receiver and `cLotParcel*`.
 unsafe extern "thiscall" fn hook_zoning_grid_add_or_update_parcel(this: usize, parcel: usize) {
     let dispatched = global_zoning_grid_manager()
         .with_grid_mut(this, |grid| {
@@ -1173,11 +1165,6 @@ unsafe extern "thiscall" fn hook_zoning_grid_add_or_update_parcel(this: usize, p
             unsafe { upsert_parcel_in_grid(grid, this, parcel) };
         })
         .is_some();
-    #[cfg(feature = "zoning-grid-probe")]
-    {
-        zoning_grid_probe::record_call(Consumer::AddOrUpdateParcel, dispatched);
-        emit_zoning_grid_probe_summary_if_due();
-    }
     if dispatched {
         return;
     }
@@ -1193,6 +1180,7 @@ unsafe extern "thiscall" fn hook_zoning_grid_add_or_update_parcel(this: usize, p
 /// # Safety
 ///
 /// `points` must address `count` live `Vec2` entries and `out` `max_results` writable `u32` slots.
+// SAFETY: `points` addresses `count` live `Vec2` entries and `out` addresses `max_results` writable `u32` slots, as guaranteed by the caller.
 unsafe fn poly_query_grid(
     grid: &super::ExternalZoningGrid,
     points: usize,
@@ -1236,6 +1224,7 @@ unsafe fn poly_query_grid(
 ///
 /// Only reachable through the emitted `E9` detour with the verified `PolyQuery` `thiscall` layout:
 /// `ECX = this`, then `(const Vec2*, count, max_results, u32* out)` on the stack (`ret 16`).
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `PolyQuery` layout; `this`, `points`, `count`, `max_results`, and `out` are the live retail arguments.
 unsafe extern "thiscall" fn hook_zoning_grid_poly_query(
     this: usize,
     points: usize,
@@ -1247,11 +1236,6 @@ unsafe extern "thiscall" fn hook_zoning_grid_poly_query(
         // SAFETY: `points` and `out` are the caller's live buffers.
         unsafe { poly_query_grid(grid, points, count, max_results, out) }
     });
-    #[cfg(feature = "zoning-grid-probe")]
-    {
-        zoning_grid_probe::record_call(Consumer::PolyQuery, dispatched.is_some());
-        emit_zoning_grid_probe_summary_if_due();
-    }
     if let Some(collected) = dispatched {
         return collected;
     }
@@ -1272,6 +1256,7 @@ unsafe extern "thiscall" fn hook_zoning_grid_poly_query(
 ///
 /// `this` must be the live `cZoningGrid`, `parcel` the live `cLotParcel` the caller passed, and
 /// `out` `max_results` writable `u32` slots.
+// SAFETY: `grid` is live, `this` is the live `cZoningGrid`, `parcel` the live `cLotParcel`, and `out` `max_results` writable `u32` slots.
 unsafe fn parcel_query_grid(
     grid: &mut super::ExternalZoningGrid,
     this: usize,
@@ -1326,6 +1311,7 @@ unsafe fn parcel_query_grid(
 ///
 /// Only reachable through the emitted `E9` detour with the verified `ParcelQuery` `thiscall` layout:
 /// `ECX = this`, then `(const cLotParcel*, max_results, u32* out)` on the stack (`ret 12`).
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `ParcelQuery` layout; `this`, `parcel`, `max_results`, and `out` are the live retail arguments.
 unsafe extern "thiscall" fn hook_zoning_grid_parcel_query(
     this: usize,
     parcel: usize,
@@ -1336,11 +1322,6 @@ unsafe extern "thiscall" fn hook_zoning_grid_parcel_query(
         // SAFETY: `parcel` and `out` are the caller's live buffers.
         unsafe { parcel_query_grid(grid, this, parcel, max_results, out) }
     });
-    #[cfg(feature = "zoning-grid-probe")]
-    {
-        zoning_grid_probe::record_call(Consumer::ParcelQuery, dispatched.is_some());
-        emit_zoning_grid_probe_summary_if_due();
-    }
     if let Some(collected) = dispatched {
         return collected;
     }
@@ -1362,28 +1343,11 @@ unsafe extern "thiscall" fn hook_zoning_grid_parcel_query(
 ///
 /// Only reachable through the emitted `E9` detour, which preserves the verified `thiscall`
 /// layout `ECX = this` plus one `f32` stack argument at `0x00BF2BE0`.
+// SAFETY: Emitted `E9` detour target with the verified `thiscall` `(this, f32)` layout; `this` is the live terrain object and the argument is forwarded unchanged.
 unsafe extern "thiscall" fn hook_terrain_scale_setter(this: usize, scale: f32) {
     let effective = global_region_registry().terrain_scale_override(scale);
     if let Some(orig) = ORIG_TERRAIN_SCALE.get().copied() {
         // SAFETY: Forwards `ECX` and `f32` scale to `0x00BF2BE0` trampoline.
-        unsafe { orig(this, effective) };
-    }
-}
-
-/// `cTerrainGfx` `maxScale` setter detour: substitute the active profile side length.
-///
-/// Like [`hook_terrain_scale_setter`], this consults the single two-level predicate through
-/// [`super::RegionEnvironmentRegistry::terrain_max_scale_override`] so a region map view never receives
-/// the city's max scale.
-///
-/// # Safety
-///
-/// Only reachable through the emitted `E9` detour, which preserves the verified `thiscall`
-/// layout `ECX = this` plus one `f32` stack argument at `0x00BF2C00`.
-unsafe extern "thiscall" fn hook_terrain_max_scale_setter(this: usize, max_scale: f32) {
-    let effective = global_region_registry().terrain_max_scale_override(max_scale);
-    if let Some(orig) = ORIG_TERRAIN_MAX_SCALE.get().copied() {
-        // SAFETY: Forwards `ECX` and `f32` extent to `0x00BF2C00` trampoline.
         unsafe { orig(this, effective) };
     }
 }
@@ -1407,6 +1371,7 @@ unsafe extern "thiscall" fn hook_terrain_max_scale_setter(this: usize, max_scale
 /// Only reachable through the emitted `cdecl` stub, which passes the verified sampler's own
 /// argument pointer and two stack output slots. All three are valid for the duration of the call;
 /// the pointer is only read (`*point` and `*point.add(1)`) and each output is only written once.
+// SAFETY: Emitted `cdecl` detour target; `point` and both output slots are live for the call and are only read/written once as documented above.
 unsafe extern "cdecl" fn original_height_coordinates(
     point: *const f32,
     out_column: *mut i32,
@@ -1427,8 +1392,18 @@ unsafe extern "cdecl" fn original_height_coordinates(
     }
 }
 
-/// Select `COPY_CONTROL_MAP_FLOAT32_PS30` when `copyControlMapToHeightMap` is loaded under a
-/// custom `float32` (`control_rt_side != 1024`) environment.
+/// Select the single neutral 4-tap RG-decode copy-control body when `copyControlMapToHeightMap`
+/// is loaded under a custom `float32` (`control_rt_side != 1024`) environment, parameterised for
+/// that environment's active control side (`4096` at 8 km, `8192` at 16 km).
+///
+/// Cold shader compilation runs before `activateRegionEnvironment` and the city scope are
+/// published; [`RegionEnvironmentRegistry::copy_control_runtime_control_side`] therefore
+/// resolves the **session's published control-map RT side** from the declaration pre-scan while
+/// the active environment and registered profiles are still absent, and from any custom
+/// scope/armed/declared profile after mount: several declared profiles no longer fail
+/// as `ambiguous`; the body side matches the RT family the city actually samples). A published
+/// non-custom city keeps the original bytecode, and an unresolved or vanilla-only session fails
+/// closed to the original with a bounded `REGION_SHADER copyControlMap skip reason=…` line.
 ///
 /// `shader_name` is a caller-owned game pointer, so it is never dereferenced directly: the exact
 /// [`COPY_CONTROL_MAP_SHADER_NAME`] byte count is read through `win32_hook_util::read_bytes_exact`,
@@ -1442,30 +1417,569 @@ unsafe extern "cdecl" fn original_height_coordinates(
 /// `EBX`) and the caller's `bytecode` argument in that order and publishes the returned pointer
 /// back into the caller's first argument slot. Both pointers may be arbitrary game addresses, so
 /// they are only ever read through `read_bytes_exact` below or returned unchanged.
+// SAFETY: Emitted `cdecl` detour target; pointer arguments may be arbitrary game addresses and are only read through bounded `read_bytes_exact`, never dereferenced directly.
 unsafe extern "cdecl" fn select_pixel_shader_bytecode(
     shader_name: *const u8,
     orig_bytecode: *const u8,
 ) -> *const u8 {
-    let Some(profile) = global_region_registry().active_profile() else {
+    if !shader_patch_enabled() {
+        return orig_bytecode;
+    }
+    let registry = global_region_registry();
+    let selected_side = match registry.copy_control_runtime_control_side() {
+        Ok(side) => side,
+        Err(reason) => {
+            log_copy_control_runtime_skip_once(reason);
+            return orig_bytecode;
+        }
+    };
+    let Some(control_rt_side) = copy_control_map_control_side_for_runtime(selected_side, true)
+    else {
+        log_copy_control_runtime_skip_once("vanilla");
         return orig_bytecode;
     };
-    if profile.control_rt_side() == 1024 || shader_name.is_null() {
+    // Primary identification is the compiled bytecode body: the record list is
+    // `SP_Graphics/...`-named and the copy record is not among the first entries, while the
+    // selector always receives the compiled program pointer. Match the retail stock 120-byte
+    // body or the first 120 bytes of the canonical neutral 4-tap body; fall back to the ASCII
+    // record name at `+0x14` if the program is unreadable.
+    let mut program = [0u8; COPY_CONTROL_MAP_PROGRAM_SLOT_LEN];
+    // SAFETY: `read_bytes_exact` copies into an owned stack buffer and returns `false` for an
+    // unreadable range without dereferencing `orig_bytecode`.
+    let bytecode_read_ok =
+        !orig_bytecode.is_null() && read_bytes_exact(orig_bytecode as usize, &mut program);
+    let program_kind = bytecode_read_ok
+        .then(|| copy_control_map_program_kind(&program, control_rt_side))
+        .flatten();
+    // The live `EBX` is the 0x150-byte shader-cache record base: a 20-byte header followed by the
+    // ASCII name at `+0x14`. Read a bounded record sample for diagnostics / name fallback.
+    let mut record = [0u8; COPY_CONTROL_MAP_RECORD_SAMPLE_LEN];
+    // SAFETY: `read_bytes_exact` copies into an owned stack buffer and returns `false` for an
+    // unreadable range without dereferencing `shader_name`.
+    let read_ok = !shader_name.is_null() && read_bytes_exact(shader_name as usize, &mut record);
+    let name_offset = read_ok
+        .then(|| copy_control_map_name_offset(&record))
+        .flatten();
+    let call_index = COPY_CONTROL_MAP_RECORD_CALLS.fetch_add(1, Ordering::Relaxed);
+    let bytecode_match = program_kind.is_some();
+    if call_index < COPY_CONTROL_MAP_RECORD_FIRST_LOGS
+        || record_contains_copy(&record)
+        || bytecode_match
+        || name_offset.is_some()
+    {
+        log_copy_control_runtime_record_once(
+            call_index,
+            shader_name,
+            &record,
+            read_ok,
+            name_offset,
+            program_kind,
+            bytecode_read_ok,
+        );
+    }
+    if name_offset.is_none() && !bytecode_match {
+        log_copy_control_runtime_skip_once("name");
         return orig_bytecode;
     }
-    let mut name = [0u8; COPY_CONTROL_MAP_SHADER_NAME.len()];
-    // SAFETY: `read_bytes_exact` copies into an owned stack buffer and returns `false` for any
-    // unreadable or partially readable range without dereferencing `shader_name` here.
-    if !read_bytes_exact(shader_name as usize, &mut name) || !is_copy_control_map_shader(&name) {
-        return orig_bytecode;
+    log_copy_control_runtime_decision_once(control_rt_side);
+    validated_copy_control_map_ptr(control_rt_side).unwrap_or(orig_bytecode)
+}
+
+/// Emit one bounded `REGION_SHADER copyControlMap path=runtime` line per control side when the
+/// runtime-compiled seam actually substitutes the neutral 4-tap body. Together with the surface
+/// lane's `REGION_UV mounted` line this names which of the two copy-control paths is live.
+fn log_copy_control_runtime_decision_once(control_rt_side: u32) {
+    static LOGGED: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(BTreeSet::new()));
+    {
+        let mut logged = logged.lock();
+        if !logged.insert(control_rt_side) {
+            return;
+        }
     }
-    COPY_CONTROL_MAP_FLOAT32_PS30.as_ptr().cast::<u8>()
+    #[cfg(all(windows, not(test)))]
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &format!(
+            "REGION_SHADER copyControlMap path=runtime body=neutral-4tap \
+             control_rt_side={control_rt_side}"
+        ),
+    );
+    #[cfg(not(all(windows, not(test))))]
+    let _ = control_rt_side;
+}
+
+/// Emit one bounded `REGION_SHADER copyControlMap skip reason=<…>` line per skip reason
+/// (`no-profile`, `name`, `vanilla`, `ambiguous`) when the runtime substitution keeps the game's
+/// original bytecode. This makes the cold-compile path diagnosable in the live log.
+fn log_copy_control_runtime_skip_once(reason: &'static str) {
+    static LOGGED: OnceLock<Mutex<BTreeSet<&'static str>>> = OnceLock::new();
+    let logged = LOGGED.get_or_init(|| Mutex::new(BTreeSet::new()));
+    {
+        let mut logged = logged.lock();
+        if !logged.insert(reason) {
+            return;
+        }
+    }
+    #[cfg(all(windows, not(test)))]
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &format!("REGION_SHADER copyControlMap skip reason={reason}"),
+    );
+    #[cfg(not(all(windows, not(test))))]
+    let _ = reason;
+}
+
+/// Call counter for the bounded native-record observations.
+static COPY_CONTROL_MAP_RECORD_CALLS: AtomicU32 = AtomicU32::new(0);
+/// Records always logged: the first 64 cache entries, so the `SP_Graphics/...` record list is
+/// visible and the copy record's real name can be read from the log.
+const COPY_CONTROL_MAP_RECORD_FIRST_LOGS: u32 = 64;
+/// Maximum total native-record observation lines per process.
+const COPY_CONTROL_MAP_RECORD_MAX_LOGS: u32 = 96;
+/// Total native-record observation lines already emitted.
+static COPY_CONTROL_MAP_RECORD_LOGS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a record sample contains a `copy`/`Copy` hint in its printable prefix.
+fn record_contains_copy(record: &[u8]) -> bool {
+    record
+        .windows(4)
+        .any(|window| window.eq_ignore_ascii_case(b"COPY"))
+}
+
+/// Best-effort printable name snippet from a native shader-cache record: the record's
+/// observed ASCII name starts at `+0x14`; if that is not printable, the first printable run is
+/// used. Bounded to 64 characters for the log line.
+fn record_name_snippet(record: &[u8]) -> String {
+    let start = record
+        .get(20..)
+        .and_then(|tail| {
+            tail.iter()
+                .position(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        })
+        .map(|offset| 20 + offset)
+        .or_else(|| {
+            record
+                .iter()
+                .position(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        });
+    let Some(start) = start else {
+        return String::new();
+    };
+    let end = record[start..]
+        .iter()
+        .position(|&byte| !(byte.is_ascii_graphic() || byte == b' '))
+        .map_or(record.len(), |offset| start + offset);
+    record[start..end]
+        .iter()
+        .take(64)
+        .map(|&byte| char::from(byte))
+        .collect()
+}
+
+/// Emit one bounded native-record observation when a cache entry is among the first
+/// [`COPY_CONTROL_MAP_RECORD_FIRST_LOGS`] or its bytes hint at `copy`/`Copy`: call index,
+/// record pointer, read status, matched offset/shape, bounded hex prefix and printable ASCII.
+fn log_copy_control_runtime_record_once(
+    call_index: u32,
+    shader_name: *const u8,
+    sample: &[u8],
+    read_ok: bool,
+    name_offset: Option<usize>,
+    program_kind: Option<&'static str>,
+    bytecode_read_ok: bool,
+) {
+    if COPY_CONTROL_MAP_RECORD_LOGS.fetch_add(1, Ordering::Relaxed)
+        >= COPY_CONTROL_MAP_RECORD_MAX_LOGS
+    {
+        return;
+    }
+    let bytes = &sample[..sample.len().min(32)];
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    #[cfg(all(windows, not(test)))]
+    crate::win32_loader::emit_log(
+        simoder_core::LogLevel::Info,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        &format!(
+            "REGION_SHADER copyControlMap record idx={call_index} ptr=0x{:08X} read={} match={} \
+             bytecode={} name=\"{}\" bytes=[{hex}]",
+            shader_name as usize,
+            if read_ok { "ok" } else { "failed" },
+            name_offset.map_or_else(|| "none".to_string(), |offset| format!("0x{offset:02X}")),
+            program_kind.unwrap_or(if bytecode_read_ok { "none" } else { "unread" }),
+            record_name_snippet(sample),
+        ),
+    );
+    #[cfg(not(all(windows, not(test))))]
+    let _ = (
+        call_index,
+        shader_name,
+        read_ok,
+        name_offset,
+        program_kind,
+        bytecode_read_ok,
+        hex,
+    );
+}
+
+/// Maximum compiled-program bytes read from, and copied into, one vertex-shader rewrite buffer.
+///
+/// The verified retail terrain revisions are 2.4–2.9 kB and the largest compiled programs are a few
+/// kilobytes; the cap bounds a malformed declared length in the detour without truncating a verified
+/// program.
+pub(crate) const MAX_COMPILED_PROGRAM_BYTES: usize = 32 * 1024;
+
+/// Maximum distinct compiled programs whose grass-billboard decision is logged.
+///
+/// One decision line per distinct retail program keeps a 1700-program shader library from flooding
+/// the log while still proving what the seam saw for the programs it examined.
+const MAX_VS30_BILLBOARD_PROBE_LINES: usize = 64;
+
+/// FNV-1a 64 keys already reported by the grass-billboard probe.
+static VS30_BILLBOARD_PROBE_KEYS: OnceLock<Mutex<BTreeSet<u64>>> = OnceLock::new();
+
+/// Emit one bounded `REGION_VS30 billboard` decision line per distinct retail program.
+fn log_vs30_billboard_decision_once(program_hash: u64, level: simoder_core::LogLevel, line: &str) {
+    let keys = VS30_BILLBOARD_PROBE_KEYS.get_or_init(|| Mutex::new(BTreeSet::new()));
+    let mut keys = keys.lock();
+    if keys.len() >= MAX_VS30_BILLBOARD_PROBE_LINES || !keys.insert(program_hash) {
+        return;
+    }
+    drop(keys);
+    crate::win32_loader::emit_log(
+        level,
+        simoder_core::LogSourceType::Loader,
+        "simoder.region",
+        line,
+    );
+}
+
+/// Process-lifetime cap on cached rewritten vertex programs (one entry per distinct program).
+const MAX_CACHED_VERTEX_PROGRAMS: usize = 256;
+
+/// Process-lifetime rewritten vertex programs, keyed by `(FNV-1a 64 of the retail bytes, city side)`.
+///
+/// A rewritten program is leaked as a DWORD-aligned token stream because D3D9 copies it inside
+/// `CreateVertexShader`, the loader never reads the passed pointer again, and the seam may see the
+/// same program again on a later city load. The map bounds the leak to
+/// [`MAX_CACHED_VERTEX_PROGRAMS`]; a full cache forwards the retail bytecode instead of growing
+/// without limit.
+type VertexProgramCache = Mutex<BTreeMap<(u64, u32), &'static [u32]>>;
+
+static REWRITTEN_VERTEX_PROGRAMS: OnceLock<VertexProgramCache> = OnceLock::new();
+
+/// FNV-1a 64 hash of the retail program bytes, used only as the rewrite cache key.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+/// Cache and leak `program` as a DWORD-aligned `'static` token stream.
+///
+/// Returns `None` when the buffer is not DWORD-aligned or the bounded cache is full, in which case
+/// the caller forwards the retail bytecode. The returned pointer is valid for the process lifetime.
+fn cached_rewritten_vertex_program(key: (u64, u32), program: Vec<u8>) -> Option<*const u8> {
+    if !program.len().is_multiple_of(4) {
+        return None;
+    }
+    let cache = REWRITTEN_VERTEX_PROGRAMS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut cache = cache.lock();
+    if let Some(existing) = cache.get(&key) {
+        return Some(existing.as_ptr().cast());
+    }
+    if cache.len() >= MAX_CACHED_VERTEX_PROGRAMS {
+        return None;
+    }
+    let mut words = Vec::with_capacity(program.len() / 4);
+    for chunk in program.as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    let leaked: &'static [u32] = Box::leak(words.into_boxed_slice());
+    cache.insert(key, leaked);
+    Some(leaked.as_ptr().cast())
+}
+
+/// Human-readable mechanism label for the rewrite log line.
+pub(crate) fn rewrite_mechanism_label(mechanism: RewriteMechanism) -> String {
+    const COMPONENTS: [&str; 4] = ["x", "y", "z", "w"];
+    match mechanism {
+        RewriteMechanism::SpareComponent {
+            register,
+            component,
+        } => match COMPONENTS.get(component as usize) {
+            Some(component) => format!("spare-c{register}.{component}"),
+            None => "spare-component".to_string(),
+        },
+        RewriteMechanism::InsertedDef { register } => format!("inserted-def-c{register}"),
+        RewriteMechanism::SpareUniform {
+            register,
+            multiplier_component,
+            half_component,
+        } => {
+            let component = |index: u8| {
+                COMPONENTS
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or("?")
+                    .to_string()
+            };
+            format!(
+                "spare-uniform-c{register}.{}/c{register}.{}",
+                component(multiplier_component),
+                component(half_component)
+            )
+        }
+    }
+}
+
+/// Select the `vs_3_0` bytecode the `CreateVertexShaderCache` seam forwards.
+///
+/// The seam receives the loader's own declared program length as `declared_len`; it forwards the
+/// retail pointer unless all of the following hold:
+///
+/// - a non-vanilla city profile is active (`active_profile`, the same profile-level gate the other
+///   process-wide shader sites use);
+/// - the declared length is a sane DWORD-aligned program (`8..=`[`MAX_COMPILED_PROGRAM_BYTES`]) and
+///   the first token is the `vs_3_0` version token;
+/// - [`rewrite_terrain_control_map_uv`] finds the terrain `heightMapUV` marker and exactly one
+///   anchored world-position control-map `mad` still reading the shared `1 / 2048` constant;
+/// - otherwise the comment-less fallback calls [`rewrite_grass_billboard_uv`], which frames the
+///   stream straight from the version token (no `DBUG` chain), requires the program's lone
+///   `1 / 2048` `DEF` and exactly one `mad oT#.xy, <world>.xy, cInv, cHalf` anchor, and retargets
+///   that multiplier with the same one-constant-register rule;
+/// - the rewritten stream re-validates as a legal `vs_3_0` program ([`vs30_legality_error`]:
+///   framing, `END` last, declaration ordering and the one-constant-register-per-instruction rule),
+///   so a rewrite defect can never publish a program D3D's `CreateVertexShader` would reject.
+///
+/// A program the in-memory surface lane already retargeted, a page-local-only terrain revision, an
+/// unknown constant layout, an unreadable buffer, any malformed stream and any illegal rewrite all
+/// forward the retail pointer (the illegality is logged as `REGION_VS30 forwarded-retail reason=…`;
+/// the grass-billboard decisions are logged once per distinct program as
+/// `REGION_VS30 billboard …`).
+/// The game's bytecode buffer is only ever read, never mutated; a rewrite is an owned, leaked copy
+/// published back into the caller's bytecode stack slot.
+///
+/// # Safety
+///
+/// Only reachable through the emitted `cdecl` stub, which pushes `(bytecode, declared_len)` and
+/// publishes the returned pointer back into the caller's bytecode slot. `bytecode` may be an
+/// arbitrary game address, so it is only read through `read_bytes_exact` (address floor plus
+/// `ReadProcessMemory`) and is otherwise returned unchanged.
+// SAFETY: Emitted `cdecl` detour target; the bytecode pointer may be an arbitrary game address and is only read through bounded `read_bytes_exact`, otherwise returned unchanged.
+unsafe extern "cdecl" fn select_vertex_shader_bytecode(
+    bytecode: *const u8,
+    declared_len: u32,
+) -> *const u8 {
+    let Some(profile) = global_region_registry().active_city_scope_profile() else {
+        return bytecode;
+    };
+    let city_meters = profile.side_meters();
+    if city_meters <= 2048 || bytecode.is_null() {
+        return bytecode;
+    }
+    let Ok(len) = usize::try_from(declared_len) else {
+        return bytecode;
+    };
+    if !(8..=MAX_COMPILED_PROGRAM_BYTES).contains(&len) {
+        return bytecode;
+    }
+    // The two compiled-cache loaders are shared by every program stage; read the version token
+    // first so a non-vertex program is forwarded without copying its body.
+    let mut header = [0u8; 8];
+    if !read_bytes_exact(bytecode as usize, &mut header) {
+        return bytecode;
+    }
+    if u32::from_le_bytes([header[0], header[1], header[2], header[3]]) != VS_3_0_VERSION_TOKEN {
+        return bytecode;
+    }
+    let mut program = vec![0u8; len];
+    if !read_bytes_exact(bytecode as usize, &mut program) {
+        return bytecode;
+    }
+    let program_hash = fnv1a64(&program);
+    // The terrain revisions carry the `heightMapUV` DBUG marker; the compiled grass billboard is
+    // comment-less and is identified from its token stream instead (the lone `1 / 2048` `DEF` and
+    // its texcoord `.xy` anchor). A program with neither shape forwards unread.
+    if program
+        .windows(HEIGHT_MAP_UV_MARKER.len())
+        .any(|window| window == HEIGHT_MAP_UV_MARKER)
+    {
+        return match rewrite_terrain_control_map_uv(&program, city_meters) {
+            Ok(TerrainControlMapRewrite::Rewritten {
+                program: rewritten,
+                mechanism,
+            }) => {
+                let written_len = rewritten.len();
+                // Fail-soft: never publish a program D3D9 would reject. The rewrite's own
+                // post-condition already runs this check; repeating it here is the seam's guarantee
+                // that a future rewrite defect forwards the retail program instead of silently
+                // breaking the terrain pass that uses this shader.
+                if let Some(reason) = vs30_legality_error(&rewritten) {
+                    crate::win32_loader::emit_log(
+                        simoder_core::LogLevel::Warning,
+                        simoder_core::LogSourceType::Loader,
+                        "simoder.region",
+                        &format!(
+                            "REGION_VS30 forwarded-retail side={city_meters} bytes={len} reason={reason}"
+                        ),
+                    );
+                    return bytecode;
+                }
+                let key = (program_hash, city_meters);
+                let Some(selected) = cached_rewritten_vertex_program(key, rewritten) else {
+                    crate::win32_loader::emit_log(
+                        simoder_core::LogLevel::Warning,
+                        simoder_core::LogSourceType::Loader,
+                        "simoder.region",
+                        &format!(
+                            "REGION_VS30 forwarded-retail side={city_meters} bytes={len} reason=rewrite-cache-full-or-misaligned"
+                        ),
+                    );
+                    return bytecode;
+                };
+                crate::win32_loader::emit_log(
+                    simoder_core::LogLevel::Info,
+                    simoder_core::LogSourceType::Loader,
+                    "simoder.region",
+                    &format!(
+                        "REGION_VS30 retargeted side={city_meters} retail_bytes={} written_bytes={written_len} mechanism={}",
+                        program.len(),
+                        rewrite_mechanism_label(mechanism),
+                    ),
+                );
+                selected
+            }
+            Ok(
+                TerrainControlMapRewrite::AlreadyRetargeted
+                | TerrainControlMapRewrite::NotApplicable,
+            ) => bytecode,
+            Err(error) => {
+                crate::win32_loader::emit_log(
+                    simoder_core::LogLevel::Warning,
+                    simoder_core::LogSourceType::Loader,
+                    "simoder.region",
+                    &format!(
+                        "REGION_VS30 forwarded-retail side={city_meters} bytes={len} reason={error}"
+                    ),
+                );
+                bytecode
+            }
+        };
+    }
+    // Comment-less fallback: the grass-billboard revision carries no DBUG chain at all, so the only
+    // cheap pre-filter is the `1 / 2048` DEF immediate the anchor reads.
+    let inv_2048_bytes = INV_2048_BITS.to_le_bytes();
+    if !program
+        .windows(inv_2048_bytes.len())
+        .any(|window| window == inv_2048_bytes.as_slice())
+    {
+        return bytecode;
+    }
+    // The rewrite points the anchor at the host-uploaded reserved register; without a recorded
+    // upload for this city the program would read a stale/zero constant, so forward the retail
+    // buffer instead (fail closed, same rule as the terrain mount lane).
+    #[cfg(all(windows, target_arch = "x86", not(test)))]
+    if !crate::region_engine::region_uv::spare_uniform_ready(city_meters) {
+        log_vs30_billboard_decision_once(
+            program_hash,
+            simoder_core::LogLevel::Warning,
+            &format!(
+                "REGION_VS30 billboard forwarded-retail side={city_meters} program_bytes={len} reason=spare-uniform-upload-unavailable"
+            ),
+        );
+        return bytecode;
+    }
+    match rewrite_grass_billboard_uv(&program, city_meters) {
+        Ok(BillboardRewrite::Rewritten {
+            program: rewritten,
+            mechanism,
+            anchor_offset,
+        }) => {
+            let written_len = rewritten.len();
+            if let Some(reason) = vs30_legality_error(&rewritten) {
+                log_vs30_billboard_decision_once(
+                    program_hash,
+                    simoder_core::LogLevel::Warning,
+                    &format!(
+                        "REGION_VS30 billboard forwarded-retail side={city_meters} program_bytes={len} reason={reason}"
+                    ),
+                );
+                return bytecode;
+            }
+            let key = (program_hash, city_meters);
+            let Some(selected) = cached_rewritten_vertex_program(key, rewritten) else {
+                log_vs30_billboard_decision_once(
+                    program_hash,
+                    simoder_core::LogLevel::Warning,
+                    &format!(
+                        "REGION_VS30 billboard forwarded-retail side={city_meters} program_bytes={len} reason=rewrite-cache-full-or-misaligned"
+                    ),
+                );
+                return bytecode;
+            };
+            log_vs30_billboard_decision_once(
+                program_hash,
+                simoder_core::LogLevel::Info,
+                &format!(
+                    "REGION_VS30 billboard retargeted side={city_meters} program_bytes={} written_bytes={written_len} anchor_off=0x{anchor_offset:08X} mechanism={}",
+                    program.len(),
+                    rewrite_mechanism_label(mechanism),
+                ),
+            );
+            selected
+        }
+        Ok(BillboardRewrite::AlreadyRetargeted) => {
+            log_vs30_billboard_decision_once(
+                program_hash,
+                simoder_core::LogLevel::Info,
+                &format!(
+                    "REGION_VS30 billboard forwarded-retail side={city_meters} program_bytes={len} reason=already-retargeted"
+                ),
+            );
+            bytecode
+        }
+        Ok(BillboardRewrite::NotApplicable { reason }) => {
+            log_vs30_billboard_decision_once(
+                program_hash,
+                simoder_core::LogLevel::Info,
+                &format!(
+                    "REGION_VS30 billboard forwarded-retail side={city_meters} program_bytes={len} reason={reason}"
+                ),
+            );
+            bytecode
+        }
+        Err(error) => {
+            log_vs30_billboard_decision_once(
+                program_hash,
+                simoder_core::LogLevel::Warning,
+                &format!(
+                    "REGION_VS30 billboard forwarded-retail side={city_meters} program_bytes={len} reason={error}"
+                ),
+            );
+            bytecode
+        }
+    }
 }
 
 /// Process-lifetime region-engine hook installation report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionEngineHooks {
-    /// Number of bootstrap patches written in this process: `.text` detours, mid-function stubs
-    /// and `imm32` operand redirects. No retail data cell is ever written.
+    /// Number of fixed-base bootstrap patches written in this process: `.text` detours,
+    /// mid-function stubs, `imm32` operand redirects and IAT pointer slots. No retail data cell is
+    /// ever written.
     pub installed: usize,
     /// Number of fail-closed `10.3.6.0` seams resolved and prefix-verified before the first patch
     /// was written.
@@ -1475,6 +1989,11 @@ pub struct RegionEngineHooks {
     /// Mirrors [`ZONING_GRID_INNER_DISPATCH`], which is `true` while the five consumer detours are
     /// installed.
     pub inner_zoning_grid_dispatch: bool,
+    /// Number of dormant free-entry adapters installed and verified immediately after the
+    /// fixed-base batch in this bootstrap (`0..=3`). Each replaces its free entry's `E9` once at
+    /// bootstrap; runtime mod install/remove only verifies or disarms the adapter without writing
+    /// code bytes. A failed target is logged and remains unavailable (fail-closed).
+    pub free_entry_adapters: usize,
 }
 
 /// Apply one `.text` patch and publish the running count before propagating failure.
@@ -1489,712 +2008,36 @@ fn apply_hook(installed: &mut usize, result: Result<(), String>) -> Result<(), S
     Ok(())
 }
 
-/// Resolve all `10.3.6.0` region seams fail-closed and install process-lifetime W^X x86 hooks.
+/// Install one loader-owned entry detour.
 ///
-/// The returned [`RegionEngineHooks::installed`] count is accumulated from the patches that were
-/// actually written, so it cannot drift when another detour or operand patch is added.
+/// The ten fixed-base entry seams route through the hooks-v2 typed adapter so mod pre/post hooks
+/// compose around the loader body while the loader keeps sole ownership of the retail `E9` site
+/// and its trampoline.
 ///
-/// Installation is not a transaction: if patch *k* fails, patches `1..k` remain applied and the
-/// call returns `Err`. A later call in the same process then fails closed with the partial count
-/// instead of rebuilding trampolines from already redirected `.text`.
-pub fn install_region_engine_hooks(build_sha256: &str) -> Result<RegionEngineHooks, String> {
-    let _install_guard = INSTALL_MUTEX.lock();
-    if HOOKS_INSTALLED.load(Ordering::Acquire) {
-        let verified = RESOLVED_SEAMS.get().map_or(0, ResolvedRegionSeams::len);
-        return Ok(RegionEngineHooks {
-            installed: INSTALLED_HOOK_COUNT.load(Ordering::Acquire),
-            verified_seams: verified,
-            inner_zoning_grid_dispatch: ZONING_GRID_INNER_DISPATCH,
-        });
-    }
-    let partial = INSTALLED_HOOK_COUNT.load(Ordering::Acquire);
-    if partial != 0 {
-        return Err(format!(
-            "region-engine hooks are partially installed ({partial} patches); refusing to re-patch live .text"
-        ));
-    }
-    let snapshot = snapshot_loaded_module(None)?;
-    let seams = ResolvedRegionSeams::resolve_retail(build_sha256, &snapshot.as_view())?;
-    let seam_count = seams.len();
-    let registry = global_region_registry();
-    let scalars = registry.active_scalars();
-    let mut installed = 0usize;
-
-    // The retail environment cells are not touched: they stay at their verified `2048.0f` /
-    // `1024.0f` / `-1024.0f` page-lattice values, so no data-cell ownership step runs before the
-    // `.text` patches. The city width reaches the control-map ortho and the stamp write-back
-    // through the process-owned `side_meters` scalar and the gated stubs only.
-
-    let va = |s: RegionSeam| seams.va(s).ok_or_else(|| format!("missing {s} seam"));
-
-    let mut page = TrampolinePage::allocate(4096)?;
-
-    // SAFETY: Every VA, instruction boundary, and operand offset was verified against `10.3.6.0`.
-    // All trampolines are prepared and `ORIG_*` stored BEFORE any `.text` site is patched, and
-    // the trampoline page is sealed `PAGE_EXECUTE_READ` (W^X) before writing jumps into `.text`.
-    unsafe {
-        let init_va = va(RegionSeam::ZoningGridInit)?;
-        let shutdown_va = va(RegionSeam::ZoningGridShutdown)?;
-        let scale_va = va(RegionSeam::TerrainScaleSetter)?;
-        let max_scale_va = va(RegionSeam::TerrainMaxScaleSetter)?;
-
-        let init_tramp = prepare_trampoline(&mut page, init_va, 6)?;
-        let _ = ORIG_ZONING_INIT.set(std::mem::transmute::<usize, ZoningGridInitFn>(init_tramp));
-
-        let shutdown_tramp = prepare_trampoline(&mut page, shutdown_va, 5)?;
-        let _ = ORIG_ZONING_SHUTDOWN.set(std::mem::transmute::<usize, ZoningGridShutdownFn>(
-            shutdown_tramp,
-        ));
-
-        let scale_tramp = prepare_trampoline(&mut page, scale_va, 6)?;
-        let _ = ORIG_TERRAIN_SCALE.set(std::mem::transmute::<usize, TerrainScaleSetterFn>(
-            scale_tramp,
-        ));
-
-        let max_scale_tramp = prepare_trampoline(&mut page, max_scale_va, 6)?;
-        let _ = ORIG_TERRAIN_MAX_SCALE.set(std::mem::transmute::<usize, TerrainScaleSetterFn>(
-            max_scale_tramp,
-        ));
-
-        let remove_parcel_va = va(RegionSeam::ZoningGridRemoveParcel)?;
-        let remove_parcel_tramp = prepare_trampoline(&mut page, remove_parcel_va, 5)?;
-        let _ = ORIG_ZONING_REMOVE_PARCEL.set(std::mem::transmute::<
-            usize,
-            ZoningGridRemoveParcelFn,
-        >(remove_parcel_tramp));
-
-        let point_query_va = va(RegionSeam::ZoningGridPointQuery)?;
-        let point_query_tramp = prepare_trampoline(&mut page, point_query_va, 6)?;
-        let _ = ORIG_ZONING_POINT_QUERY.set(std::mem::transmute::<
-            usize,
-            ZoningGridPointQueryFn,
-        >(point_query_tramp));
-
-        let add_or_update_va = va(RegionSeam::ZoningGridAddOrUpdateParcel)?;
-        let add_or_update_tramp = prepare_trampoline(&mut page, add_or_update_va, 6)?;
-        let _ = ORIG_ZONING_ADD_OR_UPDATE.set(std::mem::transmute::<
-            usize,
-            ZoningGridAddOrUpdateParcelFn,
-        >(add_or_update_tramp));
-
-        let poly_query_va = va(RegionSeam::ZoningGridPolyQuery)?;
-        let poly_query_tramp = prepare_trampoline(&mut page, poly_query_va, 6)?;
-        let _ = ORIG_ZONING_POLY_QUERY.set(std::mem::transmute::<
-            usize,
-            ZoningGridPolyQueryFn,
-        >(poly_query_tramp));
-
-        let parcel_query_va = va(RegionSeam::ZoningGridParcelQuery)?;
-        let parcel_query_tramp = prepare_trampoline(&mut page, parcel_query_va, 5)?;
-        let _ = ORIG_ZONING_PARCEL_QUERY.set(std::mem::transmute::<
-            usize,
-            ZoningGridParcelQueryFn,
-        >(parcel_query_tramp));
-
-        let eco_va = va(RegionSeam::EcoGameGrid)?;
-        // The two-level custom-dimension gate: the profile-level flag, the active profile id, and
-        // the EGB environment of the most recently initialized `cEcoGame` (published by the shared
-        // instance gate below). Every gated site reads this one state through one predicate.
-        let gate = GateAddresses {
-            custom_active: (&raw const *registry.custom_active_flag()) as usize as u32,
-            environment: (&raw const scalars.environment_id) as usize as u32,
-            city_environment: (&raw const scalars.city_environment) as usize as u32,
-            city_environment_known: (&raw const scalars.city_environment_known) as usize as u32,
-        };
-        // Instance gate: `cEcoGame::InitGame` may only take the custom dimensions when the
-        // instance is the city game; `cEcoGame::Read` stores the EGB environment at
-        // `[this+0x3D4]` before InitGame, so the stub compares it with the active profile id and
-        // publishes it as the city context every process-wide site consults.
-        let eco_stub = prepare_mid_stub(&mut page, eco_va, 12, |code| {
-            emit_ecogame_grid_stub(
-                code,
-                scalars.eco_side_pair.as_ptr() as u32,
-                gate,
-            );
-        })?;
-
-        let bounds_va = va(RegionSeam::EcoGameBounds)?;
-        let bounds_stub = prepare_mid_stub(&mut page, bounds_va, 11, |code| {
-            emit_ecogame_bounds_stub(
-                code,
-                scalars.play_area_bounds.as_ptr() as u32,
-                gate,
-            );
-        })?;
-
-        let phys_va = va(RegionSeam::TerrainPhysicsFace)?;
-        let phys_stub = prepare_mid_stub(&mut page, phys_va, 7, |code| {
-            emit_physics_face_stub(code, (&raw const scalars.physics_face) as u32);
-        })?;
-
-        let f0_va = va(RegionSeam::BuildMapBlockingF0Reader)?;
-        // The `PointSampleOriginalHeight` sampler flattens the converter's `(row, column)` pair to
-        // `row << 8 | column` (the retail `256`-column field). While the two-level city gate holds
-        // the stub selects the profile's `f0_shift` (`log2(f0_side)`) so an authored
-        // `f0_side`-column field is addressed correctly; every other context replays the retail
-        // `shl ecx, 8` byte-for-byte (the vanilla and region-map `256 × 256` field).
-        let f0_stub = prepare_mid_stub(&mut page, f0_va, 7, |code| {
-            emit_f0_shift_stub(code, (&raw const scalars.f0_shift) as u32, gate);
-        })?;
-
-        // `PointSampleOriginalHeight` coordinate converter call (`0x007E_FEB9` is `E8 rel32` to
-        // `0x00BF2D60`). The retail converter maps the world point to the retail `256 × 256`
-        // `0x03E421F0` field; the gated stub replaces it with
-        // [`original_height_sample_index`] over the authored `f0_side` field while every other
-        // context calls the retail converter. This is the ground-height service the RCI/zone
-        // placement validation consumes, so a custom city no longer samples a foreign/mismatched
-        // F0 tile and the placement validation sees a valid ground height.
-        let original_height_va = va(RegionSeam::OriginalHeightSamplerCall)?;
-        let retail_coordinates_rel =
-            std::ptr::read_unaligned((original_height_va + 1) as *const i32);
-        let retail_coordinates_va = original_height_va
-            .wrapping_add(5)
-            .wrapping_add(retail_coordinates_rel as u32);
-        let original_height_stub_va = page.cursor_va();
-        let original_height_stub = prepare_mid_stub(
-            &mut page,
-            original_height_va,
-            ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN,
-            |code| {
-                emit_original_height_sampler_stub(
-                    code,
-                    original_height_stub_va as u32,
-                    retail_coordinates_va,
-                    original_height_coordinates as *const () as usize as u32,
-                    gate,
-                );
-            },
-        )?;
-
-        let eco_pair_ptr = scalars.eco_side_pair.as_ptr() as u32;
-        let bounds_pair_va = va(RegionSeam::MapBoundsTerrainBoundsStage)?;
-        let bounds_pair_site = bounds_pair_va.wrapping_add(MAP_BOUNDS_TERRAIN_BOUNDS_PAIR_OFFSET);
-        let bounds_pair_stub = prepare_mid_stub(
-            &mut page,
-            bounds_pair_site,
-            MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
-            |code| {
-                emit_map_bounds_terrain_bounds_stub(code, eco_pair_ptr, gate);
-            },
-        )?;
-
-        let mip_pair_va = va(RegionSeam::MapBoundsTerrainMipStage)?;
-        let mip_pair_site = mip_pair_va.wrapping_add(MAP_BOUNDS_TERRAIN_MIP_PAIR_OFFSET);
-        let mip_pair_stub = prepare_mid_stub(
-            &mut page,
-            mip_pair_site,
-            MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
-            |code| {
-                emit_map_bounds_terrain_mip_stub(code, eco_pair_ptr, gate);
-            },
-        )?;
-
-        // `cTerrainPage::StampTheMaps` write-back geometry. The destination page rect is the fixed
-        // `2048 m` lattice (`mulss xmm2, [0xD23738]` at `0x0080A64E`) and stays retail: substituting
-        // the city side there squeezed the city surface into a `2048` page (the "double road"
-        // ghost). Only the *source* extents scale. The three fixed-former constants are cell reads
-        // in retail (`1024.0f` half extent / `2048.0f` align width), so each site becomes a
-        // city-gated stub: custom profile → profile extent from the scalars, every other context →
-        // the exact relocated retail cell read. The source-width site (`divss xmm0, [esp+50]`) is
-        // gated the same way: the retail `1 / (1 << mip)` bound is only the full map width when the
-        // source is one page wide.
-        let side_meters_ptr = (&raw const scalars.side_meters_f32_bits) as u32;
-        let half_extent_ptr = (&raw const scalars.half_extent_bits) as u32;
-        let stamp_half_va = va(RegionSeam::StampHalf)?;
-        let stamp_half_disp =
-            std::ptr::read_unaligned((stamp_half_va.wrapping_add(4)) as *const u32);
-        let stamp_half_stub = prepare_mid_stub(&mut page, stamp_half_va, 8, |code| {
-            emit_stamp_half_stub(code, half_extent_ptr, stamp_half_disp, gate);
-        })?;
-        let stamp_width_va = va(RegionSeam::StampWidth)?;
-        let stamp_width_stub = prepare_mid_stub(&mut page, stamp_width_va, 6, |code| {
-            emit_stamp_width_stub(
-                code,
-                (&raw const scalars.stamp_cull_width_bits) as u32,
-                gate,
-            );
-        })?;
-        let stamp_align_x_va = va(RegionSeam::StampAlignX)?;
-        let stamp_align_x_disp =
-            std::ptr::read_unaligned((stamp_align_x_va.wrapping_add(2)) as *const u32);
-        let stamp_align_x_stub = prepare_mid_stub(&mut page, stamp_align_x_va, 6, |code| {
-            emit_stamp_align_stub(code, side_meters_ptr, stamp_align_x_disp, gate);
-        })?;
-        let stamp_align_y_va = va(RegionSeam::StampAlignY)?;
-        let stamp_align_y_disp =
-            std::ptr::read_unaligned((stamp_align_y_va.wrapping_add(2)) as *const u32);
-        let stamp_align_y_stub = prepare_mid_stub(&mut page, stamp_align_y_va, 6, |code| {
-            emit_stamp_align_stub(code, side_meters_ptr, stamp_align_y_disp, gate);
-        })?;
-
-        // `cPhysicsWorld::AddTerrain` collision bounds (`0x0028_ABF1`): the retail terrain-config
-        // extents vector is `(1024, 1024, 2048)` over the `2048 m` city, so the Bullet height field
-        // the placement raycasts hit only spans `±1024 m`. A custom city's play area is wider, and
-        // the patched `TerrainPhysicsFace` already sizes the source height raster for it, so the
-        // extents must scale with the same profile: the gated stub writes `side_meters / 2` into the
-        // extents vector's `x`/`y` and replays the stolen stack cleanup + `lea` for every other
-        // context. The `z` extent and the centre vector stay retail (the vertical play area is the
-        // fixed `±1024 m` box).
-        let collision_va = va(RegionSeam::CollisionAddTerrain)?;
-        let collision_stub = prepare_mid_stub(
-            &mut page,
-            collision_va,
-            COLLISION_TERRAIN_BOUNDS_STOLEN_LEN,
-            |code| {
-                emit_collision_terrain_bounds_stub(code, half_extent_ptr, gate);
-            },
-        )?;
-
-        let ps_cache_va = va(RegionSeam::CreatePixelShaderCache)?;
-        // `0x00548EBB` is `E8 rel32` calling `0x004224E0` (`(ps_cache_va + 5) + rel32`).
-        let orig_rel = std::ptr::read_unaligned((ps_cache_va + 1) as *const i32);
-        let orig_create_ps_va = ps_cache_va.wrapping_add(5).wrapping_add(orig_rel as u32);
-        let ps_stub_va = page.cursor_va();
-        let ps_stub = prepare_mid_stub(&mut page, ps_cache_va, 5, |code| {
-            emit_create_pixel_shader_stub(
-                code,
-                ps_stub_va as u32,
-                orig_create_ps_va,
-                select_pixel_shader_bytecode as *const () as usize as u32,
-                gate,
-            );
-        })?;
-
-        // `engine-hook-probe` only: entry observers for `cEcoGame::Read` and the per-map
-        // serialized-cell-count check, plus one marker stub per conditional `Read` failure branch.
-        // Their trampolines/stubs live in the same sealed W^X page and are never part of the
-        // counted bootstrap batch, so the release surface and its 27-patch guard are unchanged.
-        #[cfg(feature = "engine-hook-probe")]
-        let probe_patches = {
-            use crate::region_engine::bounds_probe;
-
-            let resolve_probe =
-                |rva: u32, prefix: &'static [u8]| -> Result<u32, String> {
-                    let spec = TargetSpec::new(
-                        InstallKind::EntryDetour,
-                        vec![TargetProfile::pinned_hint(rva, prefix)],
-                    );
-                    resolve_target(&snapshot.as_view(), build_sha256, &spec)
-                        .map_err(|_| {
-                            format!(
-                                "engine-hook-probe target at RVA 0x{rva:08X} failed prefix verification"
-                            )
-                        })?
-                        .location
-                        .as_address()
-                        .ok_or_else(|| {
-                            format!(
-                                "engine-hook-probe target at RVA 0x{rva:08X} resolved to a slot"
-                            )
-                        })
-                };
-
-            let read_va = resolve_probe(
-                bounds_probe::ECO_GAME_READ_RVA,
-                bounds_probe::ECO_GAME_READ_PREFIX,
-            )?;
-            let read_trampoline = prepare_trampoline(&mut page, read_va, 6)?;
-            let _ = ORIG_ECO_GAME_READ
-                .set(std::mem::transmute::<usize, EcoGameReadFn>(read_trampoline));
-
-            let check_va = resolve_probe(
-                bounds_probe::ECO_MAP_COUNT_CHECK_RVA,
-                bounds_probe::ECO_MAP_COUNT_CHECK_PREFIX,
-            )?;
-            let check_trampoline = prepare_trampoline(&mut page, check_va, 7)?;
-            let _ = ORIG_ECO_MAP_COUNT_CHECK
-                .set(std::mem::transmute::<usize, EcoMapCountCheckFn>(check_trampoline));
-
-            let record_addr = (&raw const bounds_probe::FAILURE_SITE) as usize as u32;
-            let image_base = snapshot.as_view().image_base;
-            bounds_probe::set_image_base(image_base);
-            let mut marker_patches = Vec::with_capacity(bounds_probe::READ_FAILURE_BRANCH_COUNT);
-            for branch in bounds_probe::READ_FAILURE_BRANCHES {
-                let site = resolve_probe(branch.rva, branch.prefix)?;
-                let stub = page.alloc_slice(26)?;
-                let mut code = Vec::with_capacity(26);
-                emit_read_failure_marker_stub(
-                    &mut code,
-                    stub as usize as u32,
-                    record_addr,
-                    branch.id,
-                    site.wrapping_add(6),
-                    image_base.wrapping_add(branch.target_rva),
-                    branch.condition,
-                );
-                if code.len() != 26 {
-                    return Err(format!(
-                        "engine-hook-probe marker stub for branch {} is {} bytes, expected 26",
-                        branch.id,
-                        code.len()
-                    ));
-                }
-                copy_nonoverlapping(code.as_ptr(), stub, code.len());
-                marker_patches.push((site, stub as usize));
-            }
-
-            // Load-result and terrain-stage observers: one caller-capture stub each, installed at
-            // the verified entry after the page is sealed. The Rust observers do the logging.
-            fn caller_addr(static_addr: &'static std::sync::atomic::AtomicU32) -> u32 {
-                static_addr as *const std::sync::atomic::AtomicU32 as usize as u32
-            }
-            let mut capture_patches = Vec::new();
-            let mut prepare_capture =
-                |page: &mut TrampolinePage,
-                 rva: u32,
-                 prefix: &'static [u8],
-                 stolen_len: usize,
-                 caller_record_addr: u32,
-                 observer_va: u32|
-                 -> Result<usize, String> {
-                    let site = resolve_probe(rva, prefix)?;
-                    let trampoline = prepare_trampoline(page, site, stolen_len)?;
-                    let stub = page.alloc_slice(18)?;
-                    let mut code = Vec::with_capacity(18);
-                    emit_caller_capture_stub(
-                        &mut code,
-                        stub as usize as u32,
-                        observer_va,
-                        caller_record_addr,
-                    );
-                    if code.len() != 18 {
-                        return Err(format!(
-                            "engine-hook-probe caller-capture stub at RVA 0x{rva:08X} is {} bytes, expected 18",
-                            code.len()
-                        ));
-                    }
-                    copy_nonoverlapping(code.as_ptr(), stub, code.len());
-                    capture_patches.push((site, stolen_len, stub as usize));
-                    Ok(trampoline)
-                };
-            let trampoline = prepare_capture(
-                &mut page,
-                bounds_probe::SEND_REGION_LOAD_RESULT_RVA,
-                bounds_probe::SEND_REGION_LOAD_RESULT_PREFIX,
-                6,
-                caller_addr(&bounds_probe::SEND_RESULT_CALLER),
-                hook_send_region_load_result as *const () as usize as u32,
-            )?;
-            let _ = ORIG_SEND_REGION_LOAD_RESULT
-                .set(std::mem::transmute::<usize, SendRegionLoadResultFn>(trampoline));
-            let trampoline = prepare_capture(
-                &mut page,
-                bounds_probe::END_REGION_LOAD_RVA,
-                bounds_probe::END_REGION_LOAD_PREFIX,
-                7,
-                caller_addr(&bounds_probe::END_LOAD_CALLER),
-                hook_end_region_load as *const () as usize as u32,
-            )?;
-            let _ = ORIG_END_REGION_LOAD
-                .set(std::mem::transmute::<usize, EndRegionLoadFn>(trampoline));
-            let trampoline = prepare_capture(
-                &mut page,
-                bounds_probe::MAP_BOUNDS_PROPERTY_RVA,
-                bounds_probe::MAP_BOUNDS_PROPERTY_PREFIX,
-                6,
-                caller_addr(&bounds_probe::MAP_BOUNDS_CALLER),
-                hook_map_bounds_property as *const () as usize as u32,
-            )?;
-            let _ = ORIG_MAP_BOUNDS_PROPERTY
-                .set(std::mem::transmute::<usize, MapBoundsPropertyFn>(trampoline));
-            let trampoline = prepare_capture(
-                &mut page,
-                bounds_probe::TERRAIN_BOUNDS_STAGE_RVA,
-                bounds_probe::TERRAIN_BOUNDS_STAGE_PREFIX,
-                8,
-                caller_addr(&bounds_probe::TERRAIN_STAGE_CALLER),
-                hook_terrain_bounds_stage as *const () as usize as u32,
-            )?;
-            let _ = ORIG_TERRAIN_BOUNDS_STAGE
-                .set(std::mem::transmute::<usize, TerrainBoundsStageFn>(trampoline));
-            let trampoline = prepare_capture(
-                &mut page,
-                bounds_probe::TERRAIN_MAP_BUILD_RVA,
-                bounds_probe::TERRAIN_MAP_BUILD_PREFIX,
-                7,
-                caller_addr(&bounds_probe::TERRAIN_MAP_CALLER),
-                hook_terrain_map_build as *const () as usize as u32,
-            )?;
-            let _ = ORIG_TERRAIN_MAP_BUILD
-                .set(std::mem::transmute::<usize, TerrainMapBuildFn>(trampoline));
-            let trampoline = prepare_capture(
-                &mut page,
-                bounds_probe::READ_BE32_RVA,
-                bounds_probe::READ_BE32_PREFIX,
-                6,
-                caller_addr(&bounds_probe::READ_BE32_CALLER),
-                hook_read_be32 as *const () as usize as u32,
-            )?;
-            let _ = ORIG_READ_BE32
-                .set(std::mem::transmute::<usize, ReadBe32Fn>(trampoline));
-            let trampoline = prepare_capture(
-                &mut page,
-                bounds_probe::ECO_GAME_INIT_RVA,
-                bounds_probe::ECO_GAME_INIT_PREFIX,
-                8,
-                caller_addr(&bounds_probe::INIT_CALLER),
-                hook_eco_game_init as *const () as usize as u32,
-            )?;
-            let _ = ORIG_ECO_GAME_INIT
-                .set(std::mem::transmute::<usize, EcoGameInitFn>(trampoline));            (read_va, check_va, marker_patches, capture_patches)
-        };
-
-        // `zoning-grid-probe` only: resolve and byte-verify the retail anchors that define the
-        // oversized/unplaced semantics before any `.text` byte is written. Nothing here is patched;
-        // a drifted build fails the whole install closed instead of emitting counters against a
-        // different branch. This adds zero patches, so the bootstrap batch stays the 27 seams.
-        #[cfg(feature = "zoning-grid-probe")]
-        {
-            use crate::region_engine::zoning_grid_probe_sites::ZONING_GRID_PROBE_ANCHORS;
-
-            for anchor in ZONING_GRID_PROBE_ANCHORS {
-                let spec = TargetSpec::new(
-                    InstallKind::EntryDetour,
-                    vec![TargetProfile::pinned_hint(anchor.rva, anchor.prefix)],
-                );
-                resolve_target(&snapshot.as_view(), build_sha256, &spec).map_err(|_| {
-                    format!(
-                        "zoning-grid-probe anchor '{}' at RVA 0x{:08X} failed prefix verification",
-                        anchor.name, anchor.rva
-                    )
-                })?;
-                if let Some(target_rva) = anchor.target_rva {
-                    let encoded = anchor.encoded_target_rva().ok_or_else(|| {
-                        format!(
-                            "zoning-grid-probe anchor '{}' at RVA 0x{:08X} does not encode a direct target",
-                            anchor.name, anchor.rva
-                        )
-                    })?;
-                    if encoded != target_rva {
-                        return Err(format!(
-                            "zoning-grid-probe anchor '{}' at RVA 0x{:08X} encodes target RVA 0x{encoded:08X}, expected 0x{target_rva:08X}",
-                            anchor.name, anchor.rva
-                        ));
-                    }
-                }
-            }
-            crate::win32_loader::emit_log(
-                simoder_core::LogLevel::Info,
-                simoder_core::LogSourceType::Loader,
-                "simoder.region",
-                &format!(
-                    "ZONING_GRID_PROBE anchored sites={} unplacedList=+0x6E4 unplacedCount=+0x6F4 (verified, not patched)",
-                    ZONING_GRID_PROBE_ANCHORS.len()
-                ),
-            );
-        }
-
-        // Seal trampoline page to PAGE_EXECUTE_READ before redirecting any `.text` code.
-        page.seal_executable()?;
-
-        apply_hook(
-            &mut installed,
-            write_detour_jump(init_va, 6, hook_zoning_grid_init as *const () as usize),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(shutdown_va, 5, hook_zoning_grid_shutdown as *const () as usize),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(scale_va, 6, hook_terrain_scale_setter as *const () as usize),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                max_scale_va,
-                6,
-                hook_terrain_max_scale_setter as *const () as usize,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                remove_parcel_va,
-                5,
-                hook_zoning_grid_remove_parcel as *const () as usize,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                point_query_va,
-                6,
-                hook_zoning_grid_point_query as *const () as usize,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                add_or_update_va,
-                6,
-                hook_zoning_grid_add_or_update_parcel as *const () as usize,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                poly_query_va,
-                6,
-                hook_zoning_grid_poly_query as *const () as usize,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                parcel_query_va,
-                5,
-                hook_zoning_grid_parcel_query as *const () as usize,
-            ),
-        )?;
-
-        apply_hook(
-            &mut installed,
-            patch_imm32(
-                va(RegionSeam::FlatteningSlot730)? + 1,
-                scalars.flattening_slot_730_bits.as_ptr() as u32,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            patch_imm32(
-                va(RegionSeam::CameraConstrainTarget)? + 4,
-                (&raw const scalars.camera_constrain_scale_bits) as u32,
-            ),
-        )?;
-        // `cTerrainGfx` height-cell unit. The sampler (`0x007E_F410`) indexes a fixed `256 × 256`
-        // L16 F0 tile with the hard-coded `1 / 2048` lattice of its lookup (`0x007F_2220`), so the
-        // cell extent it multiplies by is the retail `2048.0f`, never the city's `side_meters`,
-        // which would push the word index out of the tile (the `0x00BE_F48C` city-open access
-        // violation). The operand is redirected to the process-owned retail word.
-        apply_hook(
-            &mut installed,
-            patch_imm32(
-                va(RegionSeam::TerrainHeightCellUnit)? + 4,
-                terrain_height_cell_extent_va(),
-            ),
-        )?;
-        // The only city-width readers of the retail `[0x00D23738]` cell outside the stamp stubs:
-        // the two `SetupOrthoViewForControlMap` extent arguments. Each is a six-byte
-        // `fld dword ptr [disp32]`; redirect the `disp32` (instruction offset 2) to the
-        // process-owned `side_meters` word the active profile publishes. The retail cell keeps its
-        // `2048.0f` page-lattice value, so the terrain-page AABB/quad path is untouched.
-        apply_hook(
-            &mut installed,
-            patch_imm32(va(RegionSeam::ControlExtentX)? + 2, side_meters_ptr),
-        )?;
-        apply_hook(
-            &mut installed,
-            patch_imm32(va(RegionSeam::ControlExtentY)? + 2, side_meters_ptr),
-        )?;
-
-        apply_hook(&mut installed, write_detour_jump(eco_va, 12, eco_stub))?;
-        apply_hook(&mut installed, write_detour_jump(bounds_va, 11, bounds_stub))?;
-        apply_hook(&mut installed, write_detour_jump(phys_va, 7, phys_stub))?;
-        apply_hook(&mut installed, write_detour_jump(f0_va, 7, f0_stub))?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                original_height_va,
-                ORIGINAL_HEIGHT_SAMPLER_STOLEN_LEN,
-                original_height_stub,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                bounds_pair_site,
-                MAP_BOUNDS_TERRAIN_BOUNDS_STOLEN_LEN,
-                bounds_pair_stub,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                mip_pair_site,
-                MAP_BOUNDS_TERRAIN_MIP_STOLEN_LEN,
-                mip_pair_stub,
-            ),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(stamp_half_va, 8, stamp_half_stub),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(stamp_width_va, 6, stamp_width_stub),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(stamp_align_x_va, 6, stamp_align_x_stub),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(stamp_align_y_va, 6, stamp_align_y_stub),
-        )?;
-        apply_hook(
-            &mut installed,
-            write_detour_jump(
-                collision_va,
-                COLLISION_TERRAIN_BOUNDS_STOLEN_LEN,
-                collision_stub,
-            ),
-        )?;
-        apply_hook(&mut installed, write_detour_jump(ps_cache_va, 5, ps_stub))?;
-
-        #[cfg(feature = "engine-hook-probe")]
-        {
-            let (read_va, check_va, marker_patches, capture_patches) = probe_patches;
-            write_detour_jump(read_va, 6, hook_eco_game_read as *const () as usize)
-                .map_err(|error| format!("engine-hook-probe Read observer failed: {error}"))?;
-            write_detour_jump(check_va, 7, hook_eco_map_count_check as *const () as usize)
-                .map_err(|error| {
-                    format!("engine-hook-probe EcoMap count-check observer failed: {error}")
-                })?;
-            for (site, stub) in marker_patches {
-                write_detour_jump(site, 6, stub).map_err(|error| {
-                    format!(
-                        "engine-hook-probe failure marker at RVA 0x{site:08X} failed: {error}"
-                    )
-                })?;
-            }
-            for (site, stolen_len, stub) in capture_patches {
-                write_detour_jump(site, stolen_len, stub).map_err(|error| {
-                    format!(
-                        "engine-hook-probe caller-capture stub at RVA 0x{site:08X} failed: {error}"
-                    )
-                })?;
-            }
-            crate::win32_loader::emit_log(
-                simoder_core::LogLevel::Info,
-                simoder_core::LogSourceType::Loader,
-                "simoder.region.probe",
-                "engine-hook-probe installed cEcoGame::Read / EcoMap count-check / load-result / terrain observers plus 16 Read failure-branch markers",
-            );
-        }
-    }
-
-    // The guard is count-based: it catches an added or removed patch, and
-    // `hooks::tests::the_bootstrap_catalogue_matches_the_installed_batch` pins the list itself, so
-    // a substitution that keeps the count would need both to drift at once.
-    if installed != crate::hooks::PATCHED_SEAMS.len() {
-        return Err(format!(
-            "bootstrap seam catalogue out of sync: {} patches installed, {} listed",
-            installed,
-            crate::hooks::PATCHED_SEAMS.len()
-        ));
-    }
-    // One source of truth: the loader's own batch is recorded in the same registry mods use, so
-    // `api.hooks.list()` and the ownership rules see it. Bootstrap records are never detachable.
-    let _ = crate::hooks::global_hook_registry().register_bootstrap(crate::hooks::PATCHED_SEAMS);
-    // The registry is authoritative only once the batch is recorded; the mod-facing capability
-    // refuses hook operations until then.
-    crate::hooks::mark_bootstrap_ready();
-    let _ = RESOLVED_SEAMS.set(seams);
-    HOOKS_INSTALLED.store(true, Ordering::Release);
-    Ok(RegionEngineHooks {
-        installed,
-        verified_seams: seam_count,
-        inner_zoning_grid_dispatch: ZONING_GRID_INNER_DISPATCH,
-    })
+/// # Safety
+///
+/// `site_va` and `stolen_len` must identify the verified `10.3.6.0` entry window, and the
+/// trampoline page must already be sealed executable.
+// SAFETY: `site_va`/`stolen_len` identify the verified `10.3.6.0` entry window and the trampoline page is already sealed executable; the caller holds installation serialization.
+unsafe fn apply_entry_detour(
+    installed: &mut usize,
+    seam: RegionSeam,
+    site_va: u32,
+    stolen_len: usize,
+    loader_hook: usize,
+) -> Result<(), String> {
+    let destination =
+        crate::hooks::x86::loader_entry_destination(seam, site_va, stolen_len, loader_hook)
+            .map_err(|error| format!("cannot arm hooks-v2 dispatcher for '{seam}': {error}"))?;
+    let destination = destination as usize;
+    // SAFETY: `site_va`/`stolen_len` were verified for this seam and `destination` is the prepared trampoline entry; the call only emits the `E9` detour under the slot writer lock.
+    apply_hook(installed, unsafe {
+        write_detour_jump(site_va, stolen_len, destination)
+    })?;
+    crate::hooks::x86::loader_entry_installed(seam)?;
+    Ok(())
 }
+
+mod install;
+
+pub use install::install_region_engine_hooks;

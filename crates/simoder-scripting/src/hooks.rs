@@ -151,7 +151,7 @@ impl<A, R> HookChain<A, R> {
 new_key_type! {
     /// Generational key addressing one live mutable object node in [`crate::vm::cross_vm::ProxyArena`].
     pub struct ProxyObjectKey;
-    /// Generational key addressing a `GetFunction` body binding inside [`crate::CrossVmHookHub`].
+    /// Generational key addressing a `GetFunction` body binding in the cross-VM hook plan.
     pub struct FunctionHandleKey;
 }
 
@@ -409,10 +409,10 @@ pub enum GetFunctionTarget {
     Override(ModIdentity),
 }
 
-/// Checked `GetFunction` handle bypassing pre/post hooks without implicit rebinding across reloads (H-013).
+/// Checked `GetFunction` handle bypassing pre/post hooks without implicit rebinding across reloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GetFunctionHandle {
-    /// Generational body-entry key inside [`crate::CrossVmHookHub`].
+    /// Generational body-entry key in the cross-VM hook plan.
     pub handle_key: FunctionHandleKey,
     /// Target symbol bound when `GetFunction` was resolved.
     pub target: HookTargetId,
@@ -488,20 +488,18 @@ impl InvocationFrameStack {
 
     /// Update the active executing owner identity inside the current top frame.
     pub fn set_active_owner(&mut self, owner: ModIdentity) -> Result<(), ScriptError> {
-        let top = self
-            .frames
-            .last_mut()
-            .ok_or_else(|| ScriptError::InvocationFailed("no active hook invocation frame".into()))?;
+        let top = self.frames.last_mut().ok_or_else(|| {
+            ScriptError::InvocationFailed("no active hook invocation frame".into())
+        })?;
         top.active_owner = owner;
         Ok(())
     }
 
     /// Store the body result tuple on the current private invocation frame.
     pub fn set_frame_return(&mut self, value: HookReturnTuple) -> Result<(), ScriptError> {
-        let top = self
-            .frames
-            .last_mut()
-            .ok_or_else(|| ScriptError::InvocationFailed("no active hook invocation frame".into()))?;
+        let top = self.frames.last_mut().ok_or_else(|| {
+            ScriptError::InvocationFailed("no active hook invocation frame".into())
+        })?;
         top.current_return = value;
         Ok(())
     }
@@ -536,8 +534,11 @@ impl InvocationFrameStack {
 
     /// Return remaining milliseconds before the active chain deadline, if any.
     pub fn remaining_ms(&self) -> Option<u64> {
-        self.chain_deadline
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_millis() as u64)
+        self.chain_deadline.map(|deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64
+        })
     }
 
     /// Return the active outermost chain deadline if currently dispatching.
@@ -730,7 +731,10 @@ impl HookPolicyRegistry {
     }
 
     /// Validate an issued [`GetFunctionHandle`], failing explicitly on expiration, reload, or revocation.
-    pub fn validate_get_function_handle(&self, handle: &GetFunctionHandle) -> Result<(), ScriptError> {
+    pub fn validate_get_function_handle(
+        &self,
+        handle: &GetFunctionHandle,
+    ) -> Result<(), ScriptError> {
         self.check_approval(
             &handle.caller,
             &handle.target,

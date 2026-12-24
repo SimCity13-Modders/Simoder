@@ -9,8 +9,8 @@
 use std::ops::Range;
 
 use simoder_d3d9::{
-    CONTOUR_PROGRAMS_PER_QUALITY, R7_CONTOUR_CLIP, R7_CONTOUR_DEF, R7_CONTOUR_UV,
-    RETAIL_COPY_CONTROL_INSTRUCTIONS,
+    CONTOUR_PROGRAMS_PER_QUALITY, ContourUvMode, R7_CONTOUR_CLIP, R7_CONTOUR_DEF, R7_CONTOUR_UV,
+    RETAIL_CONTOUR_UV, RETAIL_COPY_CONTROL_INSTRUCTIONS,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -83,7 +83,11 @@ pub const SLOT_SIZE: usize = 740;
 /// Append one D3D9 comment block (`token`, four-character code, dword-aligned payload).
 fn push_comment_block(bytes: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
     let total = 8 + payload.len();
-    assert_eq!(total % 4, 0, "comment payload must keep the block DWORD aligned");
+    assert_eq!(
+        total % 4,
+        0,
+        "comment payload must keep the block DWORD aligned"
+    );
     let token = (((total / 4 - 1) as u32) << 16) | 0xFFFE;
     bytes.extend_from_slice(&token.to_le_bytes());
     bytes.extend_from_slice(fourcc);
@@ -139,8 +143,6 @@ pub struct ProgramRange {
     pub instructions: usize,
 }
 
-/// Append the retail UV-projection instruction replaced by [`R7_CONTOUR_UV`].
-const RETAIL_UV: [u32; 5] = [0x0400_0004, 0x8023_0000, 0x90EE_0000, 0xA0E4_000A, 0x8055_0000];
 /// Retail clip operand `v1` (`0x9BE4_0001`) for the clip instruction.
 const RETAIL_CLIP_V1: u32 = 0x9BE4_0001;
 
@@ -169,7 +171,7 @@ fn contour_stream(variant: usize) -> (Vec<u8>, Vec<u32>) {
     let mut words = Vec::new();
     words.extend(&definition);
     words.extend(&size);
-    words.extend(RETAIL_UV);
+    words.extend(RETAIL_CONTOUR_UV);
     words.extend(clip);
     words.extend(filler);
     words.push(0xFFFF);
@@ -185,6 +187,19 @@ fn contour_stream(variant: usize) -> (Vec<u8>, Vec<u32>) {
     expected.extend(filler);
     expected.push(0xFFFF);
     (bytes, expected)
+}
+
+/// Body the r7 rewrite must emit for synthetic contour `variant` under `uv_mode`.
+pub fn expected_contour_body(variant: usize, uv_mode: ContourUvMode) -> Vec<u32> {
+    let (_, mut body) = contour_stream(variant);
+    if uv_mode == ContourUvMode::RegionUvScaled {
+        let position = body
+            .windows(R7_CONTOUR_UV.len())
+            .position(|window| window == R7_CONTOUR_UV)
+            .expect("default expected body carries the r7 UV instruction");
+        body.splice(position..position + R7_CONTOUR_UV.len(), RETAIL_CONTOUR_UV);
+    }
+    body
 }
 
 /// Comment sizes that mirror the retail record geometry (comments in, CTAB block included).
@@ -222,10 +237,7 @@ pub fn lod_cache(quality: usize) -> LodCache {
     let stamp = push_program(
         &mut bytes,
         &padded(b"regionStampHeightFromControlPS", 1220),
-        &ctab_block(
-            b"blitInfo\0controlMap\0srcMap\0renderTargetInfo0\0",
-            340,
-        ),
+        &ctab_block(b"blitInfo\0controlMap\0srcMap\0renderTargetInfo0\0", 340),
         &RETAIL_STAMP_INSTRUCTIONS,
     );
 
@@ -248,7 +260,211 @@ pub fn lod_cache(quality: usize) -> LodCache {
     }
 }
 
-/// One retail pixel cache with the control-map slot, decal, twelve UV programs and the r7 programs.
+/// One synthetic `vs_3_0` terrain revision shape, mirroring the verified retail families.
+#[derive(Clone, Copy)]
+enum VsRevisionShape {
+    /// Shared `1 / 2048` `DEF` plus a spare height-`DEF` component: retargetable.
+    Retargetable,
+    /// Every component of the only `DEF` is read: no spare constant component.
+    NoSpareConstant,
+    /// Page-local UV only: the terrain marker is present but no control-map `mad` exists.
+    NoControlMap,
+}
+
+const VS_DEF: u32 = 0x0500_0051;
+const VS_MAD: u32 = 0x0400_0004;
+const VS_ADD: u32 = 0x0300_0002;
+const VS_END: u32 = 0x0000_FFFF;
+const INV_2048_BITS: u32 = 0x3A00_0000;
+
+fn vs_swizzle(swizzle: [u32; 4]) -> u32 {
+    swizzle
+        .iter()
+        .enumerate()
+        .fold(0, |bits, (component, value)| {
+            bits | (value << (2 * component))
+        })
+}
+
+fn vs_temp_dest(register: u32, mask: u32) -> u32 {
+    0x8000_0000 | (mask << 16) | register
+}
+
+fn vs_output_dest(register: u32, mask: u32) -> u32 {
+    0xE000_0000 | (mask << 16) | register
+}
+
+fn vs_temp_src(register: u32, swizzle: [u32; 4]) -> u32 {
+    0x8000_0000 | (vs_swizzle(swizzle) << 16) | register
+}
+
+fn vs_const_src(register: u32, swizzle: [u32; 4]) -> u32 {
+    0x2000_0000 | (vs_swizzle(swizzle) << 16) | register
+}
+
+fn vs_def(register: u32, values: [u32; 4]) -> Vec<u32> {
+    let mut words = vec![VS_DEF, 0xA00F_0000 | register];
+    words.extend(values);
+    words
+}
+
+fn vs_page_local_uv(register: u32) -> Vec<u32> {
+    vec![
+        VS_MAD,
+        vs_temp_dest(0, 0x3),
+        vs_temp_src(1, [0, 1, 0, 1]),
+        vs_const_src(register, [0, 0, 0, 0]),
+        vs_const_src(register, [1, 1, 1, 1]),
+    ]
+}
+
+fn vs_control_map(register: u32) -> Vec<u32> {
+    vec![
+        VS_MAD,
+        vs_output_dest(1, 0xC),
+        vs_temp_src(1, [0, 1, 0, 1]),
+        vs_const_src(register, [0, 0, 0, 0]),
+        vs_const_src(register, [1, 1, 1, 1]),
+    ]
+}
+
+/// Instruction words of one synthetic terrain `vs_3_0` revision.
+fn vs_revision_words(shape: VsRevisionShape) -> Vec<u32> {
+    match shape {
+        VsRevisionShape::Retargetable => {
+            let mut words = vs_def(
+                2,
+                [
+                    INV_2048_BITS,
+                    0.5_f32.to_bits(),
+                    (-1.0_f32 / 2048.0).to_bits(),
+                    0.0_f32.to_bits(),
+                ],
+            );
+            words.extend(vs_def(
+                7,
+                [
+                    2048.0_f32.to_bits(),
+                    (-1024.0_f32).to_bits(),
+                    0.0_f32.to_bits(),
+                    0.0_f32.to_bits(),
+                ],
+            ));
+            words.extend(vs_page_local_uv(2));
+            // Reads `c2.z`, leaving the `.w` component of the anchored register spare.
+            words.extend(vec![
+                VS_ADD,
+                vs_temp_dest(2, 0x1),
+                vs_temp_src(1, [0, 0, 0, 0]),
+                vs_const_src(2, [2, 2, 2, 2]),
+            ]);
+            words.extend(vs_control_map(2));
+            words.push(VS_END);
+            words
+        }
+        VsRevisionShape::NoSpareConstant => {
+            let mut words = vs_def(
+                1,
+                [
+                    INV_2048_BITS,
+                    0.5_f32.to_bits(),
+                    1.0_f32.to_bits(),
+                    0.0_f32.to_bits(),
+                ],
+            );
+            words.extend(vs_page_local_uv(1));
+            words.extend(vec![
+                VS_ADD,
+                vs_temp_dest(2, 0x1),
+                vs_temp_src(1, [0, 0, 0, 0]),
+                vs_const_src(1, [2, 2, 2, 2]),
+            ]);
+            words.extend(vec![
+                VS_ADD,
+                vs_temp_dest(3, 0x2),
+                vs_temp_src(1, [1, 1, 1, 1]),
+                vs_const_src(1, [3, 3, 3, 3]),
+            ]);
+            words.extend(vs_control_map(1));
+            words.push(VS_END);
+            words
+        }
+        VsRevisionShape::NoControlMap => {
+            let mut words = vs_def(
+                1,
+                [
+                    INV_2048_BITS,
+                    0.5_f32.to_bits(),
+                    0.0_f32.to_bits(),
+                    1.0_f32.to_bits(),
+                ],
+            );
+            words.extend(vs_page_local_uv(1));
+            words.push(VS_END);
+            words
+        }
+    }
+}
+
+/// Append one synthetic `heightMapUV` `vs_3_0` revision (version token, `DBUG` chain, instructions).
+fn push_terrain_vs_program(bytes: &mut Vec<u8>, shape: VsRevisionShape) {
+    // Real pixel-cache programs are preceded by their big-endian declared length word, which is the
+    // mount lane's framing authority.
+    let length_at = bytes.len();
+    bytes.extend_from_slice(&[0u8; 4]);
+    let program = bytes.len();
+    bytes.extend_from_slice(&[0x00, 0x03, 0xFE, 0xFF]);
+    push_comment_block(bytes, b"DBUG", b"heightMapUV\0");
+    for word in vs_revision_words(shape) {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let length = (bytes.len() - program) as u32;
+    bytes[length_at..length_at + 4].copy_from_slice(&length.to_be_bytes());
+}
+
+/// Append the verified 21-revision terrain vertex family plus the 9 compiled ground-decal
+/// `vs_3_0` revisions (`lotInstanceInfo`).
+fn push_terrain_vs_family(bytes: &mut Vec<u8>) {
+    for shape in [VsRevisionShape::Retargetable; 6]
+        .into_iter()
+        .chain([VsRevisionShape::NoSpareConstant; 12])
+        .chain([VsRevisionShape::NoControlMap; 3])
+    {
+        push_terrain_vs_program(bytes, shape);
+    }
+    for _ in 0..9 {
+        let length_at = bytes.len();
+        bytes.extend_from_slice(&[0u8; 4]);
+        let program = bytes.len();
+        bytes.extend_from_slice(&[0x00, 0x03, 0xFE, 0xFF]);
+        push_comment_block(bytes, b"DBUG", b"lotInstanceInfo\0");
+        let mut words = vs_def(
+            4,
+            [
+                INV_2048_BITS,
+                0.5_f32.to_bits(),
+                13.0_f32.to_bits(),
+                255.0_f32.to_bits(),
+            ],
+        );
+        words.extend([
+            VS_MAD,
+            vs_output_dest(10, 0x3),
+            vs_temp_src(0, [0, 1, 0, 1]),
+            vs_const_src(4, [0, 0, 0, 0]),
+            vs_const_src(4, [1, 1, 1, 1]),
+            VS_END,
+        ]);
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let length = (bytes.len() - program) as u32;
+        bytes[length_at..length_at + 4].copy_from_slice(&length.to_be_bytes());
+    }
+}
+
+/// One retail pixel cache with the control-map slot, decal, twelve UV programs, the r7 programs and
+/// the 21-revision terrain vertex family.
 pub struct SurfaceCache {
     pub bytes: Vec<u8>,
     pub decal: ProgramRange,
@@ -322,10 +538,7 @@ pub fn surface_cache(quality: usize) -> SurfaceCache {
     let stamp = push_program(
         &mut appended,
         &padded(b"regionStampHeightFromControlPS", 1220),
-        &ctab_block(
-            b"blitInfo\0controlMap\0srcMap\0renderTargetInfo0\0",
-            340,
-        ),
+        &ctab_block(b"blitInfo\0controlMap\0srcMap\0renderTargetInfo0\0", 340),
         &RETAIL_STAMP_INSTRUCTIONS,
     );
     let mut contours = Vec::new();
@@ -333,7 +546,10 @@ pub fn surface_cache(quality: usize) -> SurfaceCache {
         let (instructions, _) = contour_stream(variant);
         contours.push(push_program(
             &mut appended,
-            &padded(b"contourMap\0", COMMENT_SIZES[quality][variant] - CTAB_SIZES[quality][variant]),
+            &padded(
+                b"contourMap\0",
+                COMMENT_SIZES[quality][variant] - CTAB_SIZES[quality][variant],
+            ),
             &ctab_block(b"contourInfo\0mTextureSize\0", CTAB_SIZES[quality][variant]),
             &instructions,
         ));
@@ -342,8 +558,12 @@ pub fn surface_cache(quality: usize) -> SurfaceCache {
     bytes.extend_from_slice(&appended);
     let mut lod = lod;
     lod.stamp = shift_range(&stamp, shift);
-    lod.contours = contours.iter().map(|range| shift_range(range, shift)).collect();
+    lod.contours = contours
+        .iter()
+        .map(|range| shift_range(range, shift))
+        .collect();
     lod.bytes = Vec::new();
+    push_terrain_vs_family(&mut bytes);
     SurfaceCache {
         bytes,
         decal,

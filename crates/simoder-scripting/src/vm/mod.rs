@@ -1,6 +1,7 @@
 //! Unified isolated script VM abstraction (`ScriptVm`), workspace 128 MiB memory pool,
 //! shared host API backend (`HostBridge`), and lock-free callback timeout tracking.
 
+pub mod api_extensions;
 pub mod cross_mod;
 pub mod cross_vm;
 pub mod host_bridge;
@@ -8,6 +9,10 @@ pub mod js;
 mod js_cross_mod;
 pub mod luau;
 mod luau_cross_mod;
+mod native_hooks_js;
+pub mod prop_codec;
+pub mod settings;
+pub mod symbols;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -16,16 +21,18 @@ use std::time::Instant;
 use crate::config::MAX_AGGREGATE_SCRIPT_MEMORY_BYTES;
 use crate::hooks::HookValue;
 use crate::types::{
-    ModIdentity, PropHostAccess, ScriptDefinition, ScriptError, ScriptLanguage,
-    ScriptPatchCommand, ScriptStatusSnapshot,
+    ModIdentity, PropHostAccess, ScriptDefinition, ScriptError, ScriptLanguage, ScriptPatchCommand,
+    ScriptStatusSnapshot,
 };
 
+pub use api_extensions::{MAX_UI_ACTION_ID_BYTES, RendererHost, UiActionsHost, valid_ui_action_id};
 pub use cross_mod::{CrossModHost, ExternalCrossModBridge};
+pub(crate) use host_bridge::validate_u32_number;
 pub use host_bridge::{
-    CallbackCommandGuard, DelayedCallCommand, HostBridge, ModuleLoadGuard, PropertyKey,
-    parse_script_tgi, resolve_relative_module_path, truncate_diagnostic,
+    CallbackCommandGuard, DelayedCallCommand, HostBridge, ModuleLoadGuard, PropBatchCommand,
+    PropertyKey, parse_script_tgi, resolve_relative_module_path, truncate_diagnostic,
 };
-pub(crate) use host_bridge::{validate_finite_f32, validate_u32_number};
+pub use settings::{DiskModSettingsHost, ModSettingsHost};
 
 /// Shared 128 MiB aggregate declared heap reservation pool preventing x86 address-space exhaustion.
 #[derive(Debug, Default)]
@@ -127,7 +134,9 @@ impl ExecutionBudgetTracker {
 
     /// Arm until an absolute `deadline` monotonic instant without relaxing an active outer deadline.
     pub fn arm_until(self: &Arc<Self>, deadline: Instant, budget_ms: u32) -> BudgetGuard<'_> {
-        let remaining_us = deadline.saturating_duration_since(Instant::now()).as_micros();
+        let remaining_us = deadline
+            .saturating_duration_since(Instant::now())
+            .as_micros();
         let clamped_us = remaining_us
             .min(u128::from(budget_ms).saturating_mul(1000))
             .max(1)
@@ -277,10 +286,22 @@ impl ScriptVm {
         pool: &Arc<AggregateMemoryPool>,
         cross_mod: Option<Arc<dyn CrossModHost>>,
     ) -> Result<Self, ScriptError> {
-        Self::spawn_with_host_capabilities(identity, definition, host_access, pool, cross_mod, |_| false)
+        Self::spawn_with_host_capabilities(
+            identity,
+            definition,
+            host_access,
+            pool,
+            cross_mod,
+            |_| false,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Stage a VM with the scheduler's host-only availability predicate.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_host_capabilities(
         identity: ModIdentity,
         definition: &ScriptDefinition,
@@ -288,6 +309,10 @@ impl ScriptVm {
         pool: &Arc<AggregateMemoryPool>,
         cross_mod: Option<Arc<dyn CrossModHost>>,
         engine_support: fn(crate::EngineEventId) -> bool,
+        native_hooks: Option<Arc<dyn crate::native_hooks::SeamHooksHost>>,
+        mod_settings: Option<Arc<dyn ModSettingsHost>>,
+        renderer_host: Option<Arc<dyn RendererHost>>,
+        ui_actions_host: Option<Arc<dyn UiActionsHost>>,
     ) -> Result<Self, ScriptError> {
         let reservation = pool.reserve(definition.limits.memory_bytes)?;
         let budget = ExecutionBudgetTracker::new();
@@ -299,10 +324,18 @@ impl ScriptVm {
         if let Some(host) = cross_mod {
             bridge.set_cross_mod_host(host);
         }
+        bridge.set_native_seam_hooks(native_hooks);
+        bridge.set_mod_settings_host(mod_settings);
+        bridge.set_renderer_host(renderer_host);
+        bridge.set_ui_actions_host(ui_actions_host);
         *bridge.engine_support.lock() = engine_support;
         let backend = match definition.language {
-            ScriptLanguage::Luau => EngineBackend::Luau(luau::LuauBackend::spawn(&bridge, definition, &budget)?),
-            ScriptLanguage::JavaScript => EngineBackend::JavaScript(js::JsBackend::spawn(&bridge, definition, &budget)?),
+            ScriptLanguage::Luau => {
+                EngineBackend::Luau(luau::LuauBackend::spawn(&bridge, definition, &budget)?)
+            }
+            ScriptLanguage::JavaScript => {
+                EngineBackend::JavaScript(js::JsBackend::spawn(&bridge, definition, &budget)?)
+            }
         };
         Ok(Self {
             bridge,
@@ -324,6 +357,11 @@ impl ScriptVm {
         self.bridge.set_cross_mod_host(host);
     }
 
+    /// Bind the per-mod settings host to this VM.
+    pub fn set_mod_settings_host(&self, host: Option<Arc<dyn ModSettingsHost>>) {
+        self.bridge.set_mod_settings_host(host);
+    }
+
     /// Return the underlying script runtime language.
     pub fn language(&self) -> ScriptLanguage {
         self.bridge.language
@@ -341,8 +379,9 @@ impl ScriptVm {
         }
         let now = Instant::now();
         let dt = if delta_seconds < 0.0 {
-            self.last_tick
-                .map_or(0.0, |prev| now.saturating_duration_since(prev).as_secs_f64())
+            self.last_tick.map_or(0.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f64()
+            })
         } else {
             delta_seconds
         };
@@ -456,7 +495,9 @@ impl ScriptVm {
         let cmd_guard = self.bridge.begin_callback();
         let res = match &mut self.backend {
             EngineBackend::Luau(b) => b.call_interface_method(interface_name, method, args, &guard),
-            EngineBackend::JavaScript(b) => b.call_interface_method(interface_name, method, args, &guard),
+            EngineBackend::JavaScript(b) => {
+                b.call_interface_method(interface_name, method, args, &guard)
+            }
         };
         match res {
             Ok(val) => {
@@ -485,12 +526,44 @@ impl ScriptVm {
         let cmd_guard = self.bridge.begin_callback();
         let res = match &mut self.backend {
             EngineBackend::Luau(b) => b.call_event_handler(callback_id, payload, &guard),
-            EngineBackend::JavaScript(b) => b.call_event_handler(callback_id, payload, &guard, true),
+            EngineBackend::JavaScript(b) => {
+                b.call_event_handler(callback_id, payload, &guard, true)
+            }
         };
         match res {
             Ok(val) => {
                 cmd_guard.keep();
                 Ok(val)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Synchronously invoke one registered native seam-hook callback on this VM.
+    ///
+    /// The callback runs inside the VM's ordinary execution budget and command transaction;
+    /// callers must have already taken this VM out of the scheduler's active slot so a re-entrant
+    /// callback fails closed instead of running on the same QuickJS runtime.
+    pub fn call_native_hook(&mut self, callback_id: &str) -> Result<(), ScriptError> {
+        if !self.is_running() {
+            return Err(ScriptError::StaleHandle(format!(
+                "mod '{}' is not running",
+                self.bridge.identity.mod_id
+            )));
+        }
+        let budget_ms = self.budget_ms.max(1);
+        let guard = self.budget.arm(budget_ms);
+        let cmd_guard = self.bridge.begin_callback();
+        let res = match &mut self.backend {
+            EngineBackend::Luau(_) => Err(ScriptError::InvocationFailed(
+                "native seam hooks are only installed for JavaScript/TypeScript VMs".into(),
+            )),
+            EngineBackend::JavaScript(backend) => backend.call_native_hook(callback_id, &guard),
+        };
+        match res {
+            Ok(()) => {
+                cmd_guard.keep();
+                Ok(())
             }
             Err(err) => Err(err),
         }
@@ -504,15 +577,24 @@ impl ScriptVm {
     /// Deliver one queued callback inside the VM's ordinary budget and command transaction.
     pub(crate) fn deliver_engine_event(&mut self) -> Result<(), ScriptError> {
         // Standalone ScriptVm Luau scripts do not expose `simoder.engine`; Luau mods use `BaseRuntimeHost`.
-        let EngineBackend::JavaScript(backend) = &self.backend else { return Ok(()) };
+        let EngineBackend::JavaScript(backend) = &self.backend else {
+            return Ok(());
+        };
         let delivery = self.bridge.engine_events.lock().next_delivery();
-        let Some(delivery) = delivery else { return Ok(()) };
+        let Some(delivery) = delivery else {
+            return Ok(());
+        };
         let payload = serde_json::to_value(delivery.payload).map_err(|error| {
             ScriptError::EventError(format!("could not serialize engine observation: {error}"))
         })?;
         let guard = self.budget.arm(self.budget_ms);
         let commands = self.bridge.begin_callback();
-        backend.call_event_handler(&js_cross_mod::engine_handler_key(delivery.token), HookValue::Data(payload), &guard, false)?;
+        backend.call_event_handler(
+            &js_cross_mod::engine_handler_key(delivery.token),
+            HookValue::Data(payload),
+            &guard,
+            false,
+        )?;
         commands.keep();
         Ok(())
     }

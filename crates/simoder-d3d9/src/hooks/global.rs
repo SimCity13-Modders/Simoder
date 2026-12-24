@@ -28,11 +28,27 @@ pub fn bootstrap_ready() -> bool {
 
 /// Return the process-wide hook registry shared by every mod.
 ///
-/// Ownership, generations, and limits are therefore global. The native installer is attached when
-/// the detour layer lands; until then registrations stay in `HookState::Declared`, which is why the
-/// API never reports a declared hook as live.
+/// Ownership, generations, and limits are therefore global. On the shipped non-probe x86 build
+/// the process-wide registry is attached to the x86 target installer (fixed-base region adapters,
+/// hooks-owned free entries, the shared `DtUpdate` chain and clock slots); on host/test builds
+/// without an installer, registrations stay in `HookState::Declared` and are never reported live.
 pub fn global_hook_registry() -> &'static HookRegistry {
-    REGISTRY.get_or_init(|| HookRegistry::new(None, Some(Arc::new(DiagnosticObserver))))
+    REGISTRY.get_or_init(|| {
+        #[cfg(all(windows, target_arch = "x86", not(test)))]
+        let installer = Some(
+            Arc::new(super::x86::live_installer()) as Arc<dyn super::registry::TargetInstaller>
+        );
+        #[cfg(not(all(windows, target_arch = "x86", not(test))))]
+        let installer = None;
+        let registry = HookRegistry::new(installer, Some(Arc::new(DiagnosticObserver)));
+        registry.set_base_invoker(
+            super::targets::ids::CLOCK_TIME_CALLBACK_SLOT,
+            super::slot_hooks::base_invoker_for_clock(),
+        );
+        #[cfg(all(windows, target_arch = "x86", not(test)))]
+        super::x86::register_base_invokers(&registry);
+        registry
+    })
 }
 
 /// Routes registry events to the shared diagnostic log.
@@ -71,6 +87,10 @@ impl HookObserver for DiagnosticObserver {
                 record.id, record.owner.generation, record.seam, record.owner
             ),
         );
+    }
+
+    fn fault(&self, message: &str) {
+        log_line(true, &format!("Hook dispatch: {message}"));
     }
 }
 

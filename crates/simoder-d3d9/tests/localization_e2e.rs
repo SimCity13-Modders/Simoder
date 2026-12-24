@@ -17,8 +17,8 @@ fn mod_localization_resolves_fallback_chain_and_marks_missing_keys() {
     let runtime = Arc::new(IntegratedSimoderRuntime::new());
     runtime.set_ui_observation(observation("pl-PL"));
     let backend = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
-    let host =
-        BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend).unwrap();
+    let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend)
+        .unwrap();
 
     let package = tempfile::tempdir().unwrap();
     let root = package.path();
@@ -60,7 +60,8 @@ fn simoder_base_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for rel in ["Simoder-Base", ".analysis/base-button-work"] {
+    {
+        let rel = "Simoder-Base";
         let candidate = root.join(rel);
         if candidate.join("mod.toml").is_file() {
             return candidate;

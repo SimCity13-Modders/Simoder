@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use simoder_core::{Digest, Sha256, hex};
 pub use simoder_formats::sc_properties::debug_tools::{
     DEBUG_TOOLS, DEFAULT_CATEGORY, DEFAULT_UI_CATEGORY, DebugToolPatch, HASH_PARENT,
     HASH_TOOL_CATEGORY, HASH_UI_TOOL_CATEGORY, LIVE_TOOL_PARENT, TOOL_GROUP,
     build_debug_tools_overlay,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
-use simoder_core::{Digest, Sha256, hex};
 use simoder_formats::{OverlayEntry, Package, write_uncompressed_overlay};
 
 use super::SdResult;
@@ -106,7 +106,8 @@ impl HostToolRegistry {
 
     /// Record the currently active `generation` for `mod_id` in the host runtime.
     pub fn set_active_mod_generation(&mut self, mod_id: &str, generation: u64) {
-        self.active_generations.insert(mod_id.to_string(), generation);
+        self.active_generations
+            .insert(mod_id.to_string(), generation);
     }
 
     /// Register a namespaced tool owned by `(owner_mod_id, owner_generation)`.
@@ -245,19 +246,27 @@ pub fn build_retail_debug_tool_resources(
     ui_category: Option<u32>,
 ) -> Result<(Vec<ActiveRawResource>, Vec<DebugToolPatch>), ModError> {
     if !is_valid_mod_id(owner) {
-        return Err(ModError::ManifestValidation("invalid debug-tool resource owner".into()));
+        return Err(ModError::ManifestValidation(
+            "invalid debug-tool resource owner".into(),
+        ));
     }
     let (entries, patches) = prepare_debug_tool_entries(base_package_path, category, ui_category)?;
-    let resources = entries.into_iter().map(|entry| {
-        let sha256 = hex::encode(Sha256::digest(&entry.data));
-        ActiveRawResource {
-            owner: owner.to_string(),
-            id: format!("{:08X}:{:08X}:{:016X}", entry.id.type_id, entry.id.group, entry.id.instance),
-            operation: RawResourceOperation::Replace,
-            sha256,
-            bytes: entry.data,
-        }
-    }).collect();
+    let resources = entries
+        .into_iter()
+        .map(|entry| {
+            let sha256 = hex::encode(Sha256::digest(&entry.data));
+            ActiveRawResource {
+                owner: owner.to_string(),
+                id: format!(
+                    "{:08X}:{:08X}:{:016X}",
+                    entry.id.type_id, entry.id.group, entry.id.instance
+                ),
+                operation: RawResourceOperation::Replace,
+                sha256,
+                bytes: entry.data,
+            }
+        })
+        .collect();
     Ok((resources, patches))
 }
 
@@ -272,5 +281,6 @@ fn prepare_debug_tool_entries(
         &package,
         category.unwrap_or(DEFAULT_CATEGORY),
         ui_category.unwrap_or(DEFAULT_UI_CATEGORY),
-    ).map_err(ModError::PackageValidation)
+    )
+    .map_err(ModError::PackageValidation)
 }

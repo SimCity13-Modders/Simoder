@@ -10,11 +10,15 @@ Simoder owns the integrated DLL, overlay, mod lifecycle, name resolver, package
 parsers, and runtime crash/diagnostics reporting. It builds exactly one artifact, from the Cargo
 workspace, for the production target:
 
+First build needs network access or a populated Cargo git cache for the pinned OpenSCP
+revision shared by `dbpf`, `sc-properties`, `rw4` and `sc-map`; later `--offline` builds use
+that cache. The pin is temporary until OpenSCP publishes its map/transport crate on crates.io.
+
 ```powershell
 cargo build -p simoder-d3d9 --target i686-pc-windows-msvc --offline
 ```
 
-No developer executables, .NET payload or CMake project is built or installed by this repository. The
+No developer executables.NET payload or separate build-system project is built or installed by this repository. The
 DevTools repositories own those artifacts and document their own builds. Public script declarations have
 a separate canonical Simoder-SDK repository.
 

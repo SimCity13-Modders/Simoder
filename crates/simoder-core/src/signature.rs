@@ -52,7 +52,8 @@ impl Signature {
             }
             if token.len() != 2 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(CoreError::InvalidSignature(
-                    "every concrete signature token must contain exactly two hex digits".to_string(),
+                    "every concrete signature token must contain exactly two hex digits"
+                        .to_string(),
                 ));
             }
             let value = u8::from_str_radix(token, 16).map_err(|_| {

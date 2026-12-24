@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Strict mod-root region declaration document (`region.toon`, `MiamiCenter/Simoder#50` item 1).
+//! Strict mod-root region declaration document (`region.toon`).
 //!
 //! A mod ships at most one region declaration, as `region.toon` in its root directory. The extension
 //! and loader follow the workspace rule for documents that authorize loader behavior: the strict
@@ -97,11 +97,8 @@ mod tests {
     const TABULAR_DOCUMENT: &str = "region:\n  id: superflat\n  resources[1]: assets/terrain.package\n  city[2]{box,environment,sideMeters}:\n    box-a,4096,4096\n    box-b,8192,8192\npreferredSlot: 7\n";
 
     fn write_document(directory: &Path, text: &str) {
-        fs::write(
-            directory.join(config::REGION_DECLARATION_FILE_NAME),
-            text,
-        )
-        .expect("region.toon fixture is writable");
+        fs::write(directory.join(config::REGION_DECLARATION_FILE_NAME), text)
+            .expect("region.toon fixture is writable");
     }
 
     #[test]
@@ -121,7 +118,10 @@ mod tests {
         );
         assert_eq!(document.declaration().cities().len(), 2);
         assert_eq!(document.declaration().cities()[1].environment(), 8192);
-        assert_eq!(document.declaration().cities()[1].profile().side_meters(), 8192);
+        assert_eq!(
+            document.declaration().cities()[1].profile().side_meters(),
+            8192
+        );
     }
 
     #[test]
@@ -159,7 +159,8 @@ mod tests {
             dir.path(),
             "region:\n  id: superflat\n  city[1]{box,environment,sideMeters}:\n    box-a,0,4096\n",
         );
-        let error = load_region_declaration(dir.path()).expect_err("reserved environment is refused");
+        let error =
+            load_region_declaration(dir.path()).expect_err("reserved environment is refused");
         assert!(
             error.to_string().contains("reserved for vanilla cities"),
             "{error}"
@@ -169,8 +170,7 @@ mod tests {
             dir.path(),
             "region:\n  id: superflat\n  resources[1]: SimCityData.package\n",
         );
-        let error =
-            load_region_declaration(dir.path()).expect_err("retail package is refused");
+        let error = load_region_declaration(dir.path()).expect_err("retail package is refused");
         assert!(
             error.to_string().contains("cannot be redistributed"),
             "{error}"

@@ -5,9 +5,10 @@
 //! back through `build_in_memory_dbpf_bytes_for_profile` with the expected TGI identities, while
 //! the vanilla profile stays byte-identical to the declared payloads.
 //!
-//! Set `SIMODER_GENERATED_SURFACE_MOD` to a directory produced by
-//! `cargo run -p simoder-d3d9 --example write_surface_mod` to prove that the generated Schema 3 mod
-//! validates and makes the compiled surface lane substitute its declared payloads.
+//! Set `SIMODER_GENERATED_SURFACE_MOD` to a directory with a Schema 3 raw-resources mod carrying the
+//! twelve surface payloads to prove that it validates and makes the compiled surface lane substitute
+//! its declared payloads. The developer generator that produces such a directory lives outside the
+//! shipped Simoder crate (developer tooling belongs to the DevTools repositories).
 
 mod surface_retail;
 
@@ -15,10 +16,10 @@ use std::path::Path;
 
 use dbpf::MemoryPackage;
 use simoder_d3d9::{
-    SURFACE_RENDERSCRIPT_TYPE_ID, SurfaceLaneReport, SurfaceResourceKind,
-    build_in_memory_dbpf_bytes_for_profile,
-    build_in_memory_dbpf_bytes_for_profile_with_report, patch_surface_renderscript,
-    patch_surface_shader_library, patch_terrain_lod_programs, substitute_surface_resource,
+    ContourUvMode, SURFACE_RENDERSCRIPT_TYPE_ID, SurfaceLaneReport, SurfaceResourceKind,
+    build_in_memory_dbpf_bytes_for_profile, build_in_memory_dbpf_bytes_for_profile_with_report,
+    patch_surface_renderscript, patch_surface_shader_library_with_control_side,
+    patch_terrain_lod_programs_for_f0_with_contour_mode, substitute_surface_resource,
 };
 use simoder_mods::{ActiveRawResource, RawResourceOperation};
 use surface_retail::{
@@ -54,9 +55,18 @@ fn expected_payload(
             patch_surface_renderscript(retail, profile).unwrap()
         }
         SurfaceResourceKind::ShaderLibrary => {
-            let mut patched =
-                patch_surface_shader_library(retail, profile.side_meters()).unwrap();
-            patch_terrain_lod_programs(&mut patched).unwrap();
+            let mut patched = patch_surface_shader_library_with_control_side(
+                retail,
+                profile.side_meters(),
+                profile.layer_resolutions().control_rt_side,
+            )
+            .unwrap();
+            patch_terrain_lod_programs_for_f0_with_contour_mode(
+                &mut patched,
+                profile.f0_side(),
+                ContourUvMode::RegionUvScaled,
+            )
+            .unwrap();
             patched
         }
     }
@@ -68,7 +78,10 @@ fn mount_payloads(bytes: &[u8]) -> Vec<(u32, u32, u32, Vec<u8>)> {
         .entries()
         .iter()
         .map(|entry| {
-            let data = package.read_raw(entry).expect("overlay entry is stored").to_vec();
+            let data = package
+                .read_raw(entry)
+                .expect("overlay entry is stored")
+                .to_vec();
             (entry.id.type_id, entry.id.group, entry.id.instance, data)
         })
         .collect()
@@ -91,12 +104,9 @@ fn retail_payloads_build_the_patched_in_memory_mount_for_every_profile() {
 
     // Vanilla: every declared byte is mounted verbatim, and the lane report says it stayed inert.
     let mut vanilla_report = SurfaceLaneReport::default();
-    let vanilla = build_in_memory_dbpf_bytes_for_profile_with_report(
-        &resources,
-        None,
-        &mut vanilla_report,
-    )
-    .unwrap();
+    let vanilla =
+        build_in_memory_dbpf_bytes_for_profile_with_report(&resources, None, &mut vanilla_report)
+            .unwrap();
     let payloads = mount_payloads(&vanilla);
     assert_eq!(payloads.len(), resources.len());
     for entry in surface_entries() {
@@ -108,7 +118,12 @@ fn retail_payloads_build_the_patched_in_memory_mount_for_every_profile() {
                     && *group == entry.group
                     && *instance == entry.instance
             })
-            .unwrap_or_else(|| panic!("vanilla mount is missing {:08X}:{:08X}", entry.group, entry.instance));
+            .unwrap_or_else(|| {
+                panic!(
+                    "vanilla mount is missing {:08X}:{:08X}",
+                    entry.group, entry.instance
+                )
+            });
         assert_eq!(mounted.3, retail, "vanilla mount must keep retail bytes");
     }
     assert_eq!(vanilla_report.compiled_declared(), 12);
@@ -117,7 +132,10 @@ fn retail_payloads_build_the_patched_in_memory_mount_for_every_profile() {
     assert_eq!(vanilla_report.rejected(), 0);
     let vanilla_line = vanilla_report.render(resources.len(), None);
     assert!(vanilla_line.contains("profile=vanilla"), "{vanilla_line}");
-    assert!(vanilla_line.contains("substituted=0 copied=12 rejected=0"), "{vanilla_line}");
+    assert!(
+        vanilla_line.contains("substituted=0 copied=12 rejected=0"),
+        "{vanilla_line}"
+    );
 
     for (profile, label) in custom_profiles() {
         let mut report = SurfaceLaneReport::default();
@@ -133,9 +151,10 @@ fn retail_payloads_build_the_patched_in_memory_mount_for_every_profile() {
         let line = report.render(resources.len(), Some(&profile));
         assert!(
             line.contains(&format!(
-                "profile=custom side={} m control={} px eco={} px",
+                "profile=custom side={} m variant={} control={} px eco={} px",
                 profile.side_meters(),
-                profile.control_rt_side(),
+                profile.layer_variant(),
+                profile.layer_resolutions().control_rt_side,
                 profile.eco_side()
             )),
             "{label} {line}"
@@ -149,7 +168,11 @@ fn retail_payloads_build_the_patched_in_memory_mount_for_every_profile() {
             "{label} {line}"
         );
         let payloads = mount_payloads(&overlay);
-        assert_eq!(payloads.len(), resources.len(), "{label} mounted resource count");
+        assert_eq!(
+            payloads.len(),
+            resources.len(),
+            "{label} mounted resource count"
+        );
 
         for entry in surface_entries() {
             let retail = retail_payload(&retail_package, entry);
@@ -161,7 +184,12 @@ fn retail_payloads_build_the_patched_in_memory_mount_for_every_profile() {
                         && *group == entry.group
                         && *instance == entry.instance
                 })
-                .unwrap_or_else(|| panic!("{label} mount is missing {:08X}:{:08X}", entry.group, entry.instance));
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{label} mount is missing {:08X}:{:08X}",
+                        entry.group, entry.instance
+                    )
+                });
             assert_eq!(
                 mounted.3, expected,
                 "{label} mounted bytes for {:08X}:{:08X}",
@@ -191,8 +219,14 @@ fn retail_payloads_build_the_patched_in_memory_mount_for_every_profile() {
     target.bytes[byte] ^= 0xFF;
     let (profile, label) = custom_profiles()[1];
     let error = build_in_memory_dbpf_bytes_for_profile(&tampered, Some(&profile)).unwrap_err();
-    assert!(error.contains("compiled surface resource"), "{label} {error}");
-    assert!(error.contains("unsupported retail payload"), "{label} {error}");
+    assert!(
+        error.contains("compiled surface resource"),
+        "{label} {error}"
+    );
+    assert!(
+        error.contains("unsupported retail payload"),
+        "{label} {error}"
+    );
 }
 
 /// A mod that ships an already-r7 pixel cache instead of the retail payload must be rejected: the
@@ -231,13 +265,14 @@ fn retail_mount_rejects_an_already_patched_pixel_cache() {
     assert_eq!(report.substituted(), 0);
 }
 
-/// The mod directory produced by `write_surface_mod` must validate through `simoder-mods` and make
-/// the lane substitute all twelve declared payloads. Gated by `SIMODER_GENERATED_SURFACE_MOD`.
+/// A Schema 3 raw-resources mod declaring the twelve surface payloads must validate through
+/// `simoder-mods` and make the lane substitute all twelve payloads. Gated by
+/// `SIMODER_GENERATED_SURFACE_MOD`.
 #[test]
 fn generated_mod_directory_activates_the_compiled_surface_lane() {
-    let Some(directory) = std::env::var_os("SIMODER_GENERATED_SURFACE_MOD").filter(|value| {
-        !value.is_empty()
-    }) else {
+    let Some(directory) =
+        std::env::var_os("SIMODER_GENERATED_SURFACE_MOD").filter(|value| !value.is_empty())
+    else {
         return;
     };
     let directory = Path::new(&directory);
@@ -246,7 +281,11 @@ fn generated_mod_directory_activates_the_compiled_surface_lane() {
     let raw = definition
         .raw_resources()
         .expect("generated mod is Schema 3 raw-resources");
-    assert_eq!(raw.resources.len(), 12, "generated mod declares 12 payloads");
+    assert_eq!(
+        raw.resources.len(),
+        12,
+        "generated mod declares 12 payloads"
+    );
     let resources: Vec<ActiveRawResource> = raw
         .resources
         .iter()

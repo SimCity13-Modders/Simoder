@@ -9,8 +9,8 @@ use rquickjs::function::{Constructor, Opt};
 use rquickjs::{Array, Ctx, Function, Object, Value};
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
 
-use crate::events::{EventKey, EventSchema};
 use crate::engine_events::ENGINE_EVENT_API_VERSION;
+use crate::events::{EventKey, EventSchema};
 use crate::hooks::{HookValue, ProxyHandle};
 use crate::types::{ModIdentity, ScriptError, VmGeneration};
 use crate::vm::HostBridge;
@@ -41,26 +41,33 @@ pub(super) fn install_cross_mod_apis<'js>(
     let interfaces = Object::new(ctx.clone()).map_js(ctx, last_err)?;
     install_interfaces(ctx, &interfaces, bridge, last_err)?;
     freeze_js_object(ctx, &interfaces, last_err)?;
-    simoder.prop("interfaces", interfaces).map_js(ctx, last_err)?;
+    simoder
+        .prop("interfaces", interfaces)
+        .map_js(ctx, last_err)?;
 
     let pb = Arc::clone(bridge);
     let pe = Arc::clone(last_err);
     simoder
         .prop(
             "proxy",
-            Function::new(ctx.clone(), move |ctx: Ctx<'js>, obj: Object<'js>| -> rquickjs::Result<Value<'js>> {
-                let host = pb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &pe))?;
-                let mut fields = BTreeMap::new();
-                for key in obj.keys::<String>() {
-                    let key = key?;
-                    let val: Value = obj.get(&key)?;
-                    fields.insert(key, js_to_hook_value(&ctx, val, &pe)?);
-                }
-                let handle = host
-                    .alloc_proxy(&pb.identity, fields, false)
-                    .map_err(|e| throw_host_error(&ctx, e, &pe))?;
-                make_js_proxy(&ctx, handle, &pb, &pe)
-            })
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, obj: Object<'js>| -> rquickjs::Result<Value<'js>> {
+                    let host = pb
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &pe))?;
+                    let mut fields = BTreeMap::new();
+                    for key in obj.keys::<String>() {
+                        let key = key?;
+                        let val: Value = obj.get(&key)?;
+                        fields.insert(key, js_to_hook_value(&ctx, val, &pe)?);
+                    }
+                    let handle = host
+                        .alloc_proxy(&pb.identity, fields, false)
+                        .map_err(|e| throw_host_error(&ctx, e, &pe))?;
+                    make_js_proxy(&ctx, handle, &pb, &pe)
+                },
+            )
             .map_js(ctx, last_err)?,
         )
         .map_js(ctx, last_err)?;
@@ -79,47 +86,80 @@ fn install_engine<'js>(
     bridge: &Arc<HostBridge>,
     last_err: &LastHostError,
 ) -> Result<(), ScriptError> {
-    engine.set("version", ENGINE_EVENT_API_VERSION).map_js(ctx, last_err)?;
+    engine
+        .set("version", ENGINE_EVENT_API_VERSION)
+        .map_js(ctx, last_err)?;
     let list = Arc::clone(bridge);
-    engine.set("events", Function::new(ctx.clone(), move || list.engine_event_names())
-        .map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+    engine
+        .set(
+            "events",
+            Function::new(ctx.clone(), move || list.engine_event_names()).map_js(ctx, last_err)?,
+        )
+        .map_js(ctx, last_err)?;
 
     let sub = Arc::clone(bridge);
     let sub_error = Arc::clone(last_err);
-    engine.set("subscribe", Function::new(ctx.clone(),
-        move |ctx: Ctx<'js>, name: String, callback: Function<'js>| -> rquickjs::Result<f64> {
-            let handlers = js_event_handlers(&ctx, &sub_error)?;
-            let token = sub.subscribe_engine_event(&name)
-                .map_err(|error| throw_host_error(&ctx, error, &sub_error))?;
-            if let Err(error) = handlers.set(engine_handler_key(token), callback) {
-                sub.unsubscribe_engine_event(token);
-                return Err(error);
-            }
-            Ok(token as f64)
-        }).map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+    engine
+        .set(
+            "subscribe",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      name: String,
+                      callback: Function<'js>|
+                      -> rquickjs::Result<f64> {
+                    let handlers = js_event_handlers(&ctx, &sub_error)?;
+                    let token = sub
+                        .subscribe_engine_event(&name)
+                        .map_err(|error| throw_host_error(&ctx, error, &sub_error))?;
+                    if let Err(error) = handlers.set(engine_handler_key(token), callback) {
+                        sub.unsubscribe_engine_event(token);
+                        return Err(error);
+                    }
+                    Ok(token as f64)
+                },
+            )
+            .map_js(ctx, last_err)?,
+        )
+        .map_js(ctx, last_err)?;
 
     let unsub = Arc::clone(bridge);
     let unsub_error = Arc::clone(last_err);
-    engine.set("unsubscribe", Function::new(ctx.clone(),
-        move |ctx: Ctx<'js>, token: f64| -> rquickjs::Result<bool> {
-            if !token.is_finite() || token < 1.0 || token.fract() != 0.0 {
-                return Ok(false);
-            }
-            let handlers = js_event_handlers(&ctx, &unsub_error)?;
-            let token = token as u64;
-            if !unsub.unsubscribe_engine_event(token) {
-                return Ok(false);
-            }
-            handlers.remove(engine_handler_key(token))?;
-            Ok(true)
-        }).map_js(ctx, last_err)?).map_js(ctx, last_err)?;
+    engine
+        .set(
+            "unsubscribe",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, token: f64| -> rquickjs::Result<bool> {
+                    if !token.is_finite() || token < 1.0 || token.fract() != 0.0 {
+                        return Ok(false);
+                    }
+                    let handlers = js_event_handlers(&ctx, &unsub_error)?;
+                    let token = token as u64;
+                    if !unsub.unsubscribe_engine_event(token) {
+                        return Ok(false);
+                    }
+                    handlers.remove(engine_handler_key(token))?;
+                    Ok(true)
+                },
+            )
+            .map_js(ctx, last_err)?,
+        )
+        .map_js(ctx, last_err)?;
     Ok(())
 }
 
-fn js_event_handlers<'js>(ctx: &Ctx<'js>, last_err: &LastHostError) -> rquickjs::Result<Object<'js>> {
-    let bag = ctx.userdata::<Object>().ok_or_else(|| throw_host_error(
-        ctx, ScriptError::RuntimeClosed("JS runtime userdata already released".into()), last_err,
-    ))?;
+fn js_event_handlers<'js>(
+    ctx: &Ctx<'js>,
+    last_err: &LastHostError,
+) -> rquickjs::Result<Object<'js>> {
+    let bag = ctx.userdata::<Object>().ok_or_else(|| {
+        throw_host_error(
+            ctx,
+            ScriptError::RuntimeClosed("JS runtime userdata already released".into()),
+            last_err,
+        )
+    })?;
     bag.get(BAG_EVENT_HANDLERS)
 }
 
@@ -136,8 +176,13 @@ fn install_events<'js>(
             "register",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, name: String, opts: Opt<Object<'js>>| -> rquickjs::Result<String> {
-                    let host = rb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &re))?;
+                move |ctx: Ctx<'js>,
+                      name: String,
+                      opts: Opt<Object<'js>>|
+                      -> rquickjs::Result<String> {
+                    let host = rb
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &re))?;
                     let version = opts
                         .0
                         .as_ref()
@@ -172,16 +217,25 @@ fn install_events<'js>(
             "subscribe",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, owner_mod_id: String, name: String, cb: Value<'js>| -> rquickjs::Result<f64> {
+                move |ctx: Ctx<'js>,
+                      owner_mod_id: String,
+                      name: String,
+                      cb: Value<'js>|
+                      -> rquickjs::Result<f64> {
                     if !cb.is_function() {
                         return Err(throw_host_error(
                             &ctx,
-                            ScriptError::EventError("events.subscribe callback must be a function".into()),
+                            ScriptError::EventError(
+                                "events.subscribe callback must be a function".into(),
+                            ),
                             &se,
                         ));
                     }
-                    let host = sb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &se))?;
-                    let key = EventKey::new(owner_mod_id, name).map_err(|e| throw_host_error(&ctx, e, &se))?;
+                    let host = sb
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &se))?;
+                    let key = EventKey::new(owner_mod_id, name)
+                        .map_err(|e| throw_host_error(&ctx, e, &se))?;
                     let cb_id = format!("ev_{}", NEXT_CB_ID.fetch_add(1, Ordering::Relaxed));
                     let token = host
                         .subscribe_event(&sb.identity, &key, cb_id.clone())
@@ -189,7 +243,9 @@ fn install_events<'js>(
                     let Some(bag) = ctx.userdata::<Object>() else {
                         return Err(throw_host_error(
                             &ctx,
-                            ScriptError::RuntimeClosed("JS runtime userdata already released".into()),
+                            ScriptError::RuntimeClosed(
+                                "JS runtime userdata already released".into(),
+                            ),
                             &se,
                         ));
                     };
@@ -207,11 +263,16 @@ fn install_events<'js>(
     events
         .prop(
             "unsubscribe",
-            Function::new(ctx.clone(), move |ctx: Ctx<'js>, token: f64| -> rquickjs::Result<()> {
-                let host = ub.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &ue))?;
-                host.unsubscribe_event(&ub.identity, token as u64)
-                    .map_err(|e| throw_host_error(&ctx, e, &ue))
-            })
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, token: f64| -> rquickjs::Result<()> {
+                    let host = ub
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &ue))?;
+                    host.unsubscribe_event(&ub.identity, token as u64)
+                        .map_err(|e| throw_host_error(&ctx, e, &ue))
+                },
+            )
             .map_js(ctx, last_err)?,
         )
         .map_js(ctx, last_err)?;
@@ -223,8 +284,13 @@ fn install_events<'js>(
             "emit",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, name: String, payload: Opt<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                    let host = eb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &ee))?;
+                move |ctx: Ctx<'js>,
+                      name: String,
+                      payload: Opt<Value<'js>>|
+                      -> rquickjs::Result<Value<'js>> {
+                    let host = eb
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &ee))?;
                     let key = EventKey::new(eb.identity.mod_id.clone(), name)
                         .map_err(|e| throw_host_error(&ctx, e, &ee))?;
                     let hook_payload = match payload.0 {
@@ -265,13 +331,21 @@ fn install_interfaces<'js>(
             "register",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, name: String, version: u32, handlers: Object<'js>| -> rquickjs::Result<()> {
-                    let host = rb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &re))?;
+                move |ctx: Ctx<'js>,
+                      name: String,
+                      version: u32,
+                      handlers: Object<'js>|
+                      -> rquickjs::Result<()> {
+                    let host = rb
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &re))?;
                     let mut methods = Vec::new();
                     let Some(bag) = ctx.userdata::<Object>() else {
                         return Err(throw_host_error(
                             &ctx,
-                            ScriptError::RuntimeClosed("JS runtime userdata already released".into()),
+                            ScriptError::RuntimeClosed(
+                                "JS runtime userdata already released".into(),
+                            ),
                             &re,
                         ));
                     };
@@ -303,9 +377,17 @@ fn install_interfaces<'js>(
             "has",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, target_mod_id: String, name: String, min_version: Opt<u32>| -> rquickjs::Result<bool> {
-                    let host = hb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &he))?;
-                    Ok(host.resolve_interface(&target_mod_id, &name, min_version.0).is_ok())
+                move |ctx: Ctx<'js>,
+                      target_mod_id: String,
+                      name: String,
+                      min_version: Opt<u32>|
+                      -> rquickjs::Result<bool> {
+                    let host = hb
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &he))?;
+                    Ok(host
+                        .resolve_interface(&target_mod_id, &name, min_version.0)
+                        .is_ok())
                 },
             )
             .map_js(ctx, last_err)?,
@@ -319,8 +401,14 @@ fn install_interfaces<'js>(
             "get",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, target_mod_id: String, name: String, min_version: Opt<u32>| -> rquickjs::Result<Value<'js>> {
-                    let host = gb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &ge))?;
+                move |ctx: Ctx<'js>,
+                      target_mod_id: String,
+                      name: String,
+                      min_version: Opt<u32>|
+                      -> rquickjs::Result<Value<'js>> {
+                    let host = gb
+                        .cross_mod_host()
+                        .map_err(|e| throw_host_error(&ctx, e, &ge))?;
                     let desc = host
                         .resolve_interface(&target_mod_id, &name, min_version.0)
                         .map_err(|e| throw_host_error(&ctx, e, &ge))?;
@@ -338,20 +426,26 @@ fn install_interfaces<'js>(
                         let cb_err = Arc::clone(&ge);
                         let fn_val = Function::new(
                             ctx.clone(),
-                            move |ctx: Ctx<'js>, args: rquickjs::function::Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                            move |ctx: Ctx<'js>,
+                                  args: rquickjs::function::Rest<Value<'js>>|
+                                  -> rquickjs::Result<Value<'js>> {
                                 let mut hook_args = Vec::with_capacity(args.0.len());
                                 for arg in args.0 {
                                     hook_args.push(js_to_hook_value(&ctx, arg, &cb_err)?);
                                 }
                                 let ret = cb_host
-                                    .call_interface(&cb_caller, &cb_target, &cb_name, cb_gen, &cb_method, hook_args)
+                                    .call_interface(
+                                        &cb_caller, &cb_target, &cb_name, cb_gen, &cb_method,
+                                        hook_args,
+                                    )
                                     .map_err(|e| throw_host_error(&ctx, e, &cb_err))?;
                                 hook_to_js_value(&ctx, ret, &cb_bridge, &cb_err)
                             },
                         )?;
                         iface.set(method, fn_val)?;
                     }
-                    freeze_js_object(&ctx, &iface, &ge).map_err(|e| throw_host_error(&ctx, e, &ge))?;
+                    freeze_js_object(&ctx, &iface, &ge)
+                        .map_err(|e| throw_host_error(&ctx, e, &ge))?;
                     Ok(iface.into_value())
                 },
             )
@@ -413,7 +507,9 @@ fn js_to_json<'js>(
             .ok_or_else(|| {
                 throw_host_error(
                     ctx,
-                    ScriptError::UnsupportedValue("non-finite number cannot cross VM boundary".into()),
+                    ScriptError::UnsupportedValue(
+                        "non-finite number cannot cross VM boundary".into(),
+                    ),
                     last_err,
                 )
             });
@@ -507,17 +603,27 @@ fn make_js_proxy<'js>(
     let meta_clone = meta.clone();
     handler.set(
         "get",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, _t: Value<'js>, prop: Value<'js>| -> rquickjs::Result<Value<'js>> {
-            let Some(name) = prop.as_string().and_then(|s| s.to_string().ok()) else {
-                return Ok(Value::new_undefined(ctx));
-            };
-            if name == GLOBAL_PROXY_META {
-                return Ok(meta_clone.clone().into_value());
-            }
-            let host = gb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &ge))?;
-            let val = host.proxy_get(&gh, &name).map_err(|e| throw_host_error(&ctx, e, &ge))?;
-            hook_to_js_value(&ctx, val, &gb, &ge)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  _t: Value<'js>,
+                  prop: Value<'js>|
+                  -> rquickjs::Result<Value<'js>> {
+                let Some(name) = prop.as_string().and_then(|s| s.to_string().ok()) else {
+                    return Ok(Value::new_undefined(ctx));
+                };
+                if name == GLOBAL_PROXY_META {
+                    return Ok(meta_clone.clone().into_value());
+                }
+                let host = gb
+                    .cross_mod_host()
+                    .map_err(|e| throw_host_error(&ctx, e, &ge))?;
+                let val = host
+                    .proxy_get(&gh, &name)
+                    .map_err(|e| throw_host_error(&ctx, e, &ge))?;
+                hook_to_js_value(&ctx, val, &gb, &ge)
+            },
+        )?,
     )?;
 
     let sb = Arc::clone(bridge);
@@ -525,15 +631,25 @@ fn make_js_proxy<'js>(
     let sh = handle.clone();
     handler.set(
         "set",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, _t: Value<'js>, prop: Value<'js>, val: Value<'js>| -> rquickjs::Result<bool> {
-            let Some(name) = prop.as_string().and_then(|s| s.to_string().ok()) else {
-                return Ok(false);
-            };
-            let host = sb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &se))?;
-            let hook_val = js_to_hook_value(&ctx, val, &se)?;
-            host.proxy_set(&sh, &name, hook_val).map_err(|e| throw_host_error(&ctx, e, &se))?;
-            Ok(true)
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  _t: Value<'js>,
+                  prop: Value<'js>,
+                  val: Value<'js>|
+                  -> rquickjs::Result<bool> {
+                let Some(name) = prop.as_string().and_then(|s| s.to_string().ok()) else {
+                    return Ok(false);
+                };
+                let host = sb
+                    .cross_mod_host()
+                    .map_err(|e| throw_host_error(&ctx, e, &se))?;
+                let hook_val = js_to_hook_value(&ctx, val, &se)?;
+                host.proxy_set(&sh, &name, hook_val)
+                    .map_err(|e| throw_host_error(&ctx, e, &se))?;
+                Ok(true)
+            },
+        )?,
     )?;
 
     let hb = Arc::clone(bridge);
@@ -541,13 +657,19 @@ fn make_js_proxy<'js>(
     let hh = handle.clone();
     handler.set(
         "has",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, _t: Value<'js>, prop: Value<'js>| -> rquickjs::Result<bool> {
-            let Some(name) = prop.as_string().and_then(|s| s.to_string().ok()) else {
-                return Ok(false);
-            };
-            let host = hb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &he))?;
-            host.proxy_has(&hh, &name).map_err(|e| throw_host_error(&ctx, e, &he))
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, _t: Value<'js>, prop: Value<'js>| -> rquickjs::Result<bool> {
+                let Some(name) = prop.as_string().and_then(|s| s.to_string().ok()) else {
+                    return Ok(false);
+                };
+                let host = hb
+                    .cross_mod_host()
+                    .map_err(|e| throw_host_error(&ctx, e, &he))?;
+                host.proxy_has(&hh, &name)
+                    .map_err(|e| throw_host_error(&ctx, e, &he))
+            },
+        )?,
     )?;
 
     let kb = Arc::clone(bridge);
@@ -555,15 +677,22 @@ fn make_js_proxy<'js>(
     let kh = handle;
     handler.set(
         "ownKeys",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>, _t: Value<'js>| -> rquickjs::Result<Value<'js>> {
-            let host = kb.cross_mod_host().map_err(|e| throw_host_error(&ctx, e, &ke))?;
-            let keys = host.proxy_keys(&kh).map_err(|e| throw_host_error(&ctx, e, &ke))?;
-            let arr = Array::new(ctx.clone())?;
-            for (idx, k) in keys.into_iter().enumerate() {
-                arr.set(idx, k)?;
-            }
-            Ok(arr.into_value())
-        })?,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, _t: Value<'js>| -> rquickjs::Result<Value<'js>> {
+                let host = kb
+                    .cross_mod_host()
+                    .map_err(|e| throw_host_error(&ctx, e, &ke))?;
+                let keys = host
+                    .proxy_keys(&kh)
+                    .map_err(|e| throw_host_error(&ctx, e, &ke))?;
+                let arr = Array::new(ctx.clone())?;
+                for (idx, k) in keys.into_iter().enumerate() {
+                    arr.set(idx, k)?;
+                }
+                Ok(arr.into_value())
+            },
+        )?,
     )?;
 
     let proxy_ctor: Constructor = ctx.globals().get("Proxy")?;

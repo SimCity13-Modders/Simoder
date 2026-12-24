@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,7 +16,8 @@ fn simoder_base_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for rel in ["Simoder-Base", ".analysis/base-button-work"] {
+    {
+        let rel = "Simoder-Base";
         let candidate = root.join(rel);
         if candidate.join("mod.toml").is_file() {
             return candidate;
@@ -41,20 +43,28 @@ fn reload_patch_publication_rolls_back_invalid_batches() {
     let event = |owner: &str| {
         serde_json::from_value::<UiPatchEvent>(serde_json::json!({
             "patchId": format!("{owner}.button"), "ownerGeneration": 1, "action": "click"
-        })).unwrap()
+        }))
+        .unwrap()
     };
     let window = |generation: u64| {
         serde_json::from_value::<AppWindowSpec>(serde_json::json!({
             "windowId": "owner.main", "ownerModId": "owner", "ownerGeneration": generation,
             "title": "Main", "width": 640, "height": 480, "minWidth": 320, "minHeight": 240,
             "revision": generation, "node": { "kind": "panel" }
-        })).unwrap()
+        }))
+        .unwrap()
     };
     let key = |action: &str| KeybindDescriptor {
-        owner_mod_id: "owner".into(), action_id: action.into(), title: action.into(),
-        description: String::new(), context: KeybindContext::parse("global").unwrap(), default_chord: None,
+        owner_mod_id: "owner".into(),
+        action_id: action.into(),
+        title: action.into(),
+        description: String::new(),
+        context: KeybindContext::parse("global").unwrap(),
+        default_chord: None,
     };
-    runtime.commit_composed_ui_patches(3, vec![patch("other", 1), patch("owner", 1)]).unwrap();
+    runtime
+        .commit_composed_ui_patches(3, vec![patch("other", 1), patch("owner", 1)])
+        .unwrap();
     runtime.register_keybind(key("old")).unwrap();
     runtime.upsert_app_window(window(1)).unwrap();
     let initial_ui = runtime.composed_ui_snapshot();
@@ -62,7 +72,7 @@ fn reload_patch_publication_rolls_back_invalid_batches() {
     let draft = |owner_patch| ModReloadDraft {
         windows: [("owner.main".into(), window(2))].into(),
         keybinds: vec![key("new")],
-        skip_intro: true,
+        ui_actions: BTreeMap::from([("intro.skip".into(), true)]),
         ui_patches: Some((4, vec![patch("other", 1), owner_patch])),
         ..ModReloadDraft::new("owner", 2)
     };
@@ -70,19 +80,28 @@ fn reload_patch_publication_rolls_back_invalid_batches() {
     invalid.view.clear();
     runtime.push_ui_events([event("owner"), event("other")]);
     assert!(runtime.publish_mod_reload(draft(invalid)).is_err());
-    assert!(runtime.publish_mod_reload(draft(patch("owner", 1))).is_err());
+    assert!(
+        runtime
+            .publish_mod_reload(draft(patch("owner", 1)))
+            .is_err()
+    );
     assert_eq!(runtime.composed_ui_snapshot(), initial_ui);
     assert_eq!(runtime.list_keybinds(), initial_keys);
     assert_eq!(runtime.app_windows_snapshot()[0].owner_generation, 1);
-    assert!(!runtime.skip_intro_requested());
+    assert!(!runtime.ui_actions().contains_key("intro.skip"));
     assert_eq!(runtime.drain_ui_events(), [event("owner"), event("other")]);
 
     runtime.push_ui_events([event("other"), event("owner")]);
-    runtime.publish_mod_reload(draft(patch("owner", 2))).unwrap();
-    assert_eq!(runtime.composed_ui_snapshot(), (4, vec![patch("other", 1), patch("owner", 2)]));
+    runtime
+        .publish_mod_reload(draft(patch("owner", 2)))
+        .unwrap();
+    assert_eq!(
+        runtime.composed_ui_snapshot(),
+        (4, vec![patch("other", 1), patch("owner", 2)])
+    );
     assert_eq!(runtime.list_keybinds()[0].id, "owner.new");
     assert_eq!(runtime.app_windows_snapshot()[0].owner_generation, 2);
-    assert!(runtime.skip_intro_requested());
+    assert_eq!(runtime.ui_actions().get("intro.skip"), Some(&true));
     assert_eq!(runtime.drain_ui_events(), [event("other")]);
 }
 
@@ -90,13 +109,27 @@ fn reload_patch_publication_rolls_back_invalid_batches() {
 #[test]
 fn reload_patch_service_restores_conflicts_and_unrelated_owners() {
     let lua = mlua::Lua::new();
-    let require_kit = lua.create_function(|lua, _: String| lua.create_table()).unwrap();
+    let base_dir = simoder_base_dir();
+    let budgets_source =
+        std::fs::read_to_string(base_dir.join("scripts/lib/budgets.luau")).unwrap();
+    let budgets: mlua::Table = lua.load(&budgets_source).eval().unwrap();
+    lua.globals().set("budgetsModule", budgets).unwrap();
+    let require_kit = lua
+        .create_function(|lua, name: String| {
+            if name.ends_with("budgets") {
+                lua.globals().get::<mlua::Table>("budgetsModule")
+            } else {
+                lua.create_table()
+            }
+        })
+        .unwrap();
     lua.globals().set("require", require_kit).unwrap();
     let path = simoder_base_dir().join("scripts/services/ui-manager.luau");
     let source = std::fs::read_to_string(path).unwrap();
     let service: mlua::Table = lua.load(&source).eval().unwrap();
     lua.globals().set("patchService", service).unwrap();
-    lua.load(r#"
+    lua.load(
+        r#"
         local writes, snapshot = 0, {}
         local service = patchService.create({ ui = { commitPatches = function(_, patches)
             writes += 1
@@ -135,7 +168,10 @@ fn reload_patch_service_restores_conflicts_and_unrelated_owners() {
         assert(other.remove("target"))
         service.flush()
         assert(snapshot[1].ownerGeneration == 3)
-    "#).exec().unwrap();
+    "#,
+    )
+    .exec()
+    .unwrap();
 }
 
 /// Restore interface callbacks on rollback and invalidate old proxies on publication.
@@ -194,16 +230,19 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         trust_path: PathBuf::from("native_trust.toon"),
     });
 
-    let backend: Arc<dyn ModsActionBackend> = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
-    let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend.clone())
-        .expect("Simoder-Base DAG should boot cleanly");
+    let backend: Arc<dyn ModsActionBackend> =
+        Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+    let host =
+        BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend.clone())
+            .expect("Simoder-Base DAG should boot cleanly");
 
     runtime.set_ui_observation(UiViewObservation {
         phase: "launcher.menu".into(),
         active_views: vec!["launcher.menu".into()],
         locale: "en-us".into(),
     });
-    host.tick_ui().expect("initial launcher UI tick should pass");
+    host.tick_ui()
+        .expect("initial launcher UI tick should pass");
 
     let (_rev, patches) = runtime.composed_ui_snapshot();
     assert!(patches.iter().any(|p| {
@@ -211,8 +250,16 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
             && p.view == "launcher.menu"
             && p.node.get_str("badge") == Some("1")
     }));
-    assert!(patches.iter().any(|p| p.patch_id == "simoder.base.mods-trigger-main"));
-    assert!(patches.iter().any(|p| p.patch_id == "simoder.base.mods-trigger-ingame"));
+    assert!(
+        patches
+            .iter()
+            .any(|p| p.patch_id == "simoder.base.mods-trigger-main")
+    );
+    assert!(
+        patches
+            .iter()
+            .any(|p| p.patch_id == "simoder.base.mods-trigger-ingame")
+    );
 
     // A second mod contributes a button into main.menu menu.actions using Simoder-Base's shared UiKit.
     host.run_sandboxed_mod_script(
@@ -264,7 +311,8 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         .expect_err("raw html key must be rejected");
     assert!(err.contains("UI_FORBIDDEN_RAW_KEY"));
 
-    host.tick_ui().expect("second mod compose tick should succeed");
+    host.tick_ui()
+        .expect("second mod compose tick should succeed");
     let (_rev, main_patches) = runtime.composed_ui_snapshot();
     let main_slot_patches: Vec<&str> = main_patches
         .iter()
@@ -321,9 +369,14 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         target_id: Some("native_approve_simoder.mcp".into()),
         value: None,
     }]);
-    host.tick_ui().expect("approve click should promote native mod to Active");
+    host.tick_ui()
+        .expect("approve click should promote native mod to Active");
     assert_eq!(
-        runtime.get_native_candidate("simoder.mcp").unwrap().record.status,
+        runtime
+            .get_native_candidate("simoder.mcp")
+            .unwrap()
+            .record
+            .status,
         NativeModStatus::Active
     );
 
@@ -345,7 +398,11 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
     }]);
     host.tick_ui().expect("revoke click should deny native mod");
     assert_eq!(
-        runtime.get_native_candidate("simoder.mcp").unwrap().record.status,
+        runtime
+            .get_native_candidate("simoder.mcp")
+            .unwrap()
+            .record
+            .status,
         NativeModStatus::Denied
     );
 
@@ -357,7 +414,8 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         target_id: Some("mods".into()),
         value: Some("mods".into()),
     }]);
-    host.tick_ui().expect("switch_tab click should select mods tab");
+    host.tick_ui()
+        .expect("switch_tab click should select mods tab");
 
     runtime.push_ui_events([UiPatchEvent {
         owner_generation: None,
@@ -366,7 +424,8 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         target_id: Some("mods_search_input".into()),
         value: Some("nonexistent-xyz".into()),
     }]);
-    host.tick_ui().expect("filter_mods should re-render filtered list");
+    host.tick_ui()
+        .expect("filter_mods should re-render filtered list");
     let (_rev, filtered_patches) = runtime.composed_ui_snapshot();
     let filtered_modal = filtered_patches
         .iter()
@@ -430,7 +489,8 @@ fn base_mods_ui_composes_and_handles_native_trust_lifecycle() {
         target_id: Some("mods_close".into()),
         value: None,
     }]);
-    host.tick_ui().expect("close click should dismiss mods modal");
+    host.tick_ui()
+        .expect("close click should dismiss mods modal");
     let (_rev, after_close) = runtime.composed_ui_snapshot();
     assert!(
         !after_close
@@ -459,7 +519,8 @@ fn es5_dom_applicator_executes_under_quickjs_and_emits_click_events() {
         owner: None,
         trust_path: PathBuf::from("native_trust.toon"),
     });
-    let backend: Arc<dyn ModsActionBackend> = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+    let backend: Arc<dyn ModsActionBackend> =
+        Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
     let luau = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend)
         .unwrap();
     luau.tick_ui().unwrap();
@@ -696,7 +757,16 @@ fn es5_dom_applicator_executes_under_quickjs_and_emits_click_events() {
                 "textStyle": "Body_15_CR_Vmid_Blue"
             }),
         );
-        let ext_sync = simoder_d3d9::build_sync_packet_ext(99, 0, &[ext_patch], false, None, ext_layouts).unwrap();
+        let ext_sync = simoder_d3d9::build_sync_packet_ext(
+            99,
+            0,
+            &[ext_patch],
+            std::collections::BTreeMap::new(),
+            None,
+            ext_layouts,
+            None,
+        )
+        .unwrap();
         let _ = obs_fn.call::<_, String>((ext_sync.as_str(),)).unwrap();
         ctx.eval::<(), _>(
             "var t = document.getElementById('simoder-patch-ext.demo.controls'); \
@@ -735,7 +805,8 @@ fn es5_dom_applicator_executes_under_quickjs_and_emits_click_events() {
 #[test]
 fn base_mods_ui_supports_region_mods_context_isolation() {
     let runtime = Arc::new(IntegratedSimoderRuntime::new());
-    let backend: Arc<dyn ModsActionBackend> = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+    let backend: Arc<dyn ModsActionBackend> =
+        Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
     let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend)
         .expect("Simoder-Base DAG should boot cleanly");
 
@@ -761,7 +832,8 @@ fn base_mods_ui_supports_region_mods_context_isolation() {
         target_id: Some("mods_region_trigger_btn".into()),
         value: Some(r#"{"regionId":"6","regionName":"Simoder Sandbox"}"#.into()),
     }]);
-    host.tick_ui().expect("open_region_mods should open region modal");
+    host.tick_ui()
+        .expect("open_region_mods should open region modal");
 
     let (_rev, modal_patches) = runtime.composed_ui_snapshot();
     let modal = modal_patches
@@ -769,7 +841,11 @@ fn base_mods_ui_supports_region_mods_context_isolation() {
         .find(|p| p.patch_id == "simoder.base.mods-modal")
         .expect("region mods modal must appear");
     assert!(
-        modal.node.get_str("label").unwrap_or("").contains("Simoder Sandbox (#6)"),
+        modal
+            .node
+            .get_str("label")
+            .unwrap_or("")
+            .contains("Simoder Sandbox (#6)"),
         "modal title should reflect selected region context"
     );
 
@@ -780,7 +856,10 @@ fn base_mods_ui_supports_region_mods_context_isolation() {
         .set_region_mod_enabled("7", "city.tweaks", false)
         .unwrap();
     assert_eq!(runtime.get_region_mods("6").get("city.tweaks"), Some(&true));
-    assert_eq!(runtime.get_region_mods("7").get("city.tweaks"), Some(&false));
+    assert_eq!(
+        runtime.get_region_mods("7").get("city.tweaks"),
+        Some(&false)
+    );
 }
 
 #[test]
@@ -797,7 +876,11 @@ fn base_hot_reload_swaps_scripts_and_applicator_and_rejects_broken_edits() {
         }
         let rel = entry.path().strip_prefix(&base_src).unwrap();
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if !rel_str.starts_with("scripts/") && !rel_str.starts_with("ui/") && !rel_str.starts_with("locs/") && rel_str != "mod.toml" {
+        if !rel_str.starts_with("scripts/")
+            && !rel_str.starts_with("ui/")
+            && !rel_str.starts_with("locs/")
+            && rel_str != "mod.toml"
+        {
             continue;
         }
         let dst = tmp.path().join(rel);
@@ -806,9 +889,11 @@ fn base_hot_reload_swaps_scripts_and_applicator_and_rejects_broken_edits() {
     }
 
     let runtime = Arc::new(IntegratedSimoderRuntime::new());
-    let backend: Arc<dyn ModsActionBackend> = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
-    let mut host = BaseRuntimeHost::start_from_base_dir(tmp.path(), runtime.clone(), backend.clone())
-        .expect("temp Simoder-Base should boot");
+    let backend: Arc<dyn ModsActionBackend> =
+        Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+    let mut host =
+        BaseRuntimeHost::start_from_base_dir(tmp.path(), runtime.clone(), backend.clone())
+            .expect("temp Simoder-Base should boot");
     let mut watcher = simoder_d3d9::BaseHotReloadState::new(tmp.path().to_path_buf());
     assert_eq!(watcher.reload_gen(), 0);
     assert!(
@@ -1039,7 +1124,8 @@ fn jsx_runtime_emits_valid_ui_nodes_with_tailwind_and_native_classes_and_renders
 #[test]
 fn base_mods_ui_auto_updater_and_manual_modal_dialog() {
     let runtime = Arc::new(IntegratedSimoderRuntime::new());
-    let backend: Arc<dyn ModsActionBackend> = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+    let backend: Arc<dyn ModsActionBackend> =
+        Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
     let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend)
         .expect("Simoder-Base DAG should boot cleanly with auto-updater");
 
@@ -1048,7 +1134,8 @@ fn base_mods_ui_auto_updater_and_manual_modal_dialog() {
         active_views: vec!["main.menu".into()],
         locale: "en-us".into(),
     });
-    host.tick_ui().expect("initial main menu UI tick should pass");
+    host.tick_ui()
+        .expect("initial main menu UI tick should pass");
 
     // Open Mods modal.
     runtime.push_ui_events([UiPatchEvent {
@@ -1061,8 +1148,13 @@ fn base_mods_ui_auto_updater_and_manual_modal_dialog() {
     host.tick_ui().expect("tick after open_mods should succeed");
 
     let (_rev, patches) = runtime.composed_ui_snapshot();
-    let modal_patch = patches.iter().find(|p| p.patch_id == "simoder.base.mods-modal");
-    assert!(modal_patch.is_some(), "mods-modal must be composed on open_mods");
+    let modal_patch = patches
+        .iter()
+        .find(|p| p.patch_id == "simoder.base.mods-modal");
+    assert!(
+        modal_patch.is_some(),
+        "mods-modal must be composed on open_mods"
+    );
 
     // Trigger manual modal open.
     runtime.push_ui_events([UiPatchEvent {
@@ -1072,13 +1164,19 @@ fn base_mods_ui_auto_updater_and_manual_modal_dialog() {
         target_id: Some("manual_update_simoder".into()),
         value: None,
     }]);
-    host.tick_ui().expect("tick after open_manual_modal should succeed");
+    host.tick_ui()
+        .expect("tick after open_manual_modal should succeed");
 
     let (_rev2, patches2) = runtime.composed_ui_snapshot();
-    let modal_patch2 = patches2.iter().find(|p| p.patch_id == "simoder.base.mods-modal");
+    let modal_patch2 = patches2
+        .iter()
+        .find(|p| p.patch_id == "simoder.base.mods-modal");
     assert!(modal_patch2.is_some());
     let node_json = serde_json::to_string(&modal_patch2.unwrap().node).unwrap();
-    assert!(node_json.contains("manual_update_modal") || node_json.contains("Manual Update Required"), "manual update dialog must be presented");
+    assert!(
+        node_json.contains("manual_update_modal") || node_json.contains("Manual Update Required"),
+        "manual update dialog must be presented from release notes and the manual install link"
+    );
 }
 
 #[test]
@@ -1198,69 +1296,52 @@ fn es5_dom_applicator_captures_console_and_client_bridge_logs() {
     });
 
     let reply = parse_sync_reply(&reply_json).unwrap();
-    assert!(
-        reply
-            .console_logs
-            .iter()
-            .any(|l| l.level == "warn" && l.source == "EAWebKit::Console" && l.message.contains("UI layout warning"))
-    );
-    assert!(
-        reply
-            .console_logs
-            .iter()
-            .any(|l| l.level == "debug" && l.source == "EAWebKit::ClientBridge" && l.message.contains("SendGameAction"))
-    );
-    assert!(
-        reply
-            .console_logs
-            .iter()
-            .any(|l| l.level == "debug" && l.source == "EAWebKit::ClientBridge" && l.message.contains("PostGameCommand"))
-    );
-    assert!(
-        reply
-            .console_logs
-            .iter()
-            .any(|l| l.level == "debug" && l.source == "EAWebKit::ClientBridge" && l.message.contains("ManualUiCmd"))
-    );
-    assert!(
-        reply
-            .console_logs
-            .iter()
-            .any(|l| l.level == "debug" && l.source == "EAWebKit::GameEvent" && l.message.contains("182429322"))
-    );
-    assert!(
-        reply
-            .console_logs
-            .iter()
-            .any(|l| l.level == "debug" && l.source == "EAWebKit::Telemetry" && l.message.contains("SC_UI_CITYLOG_CLICK"))
-    );
+    assert!(reply.console_logs.iter().any(|l| l.level == "warn"
+        && l.source == "EAWebKit::Console"
+        && l.message.contains("UI layout warning")));
+    assert!(reply.console_logs.iter().any(|l| l.level == "debug"
+        && l.source == "EAWebKit::ClientBridge"
+        && l.message.contains("SendGameAction")));
+    assert!(reply.console_logs.iter().any(|l| l.level == "debug"
+        && l.source == "EAWebKit::ClientBridge"
+        && l.message.contains("PostGameCommand")));
+    assert!(reply.console_logs.iter().any(|l| l.level == "debug"
+        && l.source == "EAWebKit::ClientBridge"
+        && l.message.contains("ManualUiCmd")));
+    assert!(reply.console_logs.iter().any(|l| l.level == "debug"
+        && l.source == "EAWebKit::GameEvent"
+        && l.message.contains("182429322")));
+    assert!(reply.console_logs.iter().any(|l| l.level == "debug"
+        && l.source == "EAWebKit::Telemetry"
+        && l.message.contains("SC_UI_CITYLOG_CLICK")));
 }
 
 #[test]
 fn sandboxed_luau_mod_can_toggle_and_revoke_skip_intro() {
     let runtime = Arc::new(IntegratedSimoderRuntime::new());
-    let backend: Arc<dyn ModsActionBackend> = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+    let backend: Arc<dyn ModsActionBackend> =
+        Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
     let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend)
         .expect("Simoder-Base DAG should boot cleanly");
 
-    assert!(!runtime.skip_intro_requested());
+    assert!(runtime.ui_actions().is_empty());
     host.run_sandboxed_mod_script(
         "simoder.skip_intro",
         1,
         r#"
             return {
                 onEnable = function(api)
-                    api.game.setSkipIntro(true)
+                    api.uiActions.set("intro.skip", true)
                 end,
             }
         "#,
         "onEnable",
     )
-    .expect("sandboxed Luau mod should call api.game.setSkipIntro(true)");
-    assert!(runtime.skip_intro_requested());
+    .expect("sandboxed Luau mod should request the intro.skip UI action");
+    assert_eq!(runtime.ui_actions().get("intro.skip"), Some(&true));
 
     host.revoke_mod_in_base("simoder.skip_intro");
-    assert!(!runtime.skip_intro_requested());
+    assert!(runtime.ui_actions().is_empty());
 }
 
 #[test]

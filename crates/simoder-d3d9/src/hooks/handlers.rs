@@ -2,11 +2,10 @@
 
 //! Per-seam `Pre`/`Post` handler contract — the dispatch side of one mod hook.
 //!
-//! The registry records `Pre`/`Post` ownership and the installer patches the seam entry; this module
-//! decides *what runs* when the patched entry fires. One handler per seam (the registry already
-//! enforces one hook per seam), registered by the script bridge (`#49`) and looked up by
-//! [`PrePostInstaller`]. It is the contract `MiamiCenter/Simoder#48` delivers to the registry and
-//! `#49`, not a dispatch engine of its own.
+//! Legacy prototype retained for the unwired region `Pre`/`Post` entry-detour experiment. The
+//! v2 registry/chain in `hooks::registry` and `hooks::chain` replaces the one-handler-per-seam
+//! model with multi-owner snapshots; this module is kept compiling until its remaining callers
+//! and tests are migrated.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,8 +13,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use crate::hooks::registry::HookInstaller;
-use crate::hooks::seams::RegionSeam;
-use crate::hooks::types::HookKind;
+use crate::hooks::types::{EngineSeam, HookKind};
 
 /// The verified calling convention of a seam entry.
 ///
@@ -42,6 +40,18 @@ pub enum SeamAbi {
     /// `thiscall` with `stack_args` stack bytes, returning an `f32` in `ST0`.
     ThiscallSt0 {
         /// Bytes of stack arguments after `this`.
+        stack_args: u16,
+    },
+    /// `stdcall` with `stack_args` stack bytes, returning a 32-bit value in `EAX`.
+    StdcallEax {
+        /// Bytes of stack arguments (popped by the callee).
+        stack_args: u16,
+    },
+    /// `cdecl` with zero stack arguments, returning an IEEE-754 `f64` in `ST0`.
+    CdeclF64,
+    /// `cdecl` with `stack_args` stack bytes, returning `void` (caller cleans the stack).
+    CdeclVoid {
+        /// Bytes of stack arguments (cleaned by the caller).
         stack_args: u16,
     },
     /// The retail signature is not verified; a hook must refuse this seam.
@@ -114,12 +124,12 @@ pub enum PostVerdict {
 /// One seam's `Pre`/`Post` logic.
 pub trait SeamHandler: Send + Sync {
     /// Decide whether the stock body runs; the default allows it.
-    fn pre(&self, _seam: RegionSeam) -> PreVerdict {
+    fn pre(&self, _seam: EngineSeam) -> PreVerdict {
         PreVerdict::Allow
     }
 
     /// Decide the returned value after the stock body; the default keeps it.
-    fn post(&self, _seam: RegionSeam, _result: NativeReturn) -> PostVerdict {
+    fn post(&self, _seam: EngineSeam, _result: NativeReturn) -> PostVerdict {
         PostVerdict::Keep
     }
 }
@@ -127,7 +137,7 @@ pub trait SeamHandler: Send + Sync {
 /// One handler per seam, registered by the script bridge and read by [`PrePostInstaller`].
 #[derive(Default)]
 pub struct SeamHandlerRegistry {
-    handlers: RwLock<BTreeMap<RegionSeam, Arc<dyn SeamHandler>>>,
+    handlers: RwLock<BTreeMap<EngineSeam, Arc<dyn SeamHandler>>>,
 }
 
 impl SeamHandlerRegistry {
@@ -137,7 +147,12 @@ impl SeamHandlerRegistry {
     }
 
     /// Register `handler` for `seam`; a second registration for the same seam is a conflict.
-    pub fn register(&self, seam: RegionSeam, handler: Arc<dyn SeamHandler>) -> Result<(), String> {
+    pub fn register(
+        &self,
+        seam: impl Into<EngineSeam>,
+        handler: Arc<dyn SeamHandler>,
+    ) -> Result<(), String> {
+        let seam = seam.into();
         let mut handlers = self.handlers.write();
         if handlers.contains_key(&seam) {
             return Err(format!("seam '{seam}' already has a Pre/Post handler"));
@@ -147,13 +162,13 @@ impl SeamHandlerRegistry {
     }
 
     /// Remove and return the handler for `seam`, if one is registered.
-    pub fn unregister(&self, seam: RegionSeam) -> Option<Arc<dyn SeamHandler>> {
-        self.handlers.write().remove(&seam)
+    pub fn unregister(&self, seam: impl Into<EngineSeam>) -> Option<Arc<dyn SeamHandler>> {
+        self.handlers.write().remove(&seam.into())
     }
 
     /// Return the handler for `seam`, if one is registered.
-    pub fn get(&self, seam: RegionSeam) -> Option<Arc<dyn SeamHandler>> {
-        self.handlers.read().get(&seam).cloned()
+    pub fn get(&self, seam: impl Into<EngineSeam>) -> Option<Arc<dyn SeamHandler>> {
+        self.handlers.read().get(&seam.into()).cloned()
     }
 
     /// Number of registered handlers.
@@ -184,11 +199,16 @@ impl PrePostInstaller {
 
 impl PrePostInstaller {
     /// Reject a seam that has no handler or no verified calling convention.
-    fn validate(&self, seam: RegionSeam) -> Result<(), String> {
+    fn validate(&self, seam: EngineSeam) -> Result<(), String> {
         if self.handlers.get(seam).is_none() {
             return Err(format!("no Pre/Post handler registered for seam '{seam}'"));
         }
-        if !seam.abi().is_known() {
+        let abi = match seam {
+            EngineSeam::Region(s) => s.abi(),
+            EngineSeam::Traffic(s) => s.abi(),
+            EngineSeam::Clock(s) => s.abi(),
+        };
+        if !abi.is_known() {
             return Err(format!(
                 "seam '{seam}' has an unverified calling convention; refusing a blind hook"
             ));
@@ -199,21 +219,28 @@ impl PrePostInstaller {
 
 impl HookInstaller for PrePostInstaller {
     #[cfg(all(windows, target_arch = "x86", not(test)))]
-    fn install(&self, seam: RegionSeam, kind: HookKind) -> Result<(), String> {
+    fn install(&self, seam: EngineSeam, kind: HookKind) -> Result<(), String> {
         self.validate(seam)?;
+        let EngineSeam::Region(region_seam) = seam else {
+            return Err(format!(
+                "traffic seam '{seam}' is managed through api.traffic rather than raw Pre/Post detours"
+            ));
+        };
         match kind {
-            HookKind::Pre => {
-                crate::win32_detour_install::install_pre_hook(seam, Arc::clone(&self.handlers))
-            }
-            HookKind::Post => {
-                crate::win32_detour_install::install_post_hook(seam, Arc::clone(&self.handlers))
-            }
+            HookKind::Pre => crate::win32_detour_install::install_pre_hook(
+                region_seam,
+                Arc::clone(&self.handlers),
+            ),
+            HookKind::Post => crate::win32_detour_install::install_post_hook(
+                region_seam,
+                Arc::clone(&self.handlers),
+            ),
             _ => Err(format!("'{kind}' is not a Pre/Post install")),
         }
     }
 
     #[cfg(not(all(windows, target_arch = "x86", not(test))))]
-    fn install(&self, seam: RegionSeam, kind: HookKind) -> Result<(), String> {
+    fn install(&self, seam: EngineSeam, kind: HookKind) -> Result<(), String> {
         self.validate(seam)?;
         Err(format!(
             "native {kind} hook for seam '{seam}' is only available on the x86 release build"
@@ -221,12 +248,17 @@ impl HookInstaller for PrePostInstaller {
     }
 
     #[cfg(all(windows, target_arch = "x86", not(test)))]
-    fn uninstall(&self, seam: RegionSeam, _kind: HookKind) -> Result<(), String> {
-        crate::win32_detour_install::uninstall_hook(seam)
+    fn uninstall(&self, seam: EngineSeam, _kind: HookKind) -> Result<(), String> {
+        match seam {
+            EngineSeam::Region(region_seam) => {
+                crate::win32_detour_install::uninstall_hook(region_seam)
+            }
+            EngineSeam::Traffic(_) | EngineSeam::Clock(_) => Ok(()),
+        }
     }
 
     #[cfg(not(all(windows, target_arch = "x86", not(test))))]
-    fn uninstall(&self, _seam: RegionSeam, _kind: HookKind) -> Result<(), String> {
+    fn uninstall(&self, _seam: EngineSeam, _kind: HookKind) -> Result<(), String> {
         // Nothing is installed on a non-x86 build, so removal is a no-op.
         Ok(())
     }
@@ -235,11 +267,12 @@ impl HookInstaller for PrePostInstaller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hooks::domains::region::RegionSeam;
 
     struct AlwaysAllow;
 
     impl SeamHandler for AlwaysAllow {
-        fn post(&self, _seam: RegionSeam, result: NativeReturn) -> PostVerdict {
+        fn post(&self, _seam: EngineSeam, result: NativeReturn) -> PostVerdict {
             PostVerdict::Replace(result)
         }
     }
@@ -247,7 +280,7 @@ mod tests {
     struct AlwaysDeny;
 
     impl SeamHandler for AlwaysDeny {
-        fn pre(&self, _seam: RegionSeam) -> PreVerdict {
+        fn pre(&self, _seam: EngineSeam) -> PreVerdict {
             PreVerdict::Deny
         }
     }
@@ -291,17 +324,23 @@ mod tests {
     #[test]
     fn handler_verdicts_round_trip() {
         let allow = AlwaysAllow;
-        assert_eq!(allow.pre(RegionSeam::ZoningGridInit), PreVerdict::Allow);
+        assert_eq!(
+            allow.pre(RegionSeam::ZoningGridInit.into()),
+            PreVerdict::Allow
+        );
         assert_eq!(
             allow.post(
-                RegionSeam::ZoningGridInit,
+                RegionSeam::ZoningGridInit.into(),
                 NativeReturn::ThiscallEdxEax { low: 7, high: 0 }
             ),
             PostVerdict::Replace(NativeReturn::ThiscallEdxEax { low: 7, high: 0 })
         );
 
         let deny = AlwaysDeny;
-        assert_eq!(deny.pre(RegionSeam::ZoningGridInit), PreVerdict::Deny);
+        assert_eq!(
+            deny.pre(RegionSeam::ZoningGridInit.into()),
+            PreVerdict::Deny
+        );
     }
 
     #[test]
@@ -360,7 +399,7 @@ mod tests {
         );
         assert_eq!(
             RegionSeam::UpdatePhysicsMap.abi(),
-            SeamAbi::ThiscallVoid { stack_args: 0 }
+            SeamAbi::CdeclVoid { stack_args: 24 }
         );
         // A non-entry seam has no verified convention and fails closed.
         assert_eq!(RegionSeam::EcoGameGrid.abi(), SeamAbi::Unknown);
@@ -371,7 +410,7 @@ mod tests {
     fn installer_refuses_a_seam_without_a_handler() {
         let installer = PrePostInstaller::new(Arc::new(SeamHandlerRegistry::new()));
         let error = installer
-            .install(RegionSeam::ZoningGridInit, HookKind::Pre)
+            .install(RegionSeam::ZoningGridInit.into(), HookKind::Pre)
             .expect_err("no handler registered");
         assert!(error.contains("no Pre/Post handler"));
     }
@@ -380,7 +419,7 @@ mod tests {
     fn installer_refuses_an_unverified_abi_before_the_native_step() {
         // `EcoGameGrid` is not a procedure entry, so its calling convention stays Unknown.
         let error = installer_with(RegionSeam::EcoGameGrid)
-            .install(RegionSeam::EcoGameGrid, HookKind::Pre)
+            .install(RegionSeam::EcoGameGrid.into(), HookKind::Pre)
             .expect_err("unverified ABI");
         assert!(error.contains("unverified calling convention"));
     }
@@ -389,12 +428,12 @@ mod tests {
     fn installer_refuses_the_native_step_off_the_x86_release_build() {
         let installer = installer_with(RegionSeam::ZoningGridInit);
         let error = installer
-            .install(RegionSeam::ZoningGridInit, HookKind::Pre)
+            .install(RegionSeam::ZoningGridInit.into(), HookKind::Pre)
             .expect_err("host build has no native detour");
         assert!(error.contains("x86 release build"));
         assert!(
             installer
-                .uninstall(RegionSeam::ZoningGridInit, HookKind::Pre)
+                .uninstall(RegionSeam::ZoningGridInit.into(), HookKind::Pre)
                 .is_ok()
         );
     }

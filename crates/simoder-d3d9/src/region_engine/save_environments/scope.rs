@@ -1,4 +1,4 @@
-//! Which save scope the loader reads an environment from (`MiamiCenter/Simoder#52`).
+//! Which save scope the loader reads an environment.
 //!
 //! The runtime learns the city the player entered from its own native observation: `Simoder-Base`
 //! probes the game's `ActiveCityUID` and `RegionID` and reports the finalized identity as

@@ -12,8 +12,9 @@ use tempfile::NamedTempFile;
 
 use crate::config::{
     MAX_CRASH_LOG_TAIL_LINES, MAX_CRASH_REPORT_BYTES, MAX_CRASH_STACK_FRAMES,
-    MAX_RETAINED_CRASH_REPORTS, RETAIL_EAWEBKIT_DLL_SHA256, RETAIL_ECOGAME_GLOBAL_RULE_FROM_INDEX_VA,
-    RETAIL_ECOGAME_LOG_ACTION_VA, RETAIL_ECOGAME_LOG_GLOBAL_RULE_VA, RETAIL_ECOGAME_LOG_UNIT_RULE_VA,
+    MAX_RETAINED_CRASH_REPORTS, RETAIL_EAWEBKIT_DLL_SHA256,
+    RETAIL_ECOGAME_GLOBAL_RULE_FROM_INDEX_VA, RETAIL_ECOGAME_LOG_ACTION_VA,
+    RETAIL_ECOGAME_LOG_GLOBAL_RULE_VA, RETAIL_ECOGAME_LOG_UNIT_RULE_VA,
     RETAIL_ECOGAME_UNIT_RULE_FROM_INDEX_VA, RETAIL_MINIDUMP_HANDLER_VA, RETAIL_MINIDUMP_RETURN_VA,
     RETAIL_SIMCITY_EXE_SHA256,
 };
@@ -57,7 +58,10 @@ impl CrashReport {
     pub fn to_shareable_text(&self) -> Result<String, CrashError> {
         let mut out = String::new();
         out.push_str("=== Simoder Beta Crash Report ===\n");
-        out.push_str(&format!("Summary: {}\n", redact_sensitive_text(&self.summary)));
+        out.push_str(&format!(
+            "Summary: {}\n",
+            redact_sensitive_text(&self.summary)
+        ));
         if let Some(sha) = &self.build_sha256 {
             out.push_str(&format!("Build SHA-256: {sha}\n"));
         }
@@ -140,10 +144,22 @@ impl SymbolCatalog {
         let mut catalog = Self::default();
         let exe_base = 0x0040_0000_u32;
         for (va, size, name) in [
-            (RETAIL_MINIDUMP_HANDLER_VA, 0x30, "SimCity::WriteCrashMiniDump"),
+            (
+                RETAIL_MINIDUMP_HANDLER_VA,
+                0x30,
+                "SimCity::WriteCrashMiniDump",
+            ),
             (RETAIL_ECOGAME_LOG_ACTION_VA, 0x90, "cEcoGame::LogAction"),
-            (RETAIL_ECOGAME_LOG_GLOBAL_RULE_VA, 0x80, "cEcoGame::LogGlobalRule"),
-            (RETAIL_ECOGAME_LOG_UNIT_RULE_VA, 0x120, "cEcoGame::LogUnitRule"),
+            (
+                RETAIL_ECOGAME_LOG_GLOBAL_RULE_VA,
+                0x80,
+                "cEcoGame::LogGlobalRule",
+            ),
+            (
+                RETAIL_ECOGAME_LOG_UNIT_RULE_VA,
+                0x120,
+                "cEcoGame::LogUnitRule",
+            ),
             (
                 RETAIL_ECOGAME_GLOBAL_RULE_FROM_INDEX_VA,
                 0x60,
@@ -197,7 +213,12 @@ impl SymbolCatalog {
     }
 
     /// Resolve a virtual address against `loaded_modules` without inventing symbol names when build hashes differ.
-    pub fn symbolize_frame(&self, index: usize, va: u32, loaded_modules: &[LoadedModule]) -> StackFrame {
+    pub fn symbolize_frame(
+        &self,
+        index: usize,
+        va: u32,
+        loaded_modules: &[LoadedModule],
+    ) -> StackFrame {
         let Some(module) = loaded_modules.iter().find(|m| m.contains_va(va).is_some()) else {
             return StackFrame {
                 index,

@@ -22,7 +22,7 @@
 //!
 //! The region catalogue declares only `pinned` profiles today, so live behaviour is unchanged;
 //! `shifted` is exercised by tests and becomes reachable in production only when a domain module
-//! authors a signature/fallback profile for a build it actually supports (see `MiamiCenter/Simoder#68`).
+//! authors a signature/fallback profile for a build it actually supports.
 
 use simoder_core::{LoadedModuleView, ResolutionMethod, ResolutionStrategy, resolve_symbol};
 use strum::{Display, EnumString, IntoStaticStr, VariantArray};
@@ -33,11 +33,21 @@ use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 /// installer dispatch. The region catalogue emits only [`InstallKind::EntryDetour`] and
 /// [`InstallKind::OperandPatch`] today; the remaining kinds are produced by the mechanism
 /// primitives and the cross-module seams that land with the memory-primitive consolidation
-/// (`MiamiCenter/Simoder#61`), the detour/relocation work (`#48`) and the EAWebKit clock seam
-/// (`#68`). The enum stays closed so a new installation shape is an explicit, fail-closed change
+/// the detour/relocation work and the EAWebKit clock seam
+/// The enum stays closed so a new installation shape is an explicit, fail-closed change
 /// instead of a runtime guess.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, EnumString, IntoStaticStr,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Display,
+    EnumString,
+    IntoStaticStr,
     VariantArray,
 )]
 #[strum(serialize_all = "camelCase")]
@@ -144,7 +154,12 @@ pub enum ResolvedLocation {
     /// A pointer-sized dispatch slot. `slot_va` is the slot's address and `original_va` the
     /// expected original target; the installer verifies the slot still holds `original_va` before
     /// swapping it (compare-and-exchange), so resolution never reads the live slot.
-    Slot { slot_va: u32, original_va: u32 },
+    Slot {
+        /// Address of the pointer-sized dispatch slot.
+        slot_va: u32,
+        /// Expected original target value stored in the slot before installation.
+        original_va: u32,
+    },
 }
 
 impl ResolvedLocation {
@@ -403,7 +418,10 @@ mod tests {
         // `resolve_retail` used before the spec layer existed, so the two paths must agree.
         let text_rva = 0x1000u32;
         let mut text = vec![0xCCu8; 0x0082_0000];
-        for &seam in RegionSeam::VARIANTS {
+        for &seam in RegionSeam::VARIANTS
+            .iter()
+            .filter(|seam| !seam.install_kind().is_slot())
+        {
             let (rva, prefix) = seam.retail_spec();
             let off = (rva - text_rva) as usize;
             text[off..off + prefix.len()].copy_from_slice(prefix);
@@ -412,6 +430,26 @@ mod tests {
 
         for &seam in RegionSeam::VARIANTS {
             let (rva, prefix) = seam.retail_spec();
+            if seam.install_kind().is_slot() {
+                // A dispatch slot cannot be prefix-verified against the executable's own image:
+                // the pointer belongs to another module. Only its image-relative address resolves.
+                assert!(
+                    prefix.is_empty(),
+                    "{seam} must declare no static slot prefix"
+                );
+                assert!(
+                    simoder_core::resolve_symbol(
+                        &view,
+                        &ResolutionStrategy::VerifiedHint {
+                            rva,
+                            expected_prefix: prefix,
+                        }
+                    )
+                    .is_none(),
+                    "{seam}: a slot must not resolve through a verified-hint chain"
+                );
+                continue;
+            }
             let expected = simoder_core::resolve_symbol(
                 &view,
                 &ResolutionStrategy::VerifiedHint {
@@ -421,8 +459,8 @@ mod tests {
             )
             .expect("direct hint resolves")
             .va;
-            let resolved = resolve_target(&view, RETAIL_SHA, &seam.target_spec())
-                .expect("spec resolves");
+            let resolved =
+                resolve_target(&view, RETAIL_SHA, &seam.target_spec()).expect("spec resolves");
 
             assert_eq!(
                 resolved.location.as_address(),
@@ -430,7 +468,10 @@ mod tests {
                 "{seam} spec diverges from the direct hint"
             );
             assert_eq!(resolved.method, ResolutionMethod::VerifiedHint);
-            assert!(!resolved.shifted, "{seam} must resolve via the pinned profile");
+            assert!(
+                !resolved.shifted,
+                "{seam} must resolve via the pinned profile"
+            );
             assert_eq!(
                 resolved.kind,
                 if seam.is_procedure_entry() {
@@ -445,12 +486,16 @@ mod tests {
 
     #[test]
     fn install_kind_partitions_the_catalogue_by_shape() {
-        let (entries, operands): (Vec<RegionSeam>, Vec<RegionSeam>) = RegionSeam::VARIANTS
+        let (entries, rest): (Vec<RegionSeam>, Vec<RegionSeam>) = RegionSeam::VARIANTS
             .iter()
             .copied()
             .partition(|seam| seam.install_kind() == InstallKind::EntryDetour);
-        assert_eq!(entries.len(), 10, "ten procedure-entry seams");
-        assert_eq!(operands.len(), 23, "twenty-three loader-patched seams");
+        let (slots, operands): (Vec<RegionSeam>, Vec<RegionSeam>) = rest
+            .into_iter()
+            .partition(|seam| seam.install_kind().is_slot());
+        assert_eq!(entries.len(), 12, "twelve procedure-entry seams");
+        assert_eq!(operands.len(), 38, "thirty-eight loader-patched seams");
+        assert_eq!(slots, vec![RegionSeam::D3dxCompileShaderIat]);
         for seam in &entries {
             assert!(seam.is_procedure_entry());
         }
@@ -458,10 +503,19 @@ mod tests {
             assert!(!seam.is_procedure_entry());
             assert_eq!(seam.install_kind(), InstallKind::OperandPatch);
         }
+        for seam in &slots {
+            assert!(!seam.is_procedure_entry());
+            assert_eq!(seam.install_kind(), InstallKind::IatSlot);
+            assert!(
+                seam.retail_spec().1.is_empty(),
+                "{seam}: slot has no static prefix"
+            );
+        }
         assert_eq!(
-            entries.len() + operands.len(),
+            entries.len() + operands.len() + slots.len(),
             RegionSeam::VARIANTS.len()
         );
+        assert_eq!(RegionSeam::VARIANTS.len(), 51, "51 catalogued seams");
     }
 
     #[test]
@@ -469,7 +523,14 @@ mod tests {
         use InstallKind::*;
         assert_eq!(
             InstallKind::VARIANTS,
-            &[EntryDetour, OperandPatch, DataSlot, PointerSlot, IatSlot, VtableSlot]
+            &[
+                EntryDetour,
+                OperandPatch,
+                DataSlot,
+                PointerSlot,
+                IatSlot,
+                VtableSlot
+            ]
         );
         // strum round-trips the camelCase names the mod-facing layer will use.
         for &kind in InstallKind::VARIANTS {
@@ -486,7 +547,10 @@ mod tests {
         let spec = TargetSpec::slot(
             InstallKind::IatSlot,
             0x2000,
-            vec![TargetProfile::pinned_hint(0x1002, &[0x53, 0x55, 0x56, 0x57])],
+            vec![TargetProfile::pinned_hint(
+                0x1002,
+                &[0x53, 0x55, 0x56, 0x57],
+            )],
         );
         let resolved = resolve_target(&view(0x0040_0000, 0x1000, &text), RETAIL_SHA, &spec)
             .expect("slot must resolve");

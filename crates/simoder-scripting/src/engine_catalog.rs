@@ -33,13 +33,22 @@ pub const RETAIL_REGION_LOAD_UPDATE_RVA: u32 = 0x0023_2EE0;
 
 /// Verified `RegionLoadUpdate()` entry prefix observed on the exact retail build.
 pub const RETAIL_REGION_LOAD_UPDATE_PREFIX: &[u8] = &[
-    0x53, 0x56, 0x57, 0x8B, 0xF1, 0x8B, 0xBE, 0x00, 0x02, 0x00, 0x00, 0x2B, 0xBE, 0xFC, 0x01,
-    0x00, 0x00, 0x33, 0xDB, 0xC1, 0xFF, 0x02, 0x85, 0xFF, 0x7E, 0x2E,
+    0x53, 0x56, 0x57, 0x8B, 0xF1, 0x8B, 0xBE, 0x00, 0x02, 0x00, 0x00, 0x2B, 0xBE, 0xFC, 0x01, 0x00,
+    0x00, 0x33, 0xDB, 0xC1, 0xFF, 0x02, 0x85, 0xFF, 0x7E, 0x2E,
 ];
 
 /// Semantic names of native entry points under engine-hook qualification.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, SerializeDisplay, DeserializeFromStr, Display, EnumString,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    SerializeDisplay,
+    DeserializeFromStr,
+    Display,
+    EnumString,
 )]
 pub enum NativeHookTarget {
     /// Read a city save through the format dispatcher.
@@ -67,25 +76,43 @@ impl NativeHookTarget {
             Self::ReadCitySave => (
                 0x0092_08A8,
                 0x001C_F490,
-                &[0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x6A, 0x00, 0x8D, 0x44, 0x24, 0x10, 0x50, 0x57, 0x8B],
+                &[
+                    0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x6A, 0x00, 0x8D, 0x44, 0x24, 0x10, 0x50,
+                    0x57, 0x8B,
+                ],
             ),
             Self::DecodeCityStream => (
                 0x0092_0AD8,
                 0x001F_2030,
-                &[0x83, 0xEC, 0x4C, 0x53, 0x56, 0x8B, 0x74, 0x24, 0x58, 0x8B, 0x06, 0x8B, 0x50, 0x24],
+                &[
+                    0x83, 0xEC, 0x4C, 0x53, 0x56, 0x8B, 0x74, 0x24, 0x58, 0x8B, 0x06, 0x8B, 0x50,
+                    0x24,
+                ],
             ),
         };
         simoder_core::resolve_virtual_slot(
             module,
             slot,
-            &simoder_core::ResolutionStrategy::VerifiedHint { rva, expected_prefix: prefix },
+            &simoder_core::ResolutionStrategy::VerifiedHint {
+                rva,
+                expected_prefix: prefix,
+            },
         )
     }
 }
 
 /// Native thread affinity for a resolved engine hook point.
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, EnumString, IntoStaticStr,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    EnumString,
+    IntoStaticStr,
     VariantArray,
 )]
 #[strum(serialize_all = "kebab-case", ascii_case_insensitive)]
@@ -99,7 +126,16 @@ pub enum EngineThread {
 
 /// Progress measurement capability advertised by a resolved [`EngineEventProfile`].
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, EnumString, IntoStaticStr,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    EnumString,
+    IntoStaticStr,
     VariantArray,
 )]
 #[strum(serialize_all = "kebab-case", ascii_case_insensitive)]
@@ -157,19 +193,17 @@ pub enum CatalogLookupError {
 const RETAIL_BUILD_PROFILE: EngineBuildProfile = EngineBuildProfile {
     build_sha256: RETAIL_SIMCITY_EXE_SHA256,
     text_sha256: RETAIL_SIMCITY_TEXT_SHA256,
-    profiles: &[
-        EngineEventProfile {
-            event: EngineEventId::LoadingProgress,
-            resolution: simoder_core::ResolutionStrategy::VerifiedHint {
-                rva: RETAIL_REGION_LOAD_UPDATE_RVA,
-                expected_prefix: RETAIL_REGION_LOAD_UPDATE_PREFIX,
-            },
-            thread: EngineThread::GameThread,
-            schema_version: 1,
-            // `RegionLoadUpdate` confirms activity without a verified completed/total ratio.
-            progress_capability: Some(ProgressCapability::Indeterminate),
+    profiles: &[EngineEventProfile {
+        event: EngineEventId::LoadingProgress,
+        resolution: simoder_core::ResolutionStrategy::VerifiedHint {
+            rva: RETAIL_REGION_LOAD_UPDATE_RVA,
+            expected_prefix: RETAIL_REGION_LOAD_UPDATE_PREFIX,
         },
-    ],
+        thread: EngineThread::GameThread,
+        schema_version: 1,
+        // `RegionLoadUpdate` confirms activity without a verified completed/total ratio.
+        progress_capability: Some(ProgressCapability::Indeterminate),
+    }],
 };
 
 /// Shipping catalog: the verified retail build profiles.
@@ -200,11 +234,8 @@ impl EngineEventCatalog {
             .iter()
             .find(|b| b.build_sha256.eq_ignore_ascii_case(build_sha256))
             .ok_or_else(|| CatalogLookupError::UnknownBuild(build_sha256.to_string()))?;
-        build
-            .profiles
-            .iter()
-            .find(|p| p.event == event)
-            .ok_or(CatalogLookupError::UnsupportedEvent {
+        build.profiles.iter().find(|p| p.event == event).ok_or(
+            CatalogLookupError::UnsupportedEvent {
                 event,
                 reason: match event {
                     // The cGameUI loading-screen lifecycle addresses from the local OpenSC5 map
@@ -214,16 +245,22 @@ impl EngineEventCatalog {
                         "loading-screen lifecycle addresses unverified on this build"
                     }
                     EngineEventId::LoadingProgress => "no verified progress profile on this build",
-                    EngineEventId::ResourceOverlayMounted | EngineEventId::ResourceOverlayUnmounted
+                    EngineEventId::ResourceOverlayMounted
+                    | EngineEventId::ResourceOverlayUnmounted
                     | EngineEventId::ResourceOverlayUncertain => {
                         "overlay events are observations from the verified resource bridge"
                     }
-                    EngineEventId::GameLoaded | EngineEventId::SimulationBeats | EngineEventId::RegionUpdated => {
+                    EngineEventId::GameLoaded
+                    | EngineEventId::SimulationBeats
+                    | EngineEventId::RegionUpdated => {
                         "event is an allowlisted observation from the game-to-EAWebKit bridge"
                     }
-                    EngineEventId::CityReady => "city readiness is verified through the engine query bridge",
+                    EngineEventId::CityReady => {
+                        "city readiness is verified through the engine query bridge"
+                    }
                 },
-            })
+            },
+        )
     }
 
     /// Return `true` when `build_sha256` is present in the catalog.
@@ -274,7 +311,10 @@ mod tests {
         };
         let resolved = resolve_symbol(&view, &profile.resolution).unwrap();
         assert_eq!(resolved.va, 0x0040_0000 + RETAIL_REGION_LOAD_UPDATE_RVA);
-        assert_eq!(resolved.method, simoder_core::ResolutionMethod::VerifiedHint);
+        assert_eq!(
+            resolved.method,
+            simoder_core::ResolutionMethod::VerifiedHint
+        );
 
         // A shifted build (different bytes at the hint RVA) must fail closed.
         let shifted = LoadedModuleView {
@@ -290,7 +330,9 @@ mod tests {
     #[test]
     fn unknown_build_and_unverified_event_fail_closed() {
         let catalog = EngineEventCatalog::shipped();
-        assert!(!catalog.is_build_supported("0000000000000000000000000000000000000000000000000000000000000000"));
+        assert!(!catalog.is_build_supported(
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ));
         assert!(matches!(
             catalog.resolve(
                 EngineEventId::LoadingProgress,
@@ -301,7 +343,10 @@ mod tests {
         // LoadingStage is not verified on the retail build yet.
         assert!(matches!(
             catalog.resolve(EngineEventId::LoadingStage, RETAIL_SIMCITY_EXE_SHA256),
-            Err(CatalogLookupError::UnsupportedEvent { event: EngineEventId::LoadingStage, .. })
+            Err(CatalogLookupError::UnsupportedEvent {
+                event: EngineEventId::LoadingStage,
+                ..
+            })
         ));
     }
 
@@ -312,7 +357,11 @@ mod tests {
             serde_json::json!("indeterminate")
         );
         assert_eq!(
-            serde_json::to_value(LoadingProgress::Determinate { completed: 1, total: 4 }).unwrap(),
+            serde_json::to_value(LoadingProgress::Determinate {
+                completed: 1,
+                total: 4
+            })
+            .unwrap(),
             serde_json::json!({ "kind": "determinate", "completed": 1, "total": 4 })
         );
         assert_eq!(

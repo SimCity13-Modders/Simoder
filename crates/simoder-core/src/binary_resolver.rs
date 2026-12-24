@@ -71,7 +71,11 @@ pub fn resolve_virtual_slot(
         return None;
     }
     let offset = usize::try_from(slot_rva.checked_sub(view.rdata_rva)?).ok()?;
-    let pointer: [u8; 4] = view.rdata.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    let pointer: [u8; 4] = view
+        .rdata
+        .get(offset..offset.checked_add(4)?)?
+        .try_into()
+        .ok()?;
     let original_va = resolve_symbol(view, target)?.va;
     let code_offset = original_va.checked_sub(view.image_base.checked_add(view.text_rva)?)?;
     if usize::try_from(code_offset).ok()? >= view.text.len()
@@ -79,7 +83,10 @@ pub fn resolve_virtual_slot(
     {
         return None;
     }
-    Some(ResolvedVirtualSlot { slot_va, original_va })
+    Some(ResolvedVirtualSlot {
+        slot_va,
+        original_va,
+    })
 }
 
 /// Detailed addresses produced by [`resolve_string_xref_getter`].
@@ -153,7 +160,9 @@ pub fn resolve_symbol(
                 return None;
             }
             let off = usize::try_from(rva - view.text_rva).ok()?;
-            let actual = view.text.get(off..off.checked_add(expected_prefix.len())?)?;
+            let actual = view
+                .text
+                .get(off..off.checked_add(expected_prefix.len())?)?;
             if actual == expected_prefix {
                 Some(ResolvedSymbol {
                     va: view.image_base.checked_add(rva)?,
@@ -195,7 +204,11 @@ pub fn resolve_symbol(
                 return None;
             }
             let ptr_off = res.offset.checked_add(imm32_offset)?;
-            let bytes: [u8; 4] = view.text.get(ptr_off..ptr_off.checked_add(4)?)?.try_into().ok()?;
+            let bytes: [u8; 4] = view
+                .text
+                .get(ptr_off..ptr_off.checked_add(4)?)?
+                .try_into()
+                .ok()?;
             Some(ResolvedSymbol {
                 va: u32::from_le_bytes(bytes),
                 method: ResolutionMethod::GlobalPtrSignature,

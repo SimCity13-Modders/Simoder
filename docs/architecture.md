@@ -8,15 +8,29 @@ See [repository ownership](architecture/repository-ownership.md) for the accepte
 separation of responsibilities and actual extraction status. Internal source
 libraries, future public SDKs and optional example packages are distinct boundaries.
 The [native module boundary](architecture/native-module-boundary.md) documents
-the qualified DLL profile, canonical SDK declarations and DevTools fixture scope.
+the wired native DLL loading/trust profile, the current ABI v2 host projection,
+canonical SDK declarations and verification scope.
 The [current U3 Base Luau host profile](architecture/u3-host-profile.md) records
 the supported alpha presentation, qualification and remaining acceptance limits.
 The [region engine](architecture/region-engine.md) documents per-`environment`
 city dimension profiles, the installed `10.3.6.0` detours and operand patches, and
 the explicitly deferred `cZoningGrid` inner-consumer stage boundary.
 The [engine hook API](architecture/hook-api.md) documents the mod-facing
-`api.hooks` capability: hookable seam shapes, `pre`/`post`/`override` kinds,
-ownership, limits, lifecycle states, and the staging boundary.
+`api.hooks` v2 capability: target descriptors and verified call signatures,
+multi-owner `pre`/`post`/`override` chains, deterministic ordering, fixed
+loader base nodes, lifecycle states, and the staging/installation boundary.
+The [renderer bridge](architecture/renderer-bridge.md) documents the release-enabled
+shader-pack pipeline: strict HLSL packs, live `renderer.shader` authorization, creation-time
+override and fallback, Present-boundary alias hot-swap, Reset/device lifecycle, automatic hot reload,
+caching, bounded diagnostics, host tools and the host-built `api.renderer` table for Base-hosted
+Luau mods. The Product Owner's release-surface decision is recorded in
+[ADR-0009](architecture/decisions/0009-renderer-bridge-release-surface.md);
+[ADR-0012](architecture/decisions/0012-host-built-mod-api-surface.md) records that the host builds
+the generic `api.*` tables for Base-hosted Luau while standalone Luau/JS/TS VMs use the `simoder.*`
+namespace. `api.renderer` and `api.uiActions` are Base-hosted only in Alpha 0.4; all-runtime parity
+pends a Product Owner decision. Interface resolution is two-tier (Base `mod-interfaces` for
+Base-Luau exports and the host `InterfaceRegistry` for standalone runtimes, with a host bridge for
+external callers), while UI presentation/composition and Base-only policy belong to Simoder-Base.
 
 The [manager ownership integration proposal](architecture/manager-owner-integration-contract.md)
 and [immutable candidate contract](architecture/captured-candidate-contract.md)
@@ -36,7 +50,8 @@ EA App launches SimCity.exe
     -> Windows loads the colocated d3d9.dll
     -> the proxy forwards the D3D9 exports to the system d3d9.dll
     -> the single-owner bootstrap worker starts IntegratedSimoderRuntime
-    -> exact-build gate over the game image and its loaded .text
+    -> exact-build gate over the game image and its build-verified loaded .text identity
+       (the raw on-disk .text digest is retained only as diagnostics)
     -> config/state load, mod discovery, region declarations, Base UI host
 ```
 
@@ -44,10 +59,19 @@ EA App launches SimCity.exe
 `simoder-core`, `simoder-formats`, `simoder-mods`, `simoder-scripting` and
 `simoder-crash` inside the one `d3d9.dll`. The Win32 resolver, background bootstrap
 and teardown live in `win32_loader.rs`; export forwarding lives in `proxy_ffi.rs`;
-the build gate is pinned by `SUPPORTED_GAME_FILE_SHA256` and
-`SUPPORTED_GAME_TEXT_SHA256` in `crates/simoder-d3d9/src/config.rs` and checked by
-`pe.rs` before any hook is installed. Rejection of an unverified build leaves
-ordinary graphics forwarding available.
+the build gate is pinned by \`SUPPORTED_GAME_FILE_SHA256\` in
+\`crates/simoder-d3d9/src/config.rs\`: only \`BuildAssessment::verified_retail_file\`
+gates hook installation in \`win32_loader.rs\`; \`pe.rs\` is checked before any hook
+is installed. \`pe.rs::assess()\` also computes the raw on-disk \`.text\` digest
+(\`SUPPORTED_GAME_DISK_TEXT_SHA256\`) and \`BuildAssessment::verified_retail_text\`
+for diagnostics / \`host-status\`; that text pin is reported but is not a
+hook-installation gate. \`SUPPORTED_GAME_TEXT_SHA256\` is the loaded/relocated
+host compatibility pin, kept equal to
+\`simoder_scripting::RETAIL_SIMCITY_TEXT_SHA256\` by a test; production host code
+does not read it (runtime snapshots use the scripting constant). Renderer pack pins
+and per-seam hook checks use the build-verified canonical loaded \`.text\` digest;
+per-seam hooks verify loaded \`.text\` bytes through their own snapshots. Rejection
+of an unverified build leaves ordinary graphics forwarding available.
 
 ## Mod pipeline
 
@@ -58,14 +82,23 @@ owner's activation sequence, plus `PatchConflict` entries when two owners change
 the same `(Tgi, property_id)`. Different properties of the same resource are not a
 conflict.
 
-`apply_patch_sequence` reduces one resource's operations deterministically.
-`apply_float_operation` implements the finite scalar operations `set`, `add`,
-`subtract`, `multiply` and `divide`, and rejects division by zero and non-finite
-results. The verified write primitive is `simoder_core::patch_runtime_float`: it
-checks the 24-byte `RuntimePropertyRecord` vector (count and strictly ascending
-ids), the scalar-float metadata word, and the expected bit pattern before writing
-the replacement bits. A mismatched live table or unexpected value is reported, not
-overwritten.
+`PatchRegistry` merges each owner's declarative patches followed by its script
+override layer in activation sequence order, so a mod's script overrides override
+its own declarative patches while later-enabled mods still win. `clear_script_overrides`
+preserves declarative patches, and `deactivate` removes both layers.
+
+`apply_patch_sequence` reduces one resource's Tier A runtime operations deterministically
+for all ten inline scalar types; Tier B types and arrays require the `PropertyFile`
+path. `apply_patches_to_property_file` applies typed patches (all fifteen types and
+arrays) to a cloned `PropertyFile`, inserts missing properties on `set`, synthesizes
+canonical encoding flags/strides and validates with `validate_declared_strides`.
+`apply_float_operation` plus checked integer helpers reject division by zero,
+overflow and non-finite results. The verified runtime write primitive is
+`simoder_core::patch_runtime_tier_a`, with `patch_runtime_float` retained as a thin
+float wrapper; it checks the 24-byte `RuntimePropertyRecord` vector (strictly
+ascending ids), inline Tier A metadata (`flags == 0`, no Tier B type), type match
+and finite payload before writing. A mismatched live table or unexpected value is
+reported, not overwritten.
 
 The registry and the write primitive are exercised by workspace tests. This line
 does not install a PROP deserializer hook, so the runtime does not patch a live
@@ -77,7 +110,8 @@ without applying them.
 
 - `simoder-d3d9`: the `d3d9.dll` proxy and forwarding table, PE32 build gate,
   single-owner bootstrap, Win32 loader/teardown, engine hook registry and seams,
-  region engine, EAWebKit bridge, Base UI host, app windows and developer UI.
+  region engine, renderer bridge, EAWebKit bridge, Base UI host, app windows and
+  developer UI.
 - `ModManager` (`crates/simoder-mods/src/manager/`): discovery, typed definitions,
   lifecycle, persistence and UI snapshots.
 - `PatchRegistry` (`crates/simoder-mods/src/patch_registry.rs`): active ownership,
@@ -184,6 +218,10 @@ Luau compilation. No executable bundle is extracted. Examples and developer
 toolchains belong to DevTools. The TypeScript script compiler is embedded in the
 runtime and re-launches the loaded DLL as an isolated, memory-limited worker
 process; native-resource authoring tools remain separately installed.
+Shader packs are mod-supplied HLSL sources (or standalone packs in the host data
+root) compiled in-process to a content-addressed cache, applied at shader
+creation and hot-swapped for existing handles at the Present boundary; see the
+[renderer bridge](architecture/renderer-bridge.md).
 
 Installed current manifests use `mod.toml`. The runtime rejects a directory that
 still contains a retired `mod.toon` or `project.toml` beside it; migrating those
@@ -198,5 +236,8 @@ The [MCP DevTool architecture](architecture/mcp-devtool.md) and
 [ADR 0001](architecture/decisions/0001-mcp-native-devtool.md) record the accepted
 native-mod, base lifecycle and network-profile direction. The MCP DevTool and its
 native mod belong to `Simoder-DevTools-MCP`; the game-only MCP contract is not an
-exception for this repository. Implementation and runtime acceptance remain
-separate from architecture approval.
+exception for this repository. [ADR-0011](architecture/decisions/0011-mcp-automation-production-surface.md)
+records the release-surface decision: the generic automation host is product functionality
+compiled into every build (semantic table v7, both callbacks), while the MCP protocol,
+transport, tool registry and native mod remain the optional DevTools surface. Implementation
+and runtime acceptance remain separate from architecture approval.

@@ -7,7 +7,7 @@
 //! site can still reach it. Memory and protection come from the single [`crate::win32_memory`]
 //! owner; callers serialize the seal through [`crate::win32_pointer_slot::with_slot_protection`].
 //! Extracted from `region_engine::hooks` so the region engine and the generic detour installer share
-//! one page owner (`MiamiCenter/Simoder#48`).
+//! one page owner.
 
 use std::ffi::c_void;
 

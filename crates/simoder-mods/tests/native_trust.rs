@@ -22,7 +22,7 @@ fn native_and_script_manifests_validate_paths_extensions_and_aliases() {
         addon_dir.join("mod.toml"),
         format!(
             "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-             [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+             [metadata]\nid = \"example.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
              [native]\nentry = \"custom_addon.dll\"\nabi = 2\nsha256 = \"{sha}\"\n"
         ),
     )
@@ -38,7 +38,7 @@ fn native_and_script_manifests_validate_paths_extensions_and_aliases() {
         addon_dir.join("mod.toml"),
         format!(
             "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-             [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+             [metadata]\nid = \"example.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
              [native]\nentry = \"custom_addon.dll\"\nabi = 2\nabiMinor = 1\nsha256 = \"{sha}\"\n"
         ),
     )
@@ -50,7 +50,7 @@ fn native_and_script_manifests_validate_paths_extensions_and_aliases() {
         addon_dir.join("mod.toml"),
         format!(
             "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-             [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+             [metadata]\nid = \"example.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
              [native]\nentry = \"custom_addon.dll\"\nabi = 2\nabiMinor = 2\nsha256 = \"{sha}\"\n"
         ),
     )
@@ -65,7 +65,7 @@ fn native_and_script_manifests_validate_paths_extensions_and_aliases() {
         addon_dir.join("mod.toml"),
         format!(
             "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-             [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+             [metadata]\nid = \"example.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
              [native]\nentry = \"custom_addon.dll\"\nabi = 2\nsha256 = \"{sha}\"\n"
         ),
     )
@@ -89,7 +89,7 @@ fn native_and_script_manifests_validate_paths_extensions_and_aliases() {
     fs::write(
         addon_dir.join("mod.toml"),
         "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+         [metadata]\nid = \"example.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
          [native]\nentry = \"not_a_dll.exe\"\nabi = 2\n",
     )
     .unwrap();
@@ -102,7 +102,7 @@ fn native_and_script_manifests_validate_paths_extensions_and_aliases() {
     fs::write(
         addon_dir.join("mod.toml"),
         "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
+         [metadata]\nid = \"example.native-addon\"\nname = \"Native Addon\"\nversion = \"1.0.0\"\n\n\
          [native]\nentry = \"../escape.dll\"\nabi = 2\n",
     )
     .unwrap();
@@ -145,7 +145,7 @@ fn native_trust_store_persists_decisions_and_invalidates_on_sha256_change() {
     let mut store = NativeTrustStore::new();
     store
         .set_decision(
-            "dawid.custom-native",
+            "example.custom-native",
             "addon.dll",
             &hash_v1,
             NativeTrustDecision::Approved,
@@ -153,7 +153,7 @@ fn native_trust_store_persists_decisions_and_invalidates_on_sha256_change() {
         .unwrap();
     store
         .set_decision(
-            "dawid.untrusted",
+            "example.untrusted",
             "evil.dll",
             &hash_v2,
             NativeTrustDecision::Denied,
@@ -163,16 +163,16 @@ fn native_trust_store_persists_decisions_and_invalidates_on_sha256_change() {
 
     let reloaded = NativeTrustStore::load(&trust_path).unwrap();
     assert_eq!(
-        reloaded.decision_for("dawid.custom-native", &hash_v1),
+        reloaded.decision_for("example.custom-native", &hash_v1),
         Some(NativeTrustDecision::Approved)
     );
     // Changing DLL hash invalidates trust approval (`None`), requiring fresh user approval.
     assert_eq!(
-        reloaded.decision_for("dawid.custom-native", &hash_v2),
+        reloaded.decision_for("example.custom-native", &hash_v2),
         None
     );
     assert_eq!(
-        reloaded.decision_for("dawid.untrusted", &hash_v2),
+        reloaded.decision_for("example.untrusted", &hash_v2),
         Some(NativeTrustDecision::Denied)
     );
 }
@@ -183,10 +183,19 @@ fn native_update_permission_follows_latest_decision_and_entry() {
     let mut store = NativeTrustStore::new();
     let hash = "a".repeat(64);
     assert!(!store.permits_update("example.mod", "mod.dll"));
-    store.set_decision("example.mod", "mod.dll", &hash, NativeTrustDecision::Approved).unwrap();
+    store
+        .set_decision(
+            "example.mod",
+            "mod.dll",
+            &hash,
+            NativeTrustDecision::Approved,
+        )
+        .unwrap();
     assert!(store.permits_update("example.mod", "mod.dll"));
     assert!(!store.permits_update("example.other", "mod.dll"));
     assert!(!store.permits_update("example.mod", "other.dll"));
-    store.set_decision("example.mod", "mod.dll", &hash, NativeTrustDecision::Denied).unwrap();
+    store
+        .set_decision("example.mod", "mod.dll", &hash, NativeTrustDecision::Denied)
+        .unwrap();
     assert!(!store.permits_update("example.mod", "mod.dll"));
 }

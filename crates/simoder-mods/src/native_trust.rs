@@ -23,6 +23,7 @@ pub enum NativeTrustDecision {
 
 /// One persisted trust decision entry inside [`PersistedNativeTrust`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeTrustEntry {
     /// Canonical mod identifier (`metadata.id`).
     pub mod_id: String,

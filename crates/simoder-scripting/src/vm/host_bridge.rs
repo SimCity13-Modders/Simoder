@@ -6,13 +6,17 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use simoder_core::{Tgi, parse_tgi};
+use simoder_core::{Tgi, normalize_contained_posix_path};
+use simoder_formats::{
+    BuildingInstanceSnapshot, PropErrorCode, PropObservation, PropResourceInspection, PropScope,
+};
 
+use super::prop_codec::{self, prop_error};
 use crate::vm::cross_mod::CrossModHost;
 
 use crate::config::{
     MAX_BUFFERED_LOGS, MAX_DELAYED_CALLS_PER_OWNER, MAX_DIAGNOSTIC_BYTES, MAX_LOG_MESSAGE_BYTES,
-    MAX_PROP_COMMANDS_PER_CALLBACK, MAX_PROP_REF_BYTES, PROP_RESOURCE_TYPE_ID,
+    MAX_PROP_COMMANDS_PER_CALLBACK,
 };
 use crate::delayed_calls::{DelayClock, DelayedCallPolicyOnNoCity};
 use crate::engine_events::{
@@ -20,9 +24,8 @@ use crate::engine_events::{
 };
 use crate::hooks::HookValue;
 use crate::types::{
-    FloatObservation, ModIdentity, PropCommandAction, PropHostAccess, PropertyAlias,
-    ScriptCapability, ScriptDefinition, ScriptError, ScriptLanguage, ScriptPatchCommand,
-    ScriptRuntimeState, normalize_contained_posix_path,
+    ModIdentity, PropCommandAction, PropHostAccess, PropertyAlias, ScriptCapability,
+    ScriptDefinition, ScriptError, ScriptLanguage, ScriptPatchCommand, ScriptRuntimeState,
 };
 
 /// Buffered delayed-call mutation emitted by a script callback for scheduler application.
@@ -57,6 +60,17 @@ pub enum PropertyKey {
     Text(String),
 }
 
+/// One atomic batch entry accepted by [`HostBridge::queue_prop_batch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropBatchCommand {
+    /// Resource TGI string or declared resource alias.
+    pub resource: String,
+    /// Numeric hash, hex string, or declared property alias.
+    pub property: PropertyKey,
+    /// Typed set or clear action.
+    pub action: PropCommandAction,
+}
+
 pub(crate) struct HostBridgeMutableState {
     pub(crate) runtime_state: ScriptRuntimeState,
     pub(crate) logs: Vec<String>,
@@ -81,6 +95,11 @@ pub struct HostBridge {
     pub(crate) property_aliases: BTreeMap<String, PropertyAlias>,
     started_at: Instant,
     cross_mod: Mutex<Option<Arc<dyn CrossModHost>>>,
+    mod_settings: Mutex<Option<Arc<dyn crate::vm::settings::ModSettingsHost>>>,
+    native_hooks: Mutex<Option<Arc<dyn crate::native_hooks::SeamHooksHost>>>,
+    pub(crate) renderer_host: Mutex<Option<Arc<dyn crate::vm::api_extensions::RendererHost>>>,
+    pub(crate) ui_actions_host: Mutex<Option<Arc<dyn crate::vm::api_extensions::UiActionsHost>>>,
+    pub(crate) pending_ui_actions: Mutex<BTreeSet<String>>,
     pub(crate) engine_events: Mutex<DeferredEngineEvents<ModIdentity, ()>>,
     pub(crate) engine_support: Mutex<fn(EngineEventId) -> bool>,
     pub(crate) mutable: Mutex<HostBridgeMutableState>,
@@ -95,9 +114,13 @@ impl HostBridge {
         default_source_origin: &'static str,
     ) -> Result<Arc<Self>, ScriptError> {
         definition.validate()?;
-        let mut modules = BTreeMap::from([(definition.entry.clone(), definition.entry_code.clone())]);
+        let mut modules =
+            BTreeMap::from([(definition.entry.clone(), definition.entry_code.clone())]);
         for module in &definition.modules {
-            if modules.insert(module.path.clone(), module.code.clone()).is_some() {
+            if modules
+                .insert(module.path.clone(), module.code.clone())
+                .is_some()
+            {
                 return Err(ScriptError::ModuleError(format!(
                     "duplicate module definition '{}'",
                     module.path
@@ -117,6 +140,11 @@ impl HostBridge {
             property_aliases: definition.property_aliases.clone(),
             started_at: Instant::now(),
             cross_mod: Mutex::new(None),
+            mod_settings: Mutex::new(None),
+            native_hooks: Mutex::new(None),
+            renderer_host: Mutex::new(None),
+            ui_actions_host: Mutex::new(None),
+            pending_ui_actions: Mutex::new(BTreeSet::new()),
             engine_events: Mutex::default(),
             engine_support: Mutex::new(|_| false),
             mutable: Mutex::new(HostBridgeMutableState {
@@ -148,11 +176,84 @@ impl HostBridge {
         })
     }
 
+    /// Bind the per-mod settings host to this VM (set before VM spawn).
+    pub fn set_mod_settings_host(
+        &self,
+        host: Option<Arc<dyn crate::vm::settings::ModSettingsHost>>,
+    ) {
+        *self.mod_settings.lock() = host;
+    }
+
+    fn active_settings_host(
+        &self,
+    ) -> Result<Arc<dyn crate::vm::settings::ModSettingsHost>, ScriptError> {
+        {
+            let state = self.mutable.lock();
+            if state.in_disable
+                || matches!(
+                    state.runtime_state,
+                    ScriptRuntimeState::Stopped { .. } | ScriptRuntimeState::Faulted(_)
+                )
+            {
+                return Err(ScriptError::RuntimeClosed(
+                    "mod settings unavailable after disable or retirement".into(),
+                ));
+            }
+        }
+        self.mod_settings.lock().clone().ok_or_else(|| {
+            ScriptError::EventError("mod settings host is unavailable in this VM".into())
+        })
+    }
+
+    /// Read this mod's settings object.
+    pub fn settings_get(&self) -> Result<simoder_formats::ModSettingsObject, ScriptError> {
+        let host = self.active_settings_host()?;
+        host.get(&self.identity)
+    }
+
+    /// Replace this mod's settings object.
+    pub fn settings_set(
+        &self,
+        values: &simoder_formats::ModSettingsObject,
+    ) -> Result<(), ScriptError> {
+        let host = self.active_settings_host()?;
+        host.set(&self.identity, values)
+    }
+
+    /// Merge a patch into this mod's settings object.
+    pub fn settings_patch(
+        &self,
+        patch: &simoder_formats::ModSettingsObject,
+    ) -> Result<simoder_formats::ModSettingsObject, ScriptError> {
+        let host = self.active_settings_host()?;
+        host.patch(&self.identity, patch)
+    }
+
+    /// Reset this mod's settings to defaults.
+    pub fn settings_reset(&self) -> Result<bool, ScriptError> {
+        let host = self.active_settings_host()?;
+        host.reset(&self.identity)
+    }
+
+    /// Bind the loader-owned native seam-hook host to this VM (set before VM spawn).
+    pub fn set_native_seam_hooks(&self, host: Option<Arc<dyn crate::native_hooks::SeamHooksHost>>) {
+        *self.native_hooks.lock() = host;
+    }
+
+    /// Borrow the bound native seam-hook host, or `None` when this VM exposes no native seams.
+    pub fn native_seam_hooks(&self) -> Option<Arc<dyn crate::native_hooks::SeamHooksHost>> {
+        self.native_hooks.lock().clone()
+    }
+
     /// List the semantic notifications available to this mod.
     pub(crate) fn engine_event_names(&self) -> Vec<&'static str> {
         let supports = *self.engine_support.lock();
-        all_engine_event_ids().iter().copied().filter(|id| supports(*id))
-            .map(EngineEventId::as_str).collect()
+        all_engine_event_ids()
+            .iter()
+            .copied()
+            .filter(|id| supports(*id))
+            .map(EngineEventId::as_str)
+            .collect()
     }
 
     /// Reserve a callback token for the current VM generation.
@@ -160,15 +261,26 @@ impl HostBridge {
         let supports = *self.engine_support.lock();
         let event = supported_engine_event(name, supports)?;
         let state = self.mutable.lock();
-        if state.in_disable || !matches!(state.runtime_state, ScriptRuntimeState::Staged | ScriptRuntimeState::Running) {
-            return Err(ScriptError::StaleHandle("engine subscription owner is retired".into()));
+        if state.in_disable
+            || !matches!(
+                state.runtime_state,
+                ScriptRuntimeState::Staged | ScriptRuntimeState::Running
+            )
+        {
+            return Err(ScriptError::StaleHandle(
+                "engine subscription owner is retired".into(),
+            ));
         }
-        self.engine_events.lock().subscribe_script(self.identity.clone(), event, ())
+        self.engine_events
+            .lock()
+            .subscribe_script(self.identity.clone(), event, ())
     }
 
     /// Remove exactly one live callback token belonging to this VM.
     pub(crate) fn unsubscribe_engine_event(&self, token: u64) -> bool {
-        self.engine_events.lock().unsubscribe_script(&self.identity, token)
+        self.engine_events
+            .lock()
+            .unsubscribe_script(&self.identity, token)
     }
 
     /// Record a bounded `simoder.log(message)` entry (`<= 2048 B`, buffering up to `128`).
@@ -196,68 +308,127 @@ impl HostBridge {
             ScriptCapability::ScriptLuau => self.language == ScriptLanguage::Luau,
             ScriptCapability::ScriptJavaScript => self.language == ScriptLanguage::JavaScript,
             ScriptCapability::ScriptLifecycle | ScriptCapability::ScriptLog => true,
-            ScriptCapability::GamePropsFloat => {
-                matches!(
-                    self.host_access,
-                    PropHostAccess::Preparation | PropHostAccess::Attached(_)
-                )
+            ScriptCapability::GamePropsFloat => matches!(
+                self.host_access,
+                PropHostAccess::Preparation | PropHostAccess::Attached { .. }
+            ),
+            ScriptCapability::GamePropsRead => matches!(
+                &self.host_access,
+                PropHostAccess::Attached { policy, .. } if policy.can_read
+            ),
+            ScriptCapability::GamePropsWrite => match &self.host_access {
+                PropHostAccess::Preparation => true,
+                PropHostAccess::Attached { policy, .. } => policy.can_write,
+                PropHostAccess::Detached => false,
+            },
+            ScriptCapability::GamePropsInstance => {
+                matches!(self.host_access, PropHostAccess::Attached { .. })
             }
+            ScriptCapability::RendererShader => self
+                .renderer_host
+                .lock()
+                .as_ref()
+                .is_some_and(|host| host.has_renderer_capability(&self.identity.mod_id)),
         }
     }
 
-    /// Read a copied historical float snapshot via `simoder.props.getFloat`.
-    pub fn get_float(
+    /// Read one typed PROP observation for `resource`/`property` at `scope`.
+    pub fn get_prop(
         &self,
         resource: &str,
         property: PropertyKey,
-    ) -> Result<Option<FloatObservation>, ScriptError> {
-        if self.bootstrap_base {
-            return Err(ScriptError::PropApiError(
-                "bootstrap runtime does not expose mod PROP APIs".into(),
-            ));
+        scope: &PropScope,
+        live: bool,
+    ) -> Result<Option<PropObservation>, ScriptError> {
+        self.reject_bootstrap_prop_api()?;
+        prop_codec::validate_supported_scope(scope)?;
+        let observer = self.read_observer()?;
+        let (target, property_id, symbol_origin) = prop_codec::resolve_prop_target(
+            &self.resource_aliases,
+            &self.property_aliases,
+            resource,
+            property,
+        )?;
+        let observation = observer.read_prop(target, property_id, scope, live)?;
+        if let Some(observation) = observation.as_ref() {
+            prop_codec::validate_symbol_read_type(symbol_origin.as_ref(), &observation.value)?;
         }
-        let observer = match &self.host_access {
-            PropHostAccess::Detached => {
-                return Err(ScriptError::PropApiError(
-                    "Game PROP API is unavailable in this host".into(),
-                ));
-            }
-            PropHostAccess::Preparation => {
-                return Err(ScriptError::PropApiError(
-                    "Live PROP reads are unavailable during preparation".into(),
-                ));
-            }
-            PropHostAccess::Attached(observer) => observer,
-        };
-        let (target, property_id, _) = self.resolve_prop_target(resource, property)?;
-        observer.read_float(target, property_id)
+        Ok(observation)
     }
 
-    /// Enqueue a `setFloat` or `clearFloat` mutation for emission on successful callback completion.
+    /// Inspect one PROP resource's typed property catalog through the attached host.
+    pub fn inspect_prop_resource(
+        &self,
+        resource: &str,
+    ) -> Result<Option<PropResourceInspection>, ScriptError> {
+        self.reject_bootstrap_prop_api()?;
+        let observer = self.read_observer()?;
+        let target = prop_codec::resolve_prop_resource(&self.resource_aliases, resource)?;
+        observer.inspect_resource(target)
+    }
+
+    /// List the latest read-only placed-building snapshots through the attached host.
+    ///
+    /// Requires `props.read` (`PermissionDenied` otherwise) and an attached host
+    /// (`PropUnavailable` for detached or preparation hosts).
+    pub fn list_prop_instances(&self) -> Result<Vec<BuildingInstanceSnapshot>, ScriptError> {
+        self.reject_bootstrap_prop_api()?;
+        match &self.host_access {
+            PropHostAccess::Detached | PropHostAccess::Preparation => Err(prop_error(
+                PropErrorCode::PropUnavailable,
+                "Game PROP building instance feed is unavailable in this host",
+            )),
+            PropHostAccess::Attached { observer, policy } => {
+                if !policy.can_read {
+                    return Err(ScriptError::PermissionDenied(
+                        "PermissionDenied: PROP read access is not granted by host policy".into(),
+                    ));
+                }
+                observer.list_instances()
+            }
+        }
+    }
+
+    /// Enqueue one typed `set` or `clear` mutation for emission on successful callback completion.
     pub fn queue_prop_command(
         &self,
         resource: &str,
         property: PropertyKey,
         action: PropCommandAction,
     ) -> Result<(), ScriptError> {
-        if self.bootstrap_base {
-            return Err(ScriptError::PropApiError(
-                "bootstrap runtime does not expose mod PROP APIs".into(),
+        self.queue_prop_batch(&[PropBatchCommand {
+            resource: resource.to_string(),
+            property,
+            action,
+        }])
+    }
+
+    /// Atomically validate and enqueue an ordered batch of typed PROP mutations.
+    ///
+    /// If any entry fails validation, policy, quota, or state checks, no command is queued.
+    pub fn queue_prop_batch(
+        &self,
+        commands: impl AsRef<[PropBatchCommand]>,
+    ) -> Result<(), ScriptError> {
+        let commands = commands.as_ref();
+        self.reject_bootstrap_prop_api()?;
+        self.require_write_access()?;
+        if commands.len() > MAX_PROP_COMMANDS_PER_CALLBACK {
+            return Err(prop_error(
+                PropErrorCode::BatchLimitExceeded,
+                format!("At most {MAX_PROP_COMMANDS_PER_CALLBACK} PROP commands per callback"),
             ));
         }
-        if matches!(self.host_access, PropHostAccess::Detached) {
-            return Err(ScriptError::PropApiError(
-                "PROP writes require an attached or preparation host".into(),
-            ));
+        self.check_write_state(commands.len())?;
+        let mut prepared = Vec::with_capacity(commands.len());
+        for command in commands {
+            prepared.push(prop_codec::prepare_prop_command(
+                command,
+                &self.resource_aliases,
+                &self.property_aliases,
+                self.default_source_origin,
+            )?);
         }
-        if let PropCommandAction::SetFloat(val) = action
-            && !val.is_finite()
-        {
-            return Err(ScriptError::PropApiError(
-                "Expected finite float32 value".into(),
-            ));
-        }
-        let (target, property_id, symbol_origin) = self.resolve_prop_target(resource, property)?;
         let mut state = self.mutable.lock();
         if state.in_disable
             || matches!(
@@ -265,22 +436,18 @@ impl HostBridge {
                 ScriptRuntimeState::Faulted(_) | ScriptRuntimeState::Stopped { .. }
             )
         {
-            return Err(ScriptError::PropApiError(
-                "PROP writes are forbidden during onDisable or after retirement".into(),
+            return Err(prop_error(
+                PropErrorCode::NotReady,
+                "PROP writes are forbidden during onDisable or after retirement",
             ));
         }
-        if state.commands.len() >= MAX_PROP_COMMANDS_PER_CALLBACK {
-            return Err(ScriptError::PropApiError(format!(
-                "At most {MAX_PROP_COMMANDS_PER_CALLBACK} PROP commands per callback"
-            )));
+        if state.commands.len() + prepared.len() > MAX_PROP_COMMANDS_PER_CALLBACK {
+            return Err(prop_error(
+                PropErrorCode::BatchLimitExceeded,
+                format!("At most {MAX_PROP_COMMANDS_PER_CALLBACK} PROP commands per callback"),
+            ));
         }
-        state.commands.push(ScriptPatchCommand {
-            target,
-            property_id,
-            action,
-            symbol_origin,
-            default_source: self.default_source_origin,
-        });
+        state.commands.extend(prepared);
         Ok(())
     }
 
@@ -294,7 +461,9 @@ impl HostBridge {
         payload: HookValue,
     ) -> Result<(), ScriptError> {
         if call_id.trim().is_empty() {
-            return Err(ScriptError::DelayedCallError("delayed call ID must not be empty".into()));
+            return Err(ScriptError::DelayedCallError(
+                "delayed call ID must not be empty".into(),
+            ));
         }
         if !delay_seconds.is_finite() || delay_seconds < 0.0 {
             return Err(ScriptError::DelayedCallError(format!(
@@ -330,7 +499,9 @@ impl HostBridge {
     /// Buffer a delayed-call cancellation for the scheduler to apply after the callback.
     pub fn queue_cancel_delayed_call(&self, call_id: String) -> Result<(), ScriptError> {
         if call_id.trim().is_empty() {
-            return Err(ScriptError::DelayedCallError("delayed call ID must not be empty".into()));
+            return Err(ScriptError::DelayedCallError(
+                "delayed call ID must not be empty".into(),
+            ));
         }
         let mut state = self.mutable.lock();
         if state.in_disable
@@ -343,52 +514,87 @@ impl HostBridge {
                 "delayed calls are forbidden during onDisable or after retirement".into(),
             ));
         }
-        state.delayed_calls.push(DelayedCallCommand::Cancel { call_id });
+        state
+            .delayed_calls
+            .push(DelayedCallCommand::Cancel { call_id });
         Ok(())
     }
 
-    fn resolve_prop_target(
-        &self,
-        resource: &str,
-        property: PropertyKey,
-    ) -> Result<(Tgi, u32, Option<PropertyAlias>), ScriptError> {
-        if resource.len() > MAX_PROP_REF_BYTES {
-            return Err(ScriptError::PropApiError(format!(
-                "PROP resource reference exceeds {MAX_PROP_REF_BYTES} bytes"
-            )));
+    /// Reject PROP API use from the reserved bootstrap base runtime.
+    fn reject_bootstrap_prop_api(&self) -> Result<(), ScriptError> {
+        if self.bootstrap_base {
+            Err(prop_error(
+                PropErrorCode::PermissionDenied,
+                "bootstrap runtime does not expose mod PROP APIs",
+            ))
+        } else {
+            Ok(())
         }
-        let target = match self.resource_aliases.get(resource) {
-            Some(aliased) => *aliased,
-            None => parse_script_tgi(resource)?,
-        };
-        if target.type_id != PROP_RESOURCE_TYPE_ID {
-            return Err(ScriptError::PropApiError(format!(
-                "Expected PROP resource type {PROP_RESOURCE_TYPE_ID:#010X}; got {target}"
-            )));
-        }
-        match property {
-            PropertyKey::Numeric(id) => Ok((target, id, None)),
-            PropertyKey::Text(name) => {
-                if let Some(alias) = self.property_aliases.get(&name) {
-                    return Ok((target, alias.property_id, Some(alias.clone())));
+    }
+
+    /// Borrow the attached observer only when read policy permits.
+    fn read_observer(&self) -> Result<Arc<dyn crate::types::PropObserver>, ScriptError> {
+        match &self.host_access {
+            PropHostAccess::Detached => Err(prop_error(
+                PropErrorCode::PropUnavailable,
+                "Game PROP API is unavailable in this host",
+            )),
+            PropHostAccess::Preparation => Err(prop_error(
+                PropErrorCode::NotReady,
+                "Live PROP reads are unavailable during preparation",
+            )),
+            PropHostAccess::Attached { observer, policy } => {
+                if !policy.can_read {
+                    return Err(ScriptError::PermissionDenied(
+                        "PermissionDenied: PROP read access is not granted by host policy".into(),
+                    ));
                 }
-                let trimmed = name
-                    .strip_prefix("0x")
-                    .or_else(|| name.strip_prefix("0X"))
-                    .unwrap_or(&name);
-                if trimmed.is_empty() || trimmed.len() > 8 {
-                    return Err(ScriptError::PropApiError(format!(
-                        "Unknown property alias or invalid hex property ID '{name}'"
-                    )));
-                }
-                let id = u32::from_str_radix(trimmed, 16).map_err(|_| {
-                    ScriptError::PropApiError(format!(
-                        "Unknown property alias or invalid hex property ID '{name}'"
-                    ))
-                })?;
-                Ok((target, id, None))
+                Ok(Arc::clone(observer))
             }
         }
+    }
+
+    /// Validate write access and policy without requiring a live callback state.
+    fn require_write_access(&self) -> Result<(), ScriptError> {
+        match &self.host_access {
+            PropHostAccess::Detached => Err(prop_error(
+                PropErrorCode::PropUnavailable,
+                "PROP writes require an attached or preparation host",
+            )),
+            PropHostAccess::Preparation => Ok(()),
+            PropHostAccess::Attached { policy, .. } => {
+                if policy.can_write {
+                    Ok(())
+                } else {
+                    Err(ScriptError::PermissionDenied(
+                        "PermissionDenied: PROP write access is not granted by host policy".into(),
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Verify callback state and remaining command quota for `additional` commands.
+    fn check_write_state(&self, additional: usize) -> Result<(), ScriptError> {
+        let state = self.mutable.lock();
+        if state.in_disable
+            || matches!(
+                state.runtime_state,
+                ScriptRuntimeState::Faulted(_) | ScriptRuntimeState::Stopped { .. }
+            )
+        {
+            return Err(prop_error(
+                PropErrorCode::NotReady,
+                "PROP writes are forbidden during onDisable or after retirement",
+            ));
+        }
+        if state.commands.len() + additional > MAX_PROP_COMMANDS_PER_CALLBACK {
+            return Err(prop_error(
+                PropErrorCode::BatchLimitExceeded,
+                format!("At most {MAX_PROP_COMMANDS_PER_CALLBACK} PROP commands per callback"),
+            ));
+        }
+        Ok(())
     }
 
     /// Resolve a relative `./` or `../` module reference inside in-memory `scripts/` modules.
@@ -399,12 +605,23 @@ impl HostBridge {
         extensions: &[&str],
         default_ext: &str,
     ) -> Result<String, ScriptError> {
-        resolve_relative_module_path(&self.modules, caller_path, requested, extensions, default_ext)
+        resolve_relative_module_path(
+            &self.modules,
+            caller_path,
+            requested,
+            extensions,
+            default_ext,
+        )
     }
 
     /// Enter cyclic import tracking for `module_path`, automatically unwinding on drop.
     pub fn begin_module_load(&self, module_path: &str) -> Result<ModuleLoadGuard<'_>, ScriptError> {
-        if !self.mutable.lock().loading_modules.insert(module_path.to_string()) {
+        if !self
+            .mutable
+            .lock()
+            .loading_modules
+            .insert(module_path.to_string())
+        {
             return Err(ScriptError::ModuleError(format!(
                 "cyclic module dependency involving '{module_path}'"
             )));
@@ -428,14 +645,19 @@ impl HostBridge {
 
     /// Transition VM from [`ScriptRuntimeState::Staged`] to [`ScriptRuntimeState::Running`].
     pub fn commit(&self) -> Result<(), ScriptError> {
-        let mut state = self.mutable.lock();
-        if !matches!(state.runtime_state, ScriptRuntimeState::Staged) {
-            return Err(ScriptError::SchedulerError(format!(
-                "mod '{}' cannot commit from non-staged state {:?}",
-                self.identity.mod_id, state.runtime_state
-            )));
+        {
+            let state = self.mutable.lock();
+            if !matches!(state.runtime_state, ScriptRuntimeState::Staged) {
+                return Err(ScriptError::SchedulerError(format!(
+                    "mod '{}' cannot commit from non-staged state {:?}",
+                    self.identity.mod_id, state.runtime_state
+                )));
+            }
         }
-        state.runtime_state = ScriptRuntimeState::Running;
+        // Publish staged UI action requests before the VM becomes runnable so a commit failure
+        // cannot leave the mod half-visible.
+        self.flush_pending_ui_actions()?;
+        self.mutable.lock().runtime_state = ScriptRuntimeState::Running;
         Ok(())
     }
 
@@ -467,12 +689,13 @@ impl HostBridge {
         state.in_disable = false;
         state.commands.clear();
         state.delayed_calls.clear();
-        let diagnostic = error.map(|msg| truncate_diagnostic(&msg)).or_else(|| {
-            match &state.runtime_state {
-                ScriptRuntimeState::Faulted(existing) => Some(existing.clone()),
-                _ => None,
-            }
-        });
+        let diagnostic =
+            error
+                .map(|msg| truncate_diagnostic(&msg))
+                .or_else(|| match &state.runtime_state {
+                    ScriptRuntimeState::Faulted(existing) => Some(existing.clone()),
+                    _ => None,
+                });
         state.runtime_state = ScriptRuntimeState::Stopped { diagnostic };
     }
 
@@ -512,7 +735,11 @@ pub struct ModuleLoadGuard<'a> {
 
 impl Drop for ModuleLoadGuard<'_> {
     fn drop(&mut self) {
-        self.bridge.mutable.lock().loading_modules.remove(&self.path);
+        self.bridge
+            .mutable
+            .lock()
+            .loading_modules
+            .remove(&self.path);
     }
 }
 
@@ -551,16 +778,6 @@ pub(crate) fn validate_u32_number(num: f64) -> Result<u32, ScriptError> {
     Ok(num as u32)
 }
 
-/// Shared float64-to-finite-f32 validator used across Luau and JS PROP bindings.
-pub(crate) fn validate_finite_f32(num: f64) -> Result<f32, ScriptError> {
-    if !num.is_finite() || num.abs() > f64::from(f32::MAX) {
-        return Err(ScriptError::PropApiError(
-            "Expected finite float32 value".into(),
-        ));
-    }
-    Ok(num as f32)
-}
-
 /// Truncate diagnostics to [`MAX_DIAGNOSTIC_BYTES`] respecting UTF-8 char boundaries.
 pub fn truncate_diagnostic(raw: &str) -> String {
     if raw.len() <= MAX_DIAGNOSTIC_BYTES {
@@ -575,40 +792,10 @@ pub fn truncate_diagnostic(raw: &str) -> String {
 
 /// Parse standard 8-hex TGI or 16-hex authoring PROP instance spelling when high 32 bits are zero.
 pub fn parse_script_tgi(raw: &str) -> Result<Tgi, ScriptError> {
-    if let Ok(tgi) = parse_tgi(raw) {
-        return Ok(tgi);
-    }
-    let Some(last_colon) = raw.rfind(':') else {
-        return Err(ScriptError::PropApiError(format!(
-            "Expected PROP TYPE:GROUP:INSTANCE, got '{raw}'"
-        )));
-    };
-    let inst_raw = raw[last_colon + 1..].trim();
-    let hex_digits = inst_raw
-        .strip_prefix("0x")
-        .or_else(|| inst_raw.strip_prefix("0X"))
-        .unwrap_or(inst_raw);
-    if hex_digits.is_empty()
-        || hex_digits.len() > 16
-        || !hex_digits.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(ScriptError::PropApiError(format!(
-            "Expected PROP TYPE:GROUP:INSTANCE, got '{raw}'"
-        )));
-    }
-    let full = u64::from_str_radix(hex_digits, 16)
-        .map_err(|_| ScriptError::PropApiError(format!("Expected hexadecimal PROP instance in '{raw}'")))?;
-    let instance_u32 = u32::try_from(full).map_err(|_| {
-        ScriptError::PropApiError(format!(
-            "Nonzero high instance bits are unsupported in PROP target '{raw}'"
-        ))
-    })?;
-    let mut prefix = parse_tgi(&format!("{}0", &raw[..=last_colon]))?;
-    prefix.instance = instance_u32;
-    Ok(prefix)
+    prop_codec::parse_prop_tgi(raw)
 }
 
-/// Normalize relative POSIX `require("./..." | "../...")` imports via [`relative_path`] without FS access.
+/// Normalize relative POSIX `require("./..." | "../...")` imports via `relative_path` without FS access.
 pub fn resolve_relative_module_path(
     modules: &BTreeMap<String, String>,
     caller_path: &str,
@@ -623,7 +810,7 @@ pub fn resolve_relative_module_path(
     }
     let caller_dir = caller_path.rsplit_once('/').map_or("", |(dir, _)| dir);
     let candidate_base = normalize_contained_posix_path(caller_dir, requested, "scripts/")
-        .map_err(ScriptError::ModuleError)?;
+        .map_err(|err| ScriptError::ModuleError(err.to_string()))?;
 
     let has_known_ext = extensions
         .iter()

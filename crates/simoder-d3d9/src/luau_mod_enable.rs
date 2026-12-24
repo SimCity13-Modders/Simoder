@@ -92,17 +92,15 @@ mod tests {
     /// A `Simoder-Base` Lua reload invalidates every generation exactly once.
     #[test]
     fn a_new_generation_re_enables_every_active_mod_once() {
-        let desired = BTreeMap::from([
-            ("a".to_owned(), entry("a")),
-            ("b".to_owned(), entry("b")),
-        ]);
+        let desired = BTreeMap::from([("a".to_owned(), entry("a")), ("b".to_owned(), entry("b"))]);
         let active = BTreeMap::from([("a".to_owned(), 0), ("b".to_owned(), 0)]);
         let actions = plan_actions(&desired, &active, 1);
         assert_eq!(actions.len(), 2);
-        assert!(actions.iter().all(|action| matches!(
-            action,
-            LuauModAction::Enable { .. }
-        )));
+        assert!(
+            actions
+                .iter()
+                .all(|action| matches!(action, LuauModAction::Enable { .. }))
+        );
     }
 
     /// A mod that is no longer effectively enabled is revoked before anything is loaded.

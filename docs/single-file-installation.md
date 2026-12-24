@@ -35,6 +35,12 @@ forwarding available rather than installing unsupported hooks.
 
 ## Build and checks
 
+The workspace format crates (`dbpf`, `sc-properties`, `rw4`) and `sc-map` pin one public
+OpenSCP git revision (`Fluffy-SC2013/fluffy-open-scp` `0a5b3f8a`); a clean build needs network
+access or a populated Cargo git cache for the first fetch. After that first fetch the
+`--offline` commands below work from the cache. The pin is temporary until OpenSCP publishes
+its map/transport crate on crates.io (see `docs/changelog.md`).
+
 ```powershell
 cargo build -p simoder-d3d9 --target i686-pc-windows-msvc --offline
 ```

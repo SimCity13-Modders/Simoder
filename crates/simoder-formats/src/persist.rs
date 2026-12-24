@@ -1,6 +1,6 @@
 //! Durable persisted-document helpers shared by every crate that writes `config.toon`/`state.toon`
-//! style state: one atomic replacement sequence and one strict loader that refuses symbolic links and
-//! Windows reparse points, instead of a copy per store.
+//! style state: the atomic replacement sequences (replace, and create-if-absent) and one strict
+//! loader that refuses symbolic links and Windows reparse points, instead of a copy per store.
 //!
 //! The helpers return [`std::io::Error`] or [`FormatError`] so each crate keeps its own error type;
 //! only the sequence and the safety checks live here.
@@ -46,6 +46,34 @@ pub fn write_atomic_in_dir(dir: &Path, file_name: &OsStr, bytes: &[u8]) -> io::R
     let target = dir.join(file_name);
     temp.persist(&target).map_err(|err| err.error)?;
     Ok(target)
+}
+
+/// Write `bytes` to `path` atomically only when no file exists, returning `true` when this call
+/// created it.
+///
+/// Uses the same temp-file-in-parent, `fsync`, then publish sequence as [`write_atomic`], but with
+/// a no-clobber publish so concurrent first-run writers converge on one durable document: the
+/// loser observes `Ok(false)` and re-reads the winner's bytes. A failure leaves any existing file
+/// untouched and no partial document published.
+///
+/// Creates missing parent directories.
+pub fn write_atomic_noclobber(path: &Path, bytes: &[u8]) -> io::Result<bool> {
+    let Some(file_name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "atomic write target has no file name",
+        ));
+    };
+    let parent = writable_parent(path)?;
+    let target = parent.join(file_name);
+    let mut temp = NamedTempFile::new_in(&parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(&target) {
+        Ok(_) => Ok(true),
+        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.error),
+    }
 }
 
 /// Load a persisted `.toon` document strictly, returning `None` when the file does not exist.

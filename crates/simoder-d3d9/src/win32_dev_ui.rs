@@ -1,3 +1,4 @@
+#![cfg(feature = "dev-ui-overlays")]
 #![forbid(unsafe_code)]
 
 //! Runtime lifecycle, SHA-256 `native_trust.toon` admission, live `Mods UI` approval,
@@ -178,7 +179,12 @@ pub(crate) fn approve_dev_ui_mod(mod_id: &str, expected_sha256: &str) -> Result<
 
     let mut store = NativeTrustStore::load(&trust_path).unwrap_or_default();
     store
-        .set_decision(mod_id, &entry_rel, &actual_sha256, NativeTrustDecision::Approved)
+        .set_decision(
+            mod_id,
+            &entry_rel,
+            &actual_sha256,
+            NativeTrustDecision::Approved,
+        )
         .map_err(|e| e.to_string())?;
     store.save(&trust_path).map_err(|e| e.to_string())?;
 
@@ -202,7 +208,11 @@ pub(crate) fn deny_dev_ui_mod(mod_id: &str, expected_sha256: &str) -> Result<(),
     let candidate = runtime
         .get_dev_ui_candidate(mod_id)
         .ok_or_else(|| format!("Unknown dev_ui mod '{mod_id}'"))?;
-    if !candidate.record.sha256.eq_ignore_ascii_case(expected_sha256) {
+    if !candidate
+        .record
+        .sha256
+        .eq_ignore_ascii_case(expected_sha256)
+    {
         return Err(format!(
             "SHA-256 mismatch denying '{mod_id}': expected {}, got {expected_sha256}",
             candidate.record.sha256
@@ -217,7 +227,9 @@ pub(crate) fn deny_dev_ui_mod(mod_id: &str, expected_sha256: &str) -> Result<(),
             NativeTrustDecision::Denied,
         )
         .map_err(|e| e.to_string())?;
-    store.save(&candidate.trust_path).map_err(|e| e.to_string())?;
+    store
+        .save(&candidate.trust_path)
+        .map_err(|e| e.to_string())?;
     if let Some(st) = dev_ui_state_slot().lock().as_mut() {
         st.approved_mods.remove(mod_id);
     }
@@ -243,7 +255,9 @@ pub(crate) fn revoke_dev_ui_mod(mod_id: &str) -> Result<(), String> {
                 NativeTrustDecision::Denied,
             )
             .map_err(|e| e.to_string())?;
-        store.save(&candidate.trust_path).map_err(|e| e.to_string())?;
+        store
+            .save(&candidate.trust_path)
+            .map_err(|e| e.to_string())?;
     }
     if let Some(st) = dev_ui_state_slot().lock().as_mut() {
         st.approved_mods.remove(mod_id);
@@ -316,6 +330,37 @@ pub(crate) fn active_dev_ui_script(mod_id: &str) -> Option<String> {
         .map(|(_, script, _)| script)
 }
 
+/// Read the exact approved Dev UI source and the guarded path to its Inspector bundle.
+#[cfg(all(target_arch = "x86", not(test)))]
+pub(crate) fn inspector_bundle_source(mod_id: &str) -> Result<(PathBuf, String, String), String> {
+    if dev_ui_mod_status(mod_id) != "approved" {
+        return Err("Inspector assets require an approved Dev UI mod".into());
+    }
+    let (descriptor, trust_path) = {
+        let guard = dev_ui_state_slot().lock();
+        let state = guard.as_ref().ok_or("Dev UI is not initialized")?;
+        let descriptor = state
+            .mods
+            .iter()
+            .find(|desc| desc.mod_id == mod_id)
+            .cloned()
+            .ok_or("Dev UI descriptor is missing")?;
+        (descriptor, state.trust_path.clone())
+    };
+    let (script, digest) = read_dev_ui_script_with_sha256(&descriptor.script_path)?;
+    let trust = NativeTrustStore::load(&trust_path).map_err(|error| error.to_string())?;
+    if trust.decision_for(mod_id, &digest) != Some(NativeTrustDecision::Approved) {
+        return Err("The current Dev UI script is not approved for Inspector assets".into());
+    }
+    let base = descriptor
+        .script_path
+        .parent()
+        .ok_or("Dev UI directory is missing")?;
+    let bundle = simoder_mods::resolve_safe_relative_path(base, "web-inspector.json", None)
+        .map_err(|error| error.to_string())?;
+    Ok((bundle, script, digest))
+}
+
 /// Report the live trust/enablement status of a `dev_ui` script mod (`"approved"`, `"disabled"`,
 /// `"pending_approval"`, `"denied"`, or `"missing"`) for `AppWindow` toolbars.
 #[cfg_attr(test, allow(dead_code))]
@@ -354,7 +399,12 @@ pub(crate) fn dev_ui_window_command_status(mod_id: &str, command: &str) -> &'sta
     }
     let state = dev_ui_state_slot().lock();
     let keybind_manifest = state.as_ref().and_then(|state| {
-        state.mods.iter().find(|entry| entry.mod_id == mod_id)?.keybinds_path.as_ref()
+        state
+            .mods
+            .iter()
+            .find(|entry| entry.mod_id == mod_id)?
+            .keybinds_path
+            .as_ref()
     });
     if keybind_manifest
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -370,7 +420,8 @@ pub(crate) fn dev_ui_window_command_status(mod_id: &str, command: &str) -> &'sta
 /// Forward any accumulated Win32 drag-handle delta to active `dev_ui` overlays.
 pub(crate) fn dispatch_dev_ui_drag_move(hwnd: usize) {
     if let Some([dx, dy]) = take_dev_ui_drag_delta()
-        && let Ok(pkt) = build_dev_ui_packet("drag_move", &serde_json::json!({ "dx": dx, "dy": dy }))
+        && let Ok(pkt) =
+            build_dev_ui_packet("drag_move", &serde_json::json!({ "dx": dx, "dy": dy }))
         && let Some(state) = dev_ui_state_slot().lock().as_ref()
     {
         for active in state.active.values() {
@@ -388,7 +439,7 @@ pub(crate) fn shutdown_dev_ui_mods() {
         runtime.with_tool_registry_mut(|reg| {
             for (mod_id, active) in state.active {
                 let _ = reg.revoke_mod_generation(&mod_id, active.generation);
-                runtime.revoke_mod_keybinds(&mod_id);
+                runtime.revoke_dev_ui_keybinds(&mod_id);
             }
         });
     }
@@ -426,7 +477,7 @@ pub(crate) fn sync_dev_ui_mods_on_tick(hwnd: usize, view_changed: bool) {
                 runtime.with_tool_registry_mut(|reg| {
                     let _ = reg.revoke_mod_generation(&desc.mod_id, prev_active.generation);
                 });
-                runtime.revoke_mod_keybinds(&desc.mod_id);
+                runtime.revoke_dev_ui_keybinds(&desc.mod_id);
             }
             continue;
         }
@@ -438,8 +489,7 @@ pub(crate) fn sync_dev_ui_mods_on_tick(hwnd: usize, view_changed: bool) {
         };
 
         if needs_init {
-            let Ok((script, new_sha256)) = read_dev_ui_script_with_sha256(&desc.script_path)
-            else {
+            let Ok((script, new_sha256)) = read_dev_ui_script_with_sha256(&desc.script_path) else {
                 continue;
             };
             if !dev_hot_reload
@@ -454,7 +504,7 @@ pub(crate) fn sync_dev_ui_mods_on_tick(hwnd: usize, view_changed: bool) {
                     runtime.with_tool_registry_mut(|reg| {
                         let _ = reg.revoke_mod_generation(&desc.mod_id, old_active.generation);
                     });
-                    runtime.revoke_mod_keybinds(&desc.mod_id);
+                    runtime.revoke_dev_ui_keybinds(&desc.mod_id);
                 }
                 state.approved_mods.remove(&desc.mod_id);
                 runtime.update_dev_ui_candidate_status(
@@ -475,7 +525,6 @@ pub(crate) fn sync_dev_ui_mods_on_tick(hwnd: usize, view_changed: bool) {
                 );
             }
 
-            runtime.revoke_mod_keybinds(&desc.mod_id);
             let mut registered_kb_count = 0usize;
             if let Some(kb_path) = &desc.keybinds_path
                 && let Ok(raw_kb) = std::fs::read_to_string(kb_path)
@@ -493,6 +542,8 @@ pub(crate) fn sync_dev_ui_mods_on_tick(hwnd: usize, view_changed: bool) {
                     }
                     Err(err) => emit_log(LogLevel::Warning, LogSourceType::Mod, &desc.mod_id, &err),
                 }
+            } else {
+                runtime.revoke_dev_ui_keybinds(&desc.mod_id);
             }
             let keybinds_map = runtime.mod_keybinds_map(&desc.mod_id);
             let kb_rev = runtime.keybinds_revision();
@@ -510,7 +561,9 @@ pub(crate) fn sync_dev_ui_mods_on_tick(hwnd: usize, view_changed: bool) {
                     LogLevel::Info,
                     LogSourceType::Mod,
                     &desc.mod_id,
-                    &format!("Registered {registered_kb_count} keybind(s) from dev_ui/keybinds.json"),
+                    &format!(
+                        "Registered {registered_kb_count} keybind(s) from dev_ui/keybinds.json"
+                    ),
                 );
             }
             if let Some(old) = state.active.remove(&desc.mod_id) {

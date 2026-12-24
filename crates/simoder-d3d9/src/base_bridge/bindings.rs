@@ -24,7 +24,24 @@ use simoder_scripting::localization::{
 use super::{ModsActionBackend, ReloadDraftSlot, UiStateHost};
 use crate::app_windows::AppWindowSpec;
 
-const SERDE_NIL_OPTIONS: SerializeOptions = SerializeOptions::new().serialize_none_to_null(false);
+const SERDE_NIL_OPTIONS: SerializeOptions = SerializeOptions::new()
+    .serialize_none_to_null(false)
+    .serialize_unit_to_null(false);
+
+#[cfg(test)]
+#[test]
+fn serde_options_keep_none_and_unit_as_lua_nil() {
+    let lua = mlua::Lua::new();
+    let none: Option<()> = None;
+    let none_value = lua
+        .to_value_with(&none, SERDE_NIL_OPTIONS)
+        .expect("none serializes");
+    assert!(matches!(none_value, mlua::Value::Nil));
+    let unit_value = lua
+        .to_value_with(&(), SERDE_NIL_OPTIONS)
+        .expect("unit serializes");
+    assert!(matches!(unit_value, mlua::Value::Nil));
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,12 +97,19 @@ impl EngineEventLuauRegistry {
     }
 
     /// Retain `handler` for the validated semantic `event` and return an owner-checked token.
-    fn subscribe(&self, owner: EngineOwner, event: EngineEventId, handler: Function) -> mlua::Result<u64> {
+    fn subscribe(
+        &self,
+        owner: EngineOwner,
+        event: EngineEventId,
+        handler: Function,
+    ) -> mlua::Result<u64> {
         let mut state = self.state.lock();
         if owner != EngineOwner::Base && !state.admitted.contains(&owner) {
             return Err(mlua::Error::runtime("stale engine subscription owner"));
         }
-        state.events.subscribe_script(owner, event, handler)
+        state
+            .events
+            .subscribe_script(owner, event, handler)
             .map_err(mlua::Error::runtime)
     }
 
@@ -96,17 +120,26 @@ impl EngineEventLuauRegistry {
 
     /// Admit a mod candidate while its initializer runs on the Base VM lane.
     pub(super) fn begin(&self, mod_id: &str, generation: u64) -> Result<(), String> {
-        if self.state.lock().admitted.insert(EngineOwner::Mod(mod_id.into(), generation)) {
+        if self
+            .state
+            .lock()
+            .admitted
+            .insert(EngineOwner::Mod(mod_id.into(), generation))
+        {
             Ok(())
         } else {
-            Err(format!("engine generation {generation} already registered for '{mod_id}'"))
+            Err(format!(
+                "engine generation {generation} already registered for '{mod_id}'"
+            ))
         }
     }
 
     /// Retire the rejected candidate or the generations replaced by a successful candidate.
     pub(super) fn finish(&self, mod_id: &str, generation: u64, published: bool) {
-        self.retire(|owner| matches!(owner, EngineOwner::Mod(id, owner_generation)
-            if id == mod_id && (*owner_generation == generation) != published));
+        self.retire(|owner| {
+            matches!(owner, EngineOwner::Mod(id, owner_generation)
+            if id == mod_id && (*owner_generation == generation) != published)
+        });
     }
 
     /// Revoke all generations and callbacks for a disabled mod.
@@ -143,7 +176,9 @@ impl EngineEventLuauRegistry {
     /// for longer than `SCHEDULER_SOFT_CYCLE_BUDGET_MS`, and a turn that returned having
     /// delivered nothing would starve the queue for that whole turn.
     pub(super) fn drain(&self, lua: &Lua) -> mlua::Result<Vec<String>> {
-        use simoder_scripting::config::{DEFAULT_CALLBACK_BUDGET_MS, SCHEDULER_SOFT_CYCLE_BUDGET_MS};
+        use simoder_scripting::config::{
+            DEFAULT_CALLBACK_BUDGET_MS, SCHEDULER_SOFT_CYCLE_BUDGET_MS,
+        };
         use std::time::{Duration, Instant};
 
         let callback_budget = Duration::from_millis(u64::from(DEFAULT_CALLBACK_BUDGET_MS));
@@ -154,7 +189,12 @@ impl EngineEventLuauRegistry {
             let delivery = self.state.lock().events.next_delivery();
             let Some(delivery) = delivery else { break };
             delivered += 1;
-            let simoder_scripting::DeferredEngineDelivery { payload, token, owner, callback } = delivery;
+            let simoder_scripting::DeferredEngineDelivery {
+                payload,
+                token,
+                owner,
+                callback,
+            } = delivery;
             let value = lua.to_value_with(&payload, SERDE_NIL_OPTIONS)?;
             // Cap a callback by what is left of the turn, but never hand it a deadline that has
             // already elapsed: the guaranteed first delivery may start after the soft budget.
@@ -167,7 +207,9 @@ impl EngineEventLuauRegistry {
             };
             lua.set_interrupt(move |_| {
                 if Instant::now() >= deadline {
-                    Err(mlua::Error::runtime("engine callback exceeded its execution budget"))
+                    Err(mlua::Error::runtime(
+                        "engine callback exceeded its execution budget",
+                    ))
                 } else {
                     Ok(mlua::VmState::Continue)
                 }
@@ -175,7 +217,10 @@ impl EngineEventLuauRegistry {
             let result = callback.call::<()>(value);
             lua.remove_interrupt();
             if let Err(error) = result {
-                errors.push(format!("{} subscription {token} ({owner:?}): {error}", payload.event_id().as_str()));
+                errors.push(format!(
+                    "{} subscription {token} ({owner:?}): {error}",
+                    payload.event_id().as_str()
+                ));
             }
         }
         Ok(errors)
@@ -262,30 +307,53 @@ pub(super) fn build_engine_api(
     engine.set("version", ENGINE_EVENT_API_VERSION)?;
     let reg_sub = Arc::downgrade(registry);
     let subscriber = owner.clone();
-    engine.set("subscribe", lua.create_function(move |_, (event_id, handler): (String, Function)| {
-        let id = supported_engine_event(&event_id, supports).map_err(mlua::Error::runtime)?;
-        let registry = reg_sub.upgrade()
-            .ok_or_else(|| mlua::Error::runtime("engine subscription host retired"))?;
-        registry.subscribe(subscriber.clone(), id, handler)
-    })?)?;
+    engine.set(
+        "subscribe",
+        lua.create_function(move |_, (event_id, handler): (String, Function)| {
+            let id = supported_engine_event(&event_id, supports).map_err(mlua::Error::runtime)?;
+            let registry = reg_sub
+                .upgrade()
+                .ok_or_else(|| mlua::Error::runtime("engine subscription host retired"))?;
+            registry.subscribe(subscriber.clone(), id, handler)
+        })?,
+    )?;
     let reg_unsub = Arc::downgrade(registry);
     let unsub_owner = owner.clone();
-    engine.set("unsubscribe", lua.create_function(move |_, token: u64| {
-        Ok(reg_unsub.upgrade().is_some_and(|registry| registry.unsubscribe(&unsub_owner, token)))
-    })?)?;
-    engine.set("events", lua.create_function(move |lua, ()| {
-        let ids = simoder_scripting::engine_events::all_engine_event_ids()
-            .iter().copied().filter(|id| supports(*id))
-            .map(|id| id.as_str()).collect::<Vec<_>>();
-        lua.to_value(&ids)
-    })?)?;
+    engine.set(
+        "unsubscribe",
+        lua.create_function(move |_, token: u64| {
+            Ok(reg_unsub
+                .upgrade()
+                .is_some_and(|registry| registry.unsubscribe(&unsub_owner, token)))
+        })?,
+    )?;
+    engine.set(
+        "events",
+        lua.create_function(move |lua, ()| {
+            let ids = simoder_scripting::engine_events::all_engine_event_ids()
+                .iter()
+                .copied()
+                .filter(|id| supports(*id))
+                .map(|id| id.as_str())
+                .collect::<Vec<_>>();
+            lua.to_value(&ids)
+        })?,
+    )?;
     let reg_region = Arc::downgrade(registry);
     let region_owner = owner.clone();
     let draft_for_register = reload_draft.clone();
     engine.set(
         "registerRegionEnvironment",
         lua.create_function(
-            move |_, (env_id, side_meters, eco_side, f0_side, physics_face, control_rt_side): (u64, u32, u32, u32, u32, u32)| {
+            move |_,
+                  (env_id, side_meters, eco_side, f0_side, physics_face, control_rt_side): (
+                u64,
+                u32,
+                u32,
+                u32,
+                u32,
+                u32,
+            )| {
                 let profile = crate::region_engine::CityDimensionProfile::new(
                     side_meters,
                     eco_side,
@@ -298,7 +366,9 @@ pub(super) fn build_engine_api(
                     .upgrade()
                     .ok_or_else(|| mlua::Error::runtime("engine subscription host retired"))?;
                 if !reg.is_admitted(&region_owner) {
-                    return Err(mlua::Error::runtime("stale mod cannot register region environments"));
+                    return Err(mlua::Error::runtime(
+                        "stale mod cannot register region environments",
+                    ));
                 }
                 let mut draft = draft_for_register.lock();
                 if let Some(draft) = draft.as_mut() {
@@ -309,20 +379,13 @@ pub(super) fn build_engine_api(
                             "stale region environment owner during reload",
                         ));
                     }
-                    match draft.region_environments.iter_mut().find(|(id, _)| *id == env_id) {
+                    match draft
+                        .region_environments
+                        .iter_mut()
+                        .find(|(id, _)| *id == env_id)
+                    {
                         Some(slot) => slot.1 = profile,
-                        None => {
-                            if draft.region_environments.len()
-                                >= crate::region_engine::MAX_PROFILES_PER_OWNER
-                            {
-                                return Err(mlua::Error::runtime(format!(
-                                    "owner '{}' reached region environment limit ({})",
-                                    draft.owner,
-                                    crate::region_engine::MAX_PROFILES_PER_OWNER,
-                                )));
-                            }
-                            draft.region_environments.push((env_id, profile));
-                        }
+                        None => draft.region_environments.push((env_id, profile)),
                     }
                     return Ok(true);
                 }
@@ -364,10 +427,14 @@ pub(super) fn build_engine_api(
                 .activate_environment(env_id)
                 .ok_or_else(|| mlua::Error::runtime(format!("unknown region environment {env_id}")))?;
             log_region_selection(&format!(
-                "Selected region environment {env_id} (side={} m, controlRt={} px); native seams use the custom path",
+                "Selected region environment {env_id} (side={} m, layerVariant={}, controlRt={} px); native seams use the custom path",
                 profile.side_meters(),
-                profile.control_rt_side(),
+                profile.layer_variant(),
+                profile.layer_resolutions().control_rt_side,
             ));
+            if !profile.is_vanilla() {
+                log_region_selection(&profile.layer_resolutions().log_line(profile.side_meters()));
+            }
             lua.to_value_with(&profile, SERDE_NIL_OPTIONS)
         })?,
     )?;
@@ -467,6 +534,12 @@ pub(super) fn install_private_host_table(
     engine_subscriptions: Arc<EngineEventLuauRegistry>,
 ) -> Result<(), String> {
     let host = lua.create_table().map_err(|e| e.to_string())?;
+    if let Some(config) = crate::base_limits::host_config_table() {
+        let value = lua
+            .to_value_with(&config, SERDE_NIL_OPTIONS)
+            .map_err(|e| e.to_string())?;
+        host.set("config", value).map_err(|e| e.to_string())?;
+    }
 
     let values = lua.create_table().map_err(|e| e.to_string())?;
     values
@@ -661,6 +734,12 @@ pub(super) fn install_private_host_table(
     if allow_external_effects {
         install_net_and_system_bindings(lua, &host)?;
     }
+    install_update_bindings(lua, &host, allow_external_effects)?;
+    host.set(
+        "renderer",
+        super::renderer_bindings::build_host_renderer_api(lua).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
     install_engine_bindings(
         lua,
         &host,
@@ -688,6 +767,14 @@ fn install_mods_bindings(
                 lua.to_value_with(&b_list.list_mods(), SERDE_NIL_OPTIONS)
             })
             .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    let b_refresh = backend.clone();
+    mods_tbl
+        .set(
+            "refresh",
+            lua.create_function(move |lua, ()| action_result_to_lua(lua, b_refresh.refresh_mods()))
+                .map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
     let b_approve = backend.clone();
@@ -962,6 +1049,76 @@ fn install_net_and_system_bindings(lua: &Lua, host: &Table) -> Result<(), String
     host.set("system", sys_tbl).map_err(|e| e.to_string())
 }
 
+fn install_update_bindings(
+    lua: &Lua,
+    host: &Table,
+    allow_external_effects: bool,
+) -> Result<(), String> {
+    let updates = lua.create_table().map_err(|e| e.to_string())?;
+    updates
+        .set(
+            "check",
+            lua.create_function(
+                move |lua,
+                      (provider, mod_id, repository, channel, current_version): (
+                    String,
+                    String,
+                    String,
+                    String,
+                    String,
+                )| {
+                    let value = if allow_external_effects {
+                        crate::mod_updates::check(
+                            &provider,
+                            &mod_id,
+                            &repository,
+                            &channel,
+                            &current_version,
+                        )
+                    } else {
+                        serde_json::json!({
+                            "ok": false,
+                            "error": "update service is unavailable during staged validation"
+                        })
+                    };
+                    lua.to_value_with(&value, SERDE_NIL_OPTIONS)
+                },
+            )
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    updates
+        .set(
+            "install",
+            lua.create_function(move |lua, plan_id: String| {
+                let value = if allow_external_effects {
+                    crate::mod_updates::install(&plan_id)
+                } else {
+                    serde_json::json!({
+                        "ok": false,
+                        "error": "update service is unavailable during staged validation"
+                    })
+                };
+                lua.to_value_with(&value, SERDE_NIL_OPTIONS)
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    updates
+        .set(
+            "discard",
+            lua.create_function(move |_, plan_id: String| {
+                if allow_external_effects {
+                    crate::mod_updates::discard(&plan_id);
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+    host.set("updates", updates).map_err(|e| e.to_string())
+}
+
 fn install_windows_bindings(
     lua: &Lua,
     host: &Table,
@@ -973,15 +1130,22 @@ fn install_windows_bindings(
     win_tbl
         .set("supportsFrame", true)
         .map_err(|e| e.to_string())?;
-    win_tbl.set(
-        "invokeDevUi",
-        lua.create_function(move |_, (owner, window, mod_id, command): (String, String, String, String)| {
-            if !allow_external_effects {
-                return Ok("unavailable");
-            }
-            Ok(crate::app_windows::invoke_app_window_dev_ui(&owner, &window, &mod_id, &command))
-        }).map_err(|e| e.to_string())?,
-    ).map_err(|e| e.to_string())?;
+    win_tbl
+        .set(
+            "invokeDevUi",
+            lua.create_function(
+                move |_, (owner, window, mod_id, command): (String, String, String, String)| {
+                    if !allow_external_effects {
+                        return Ok("unavailable");
+                    }
+                    Ok(crate::app_windows::invoke_app_window_dev_ui(
+                        &owner, &window, &mod_id, &command,
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
     let rt_open = runtime.clone();
     let open_reload = reload_draft.clone();
     win_tbl
@@ -1010,26 +1174,34 @@ fn install_windows_bindings(
                 normalize_empty_array_collections(&mut raw_json);
                 let node = UiNode::from_value(raw_json).map_err(mlua::Error::runtime)?;
                 let spec = AppWindowSpec {
-                        window_id,
-                        owner_mod_id,
-                        owner_generation,
-                        title,
-                        width,
-                        height,
-                        min_width,
-                        min_height,
-                        frame,
-                        revision,
-                        node,
+                    window_id,
+                    owner_mod_id,
+                    owner_generation,
+                    inspection: match spec.get::<Value>("inspection")? {
+                        Value::Nil => false,
+                        Value::Boolean(enabled) => enabled,
+                        _ => return Err(mlua::Error::runtime("inspection must be a boolean")),
+                    },
+                    title,
+                    width,
+                    height,
+                    min_width,
+                    min_height,
+                    frame,
+                    revision,
+                    node,
                 };
                 if let Some(draft) = open_reload.lock().as_mut() {
-                    if spec.owner_mod_id != draft.owner || spec.owner_generation != draft.generation {
+                    if spec.owner_mod_id != draft.owner || spec.owner_generation != draft.generation
+                    {
                         return Err(mlua::Error::runtime("stale window owner during reload"));
                     }
                     draft.windows.insert(spec.window_id.clone(), spec);
                     Ok(revision)
                 } else {
-                    rt_open.upsert_app_window(spec).map_err(mlua::Error::runtime)
+                    rt_open
+                        .upsert_app_window(spec)
+                        .map_err(mlua::Error::runtime)
                 }
             })
             .map_err(|e| e.to_string())?,
@@ -1042,7 +1214,9 @@ fn install_windows_bindings(
             "close",
             lua.create_function(move |_, (owner_mod_id, window_id): (String, String)| {
                 if let Some(draft) = close_reload.lock().as_mut() {
-                    return Ok(draft.owner == owner_mod_id && draft.windows.remove(&window_id).is_some());
+                    return Ok(
+                        draft.owner == owner_mod_id && draft.windows.remove(&window_id).is_some()
+                    );
                 }
                 Ok(rt_close.close_app_window(&owner_mod_id, &window_id))
             })
@@ -1189,13 +1363,36 @@ mod region_environment_tests {
             registry.begin(mod_id, generation).unwrap();
         }
         let draft = Arc::new(Mutex::new(Some(ModReloadDraft::new("test.reload", 2))));
-        expose(&lua, &registry, "reloader", EngineOwner::Mod("test.reload".into(), 2), true, draft.clone());
-        expose(&lua, &registry, "foreign", EngineOwner::Mod("test.other".into(), 1), true, draft.clone());
-        expose(&lua, &registry, "stale", EngineOwner::Mod("test.reload".into(), 1), true, draft.clone());
+        expose(
+            &lua,
+            &registry,
+            "reloader",
+            EngineOwner::Mod("test.reload".into(), 2),
+            true,
+            draft.clone(),
+        );
+        expose(
+            &lua,
+            &registry,
+            "foreign",
+            EngineOwner::Mod("test.other".into(), 1),
+            true,
+            draft.clone(),
+        );
+        expose(
+            &lua,
+            &registry,
+            "stale",
+            EngineOwner::Mod("test.reload".into(), 1),
+            true,
+            draft.clone(),
+        );
 
-        lua.load("assert(reloader.registerRegionEnvironment(11, 4096, 256, 512, 512, 2048) == true)")
-            .exec()
-            .unwrap();
+        lua.load(
+            "assert(reloader.registerRegionEnvironment(11, 4096, 256, 512, 512, 2048) == true)",
+        )
+        .exec()
+        .unwrap();
         for name in ["foreign", "stale"] {
             let error = lua
                 .load(format!(
@@ -1212,46 +1409,77 @@ mod region_environment_tests {
         }
         let staged = draft.lock();
         let entries = &staged.as_ref().unwrap().region_environments;
-        assert_eq!(entries.len(), 1, "foreign registrations must not be attributed to the draft");
+        assert_eq!(
+            entries.len(),
+            1,
+            "foreign registrations must not be attributed to the draft"
+        );
         assert_eq!(entries[0].0, 11);
     }
 
-    /// Draft staging deduplicates by `environment_id` and enforces the per-owner cap.
+    /// Draft staging deduplicates by `environment_id` and is not capped at 64 per owner.
     #[test]
     fn reload_draft_deduplicates_and_caps_region_environments() {
         let lua = Lua::new();
         let registry = Arc::new(EngineEventLuauRegistry::new());
         registry.begin("test.cap", 1).unwrap();
         let draft = Arc::new(Mutex::new(Some(ModReloadDraft::new("test.cap", 1))));
-        expose(&lua, &registry, "cap", EngineOwner::Mod("test.cap".into(), 1), true, draft.clone());
+        expose(
+            &lua,
+            &registry,
+            "cap",
+            EngineOwner::Mod("test.cap".into(), 1),
+            true,
+            draft.clone(),
+        );
 
-        lua.load(r#"
+        lua.load(
+            r#"
             assert(cap.registerRegionEnvironment(5, 4096, 256, 512, 512, 2048) == true)
             assert(cap.registerRegionEnvironment(5, 8192, 512, 1024, 512, 2048) == true)
-        "#)
+        "#,
+        )
         .exec()
         .unwrap();
         {
             let staged = draft.lock();
             let entries = &staged.as_ref().unwrap().region_environments;
-            assert_eq!(entries.len(), 1, "the same environment_id must not stage twice");
+            assert_eq!(
+                entries.len(),
+                1,
+                "the same environment_id must not stage twice"
+            );
             assert_eq!(entries[0].0, 5);
-            assert_eq!(entries[0].1.side_meters(), 8192, "the last registration wins");
+            assert_eq!(
+                entries[0].1.side_meters(),
+                8192,
+                "the last registration wins"
+            );
         }
 
-        let limit = crate::region_engine::MAX_PROFILES_PER_OWNER;
-        lua.load(format!(r#"
-            for id = 1, {limit} do
+        // LMT-16: staging is dynamic; >64 distinct environment ids are accepted, and an invalid
+        // profile side is still rejected without disturbing the staged entry.
+        const STAGED: u64 = 96;
+        lua.load(format!(
+            r#"
+            for id = 1, {STAGED} do
                 assert(cap.registerRegionEnvironment(id, 4096, 256, 512, 512, 2048) == true)
             end
-            assert(not pcall(cap.registerRegionEnvironment, 4096, 4096, 256, 512, 512, 2048))
             assert(not pcall(cap.registerRegionEnvironment, 5, 3000, 256, 512, 512, 2048))
-        "#))
+        "#
+        ))
         .exec()
         .unwrap();
+        let staged = draft.lock();
+        let entries = &staged.as_ref().unwrap().region_environments;
+        assert_eq!(entries.len(), STAGED as usize);
         assert_eq!(
-            draft.lock().as_ref().unwrap().region_environments.len(),
-            limit
+            entries
+                .iter()
+                .find(|(id, _)| *id == 5)
+                .map(|(_, p)| p.side_meters()),
+            Some(4096),
+            "a rejected update keeps the previously staged profile"
         );
     }
 
@@ -1266,8 +1494,22 @@ mod region_environment_tests {
         registry.begin("test.owner", 1).unwrap();
         registry.begin("test.foreign", 1).unwrap();
         let drafts = Arc::new(Mutex::new(None));
-        expose(&lua, &registry, "own", EngineOwner::Mod("test.owner".into(), 1), true, drafts.clone());
-        expose(&lua, &registry, "other", EngineOwner::Mod("test.foreign".into(), 1), true, drafts.clone());
+        expose(
+            &lua,
+            &registry,
+            "own",
+            EngineOwner::Mod("test.owner".into(), 1),
+            true,
+            drafts.clone(),
+        );
+        expose(
+            &lua,
+            &registry,
+            "other",
+            EngineOwner::Mod("test.foreign".into(), 1),
+            true,
+            drafts.clone(),
+        );
         expose(&lua, &registry, "base", EngineOwner::Base, true, drafts);
 
         lua.load(format!(r#"
@@ -1292,7 +1534,9 @@ mod region_environment_tests {
             .exec()
             .unwrap_err();
         assert!(
-            error.to_string().contains("only the owner of region environment"),
+            error
+                .to_string()
+                .contains("only the owner of region environment"),
             "{error}"
         );
         assert_eq!(global.active_environment_id(), Some(OWN_ENV));
@@ -1306,7 +1550,9 @@ mod region_environment_tests {
         assert_eq!(global.active_environment_id(), Some(FOREIGN_ENV));
         let error = lua.load("own.clearRegionEnvironment()").exec().unwrap_err();
         assert!(
-            error.to_string().contains("only the owner of the selected region environment"),
+            error
+                .to_string()
+                .contains("only the owner of the selected region environment"),
             "{error}"
         );
         assert_eq!(global.active_environment_id(), Some(FOREIGN_ENV));
@@ -1314,7 +1560,9 @@ mod region_environment_tests {
         assert_eq!(global.active_environment_id(), None);
 
         // The owning mod clears its own selection again.
-        lua.load(format!("own.activateRegionEnvironment({OWN_ENV})")).exec().unwrap();
+        lua.load(format!("own.activateRegionEnvironment({OWN_ENV})"))
+            .exec()
+            .unwrap();
         lua.load("own.clearRegionEnvironment()").exec().unwrap();
         assert_eq!(global.active_environment_id(), None);
 
@@ -1330,7 +1578,14 @@ mod region_environment_tests {
         const ENV_ID: u64 = 4_000_000_000_000_001;
         let lua = Lua::new();
         let registry = Arc::new(EngineEventLuauRegistry::new());
-        expose(&lua, &registry, "staging", EngineOwner::Base, false, Arc::new(Mutex::new(None)));
+        expose(
+            &lua,
+            &registry,
+            "staging",
+            EngineOwner::Base,
+            false,
+            Arc::new(Mutex::new(None)),
+        );
         lua.load(format!(r#"
             assert(staging.registerRegionEnvironment({ENV_ID}, 4096, 256, 512, 512, 2048) == true)
             assert(staging.getRegionEnvironment({ENV_ID}) == nil)
@@ -1366,7 +1621,9 @@ mod engine_surface_tests {
         assert!(events.contains(&"engine.loading.stage".to_string()));
 
         let token: u64 = lua
-            .load(r#"return host.engine.subscribe("engine.loading.progress", function(payload) end)"#)
+            .load(
+                r#"return host.engine.subscribe("engine.loading.progress", function(payload) end)"#,
+            )
             .eval()
             .unwrap();
         assert_eq!(registry.subscription_count(), 1);
@@ -1420,7 +1677,9 @@ mod engine_surface_tests {
             lua.globals().set(name, api).unwrap();
         };
         let run = |source| lua.load(source).exec().unwrap();
-        let event = EngineEventPayload::loading_stage(simoder_scripting::engine_events::LoadingStage::Waiting);
+        let event = EngineEventPayload::loading_stage(
+            simoder_scripting::engine_events::LoadingStage::Waiting,
+        );
         expose("first", "test.first", 1);
         expose("other", "test.other", 1);
         run(r#"
@@ -1433,13 +1692,17 @@ mod engine_surface_tests {
             other.subscribe("engine.loading.stage", function() table.insert(seen, "other") end)
         "#);
         expose("candidate", "test.first", 2);
-        run(r#"candidate.subscribe("engine.loading.stage", function() error("rejected callback") end)"#);
+        run(
+            r#"candidate.subscribe("engine.loading.stage", function() error("rejected callback") end)"#,
+        );
         registry.finish("test.first", 2, false);
         assert!(registry.dispatch(&lua, &event).unwrap().is_empty());
         run(r#"assert(table.concat(seen, ",") == "first,other")"#);
         assert!(registry.enqueue(event));
         expose("replacement", "test.first", 3);
-        run(r#"replacement.subscribe("engine.loading.stage", function() table.insert(seen, "new") end)"#);
+        run(
+            r#"replacement.subscribe("engine.loading.stage", function() table.insert(seen, "new") end)"#,
+        );
         registry.finish("test.first", 3, true);
         registry.revoke("test.other");
         assert!(registry.drain(&lua).unwrap().is_empty());
@@ -1466,5 +1729,98 @@ mod engine_surface_tests {
             .unwrap_err();
         assert!(err.to_string().contains("unknown engine event"), "{err}");
         assert_eq!(registry.subscription_count(), 0);
+    }
+}
+
+#[cfg(test)]
+mod mods_refresh_binding_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::ModsUiSnapshot;
+
+    struct RefreshBackend {
+        calls: Arc<AtomicUsize>,
+        error: Option<String>,
+    }
+
+    impl ModsActionBackend for RefreshBackend {
+        fn list_mods(&self) -> ModsUiSnapshot {
+            ModsUiSnapshot {
+                native_mods: Vec::new(),
+                dev_ui_mods: Vec::new(),
+                authoring_mods: Vec::new(),
+                base_ready: true,
+                region_failures: Vec::new(),
+                load_failure: None,
+            }
+        }
+
+        fn approve_native(&self, _mod_id: &str, _sha256: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn deny_native(&self, _mod_id: &str, _sha256: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn revoke_native(&self, _mod_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn refresh_mods(&self) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match &self.error {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn set_enabled(&self, _mod_id: &str, _enabled: bool) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mods_refresh_binding_calls_backend_and_maps_action_result() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn ModsActionBackend> = Arc::new(RefreshBackend {
+            calls: Arc::clone(&calls),
+            error: None,
+        });
+        let lua = Lua::new();
+        let host = lua.create_table().unwrap();
+        install_mods_bindings(&lua, &host, &backend).unwrap();
+        lua.globals().set("host", host).unwrap();
+        lua.load(
+            r#"
+                local r = host.mods.refresh()
+                assert(type(r) == "table" and r.ok == true, "refresh must return ok=true")
+                local listed = host.mods.list()
+                assert(type(listed) == "table" and listed.baseReady == true)
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let failing: Arc<dyn ModsActionBackend> = Arc::new(RefreshBackend {
+            calls: Arc::clone(&calls),
+            error: Some("mods directory unreadable".into()),
+        });
+        let lua = Lua::new();
+        let host = lua.create_table().unwrap();
+        install_mods_bindings(&lua, &host, &failing).unwrap();
+        lua.globals().set("host", host).unwrap();
+        lua.load(
+            r#"
+                local r = host.mods.refresh()
+                assert(type(r) == "table" and r.ok == false, "failed refresh must return ok=false")
+                assert(r.error == "mods directory unreadable", "refresh error must be preserved")
+            "#,
+        )
+        .exec()
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

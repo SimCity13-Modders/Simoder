@@ -13,4 +13,4 @@ The private, platform-independent `AppendNativeBindingsStatus` helper adds only 
 
 Main runtime hooks retain their existing callback admission, process-retained originals, global close/drain, window/transport drain and dependent-resource shutdown responsibilities. Removing the optional observer does not establish universal process quiescence or permission to unload remaining hook code.
 
-The retired capture and lifecycle sources, fixture and build registrations are removed within their owning stage. Historical investigation and audit evidence remain in ignored `.analysis/` and Git history. Actual fresh x86 builds, surviving regressions and independent audit are separate requirements; isolated serialization tests are not gameplay or deployment acceptance.
+The retired capture and lifecycle sources, fixture and build registrations are removed within their owning stage. Historical investigation and audit evidence remain in ignored ignored investigation evidence and Git history. Actual fresh x86 builds, surviving regressions and independent audit are separate requirements; isolated serialization tests are not gameplay or deployment acceptance.

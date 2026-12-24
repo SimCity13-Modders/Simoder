@@ -10,8 +10,8 @@ The stage that replaces an implementation must remove the superseded code,
 call sites, build/install entries, configuration, dependencies and documentation
 within its owned scope. Do not postpone all cleanup until release stabilization.
 If removal requires a later migration stage, record the exact retained paths,
-reason, owning stage and removal criterion in `.analysis/`; keep the maintained
-architecture explicit about the remaining migration boundary. Such retention is
+reason, owning stage and removal criterion in ignored investigation evidence; keep
+the maintained architecture explicit about the remaining migration boundary. Such retention is
 temporary migration debt, not an accepted Beta compatibility requirement.
 
 Reuse canonical algorithms and contracts rather than creating parallel owners,
@@ -59,13 +59,13 @@ and the actual distribution candidate. Independent reviewers must assess:
   source cleanup or successful linking alone is insufficient evidence.
 
 Use suitable static analysis, source/call-site inspection and executed tests.
-A source file listed in CMake, a passing build or linker elimination does not
+A source file listed in a build script or manifest, a passing build or linker elimination does not
 prove absence of dead code. Replace tests for retired contracts with regression
 coverage of supported behavior; do not retain legacy implementations solely to
 keep their tests passing or weaken tests to hide regressions.
 
 Record findings, corrections, verification limits and exact candidate identities
-in `.analysis/`. Unresolved legacy, security or required-behavior findings block RC
+in ignored investigation evidence. Unresolved legacy, security or required-behavior findings block RC
 entry. An author cannot independently audit their own changes. Explicit human
 acceptance remains required under the applicable project acceptance rules.
 

@@ -14,8 +14,8 @@ An internal primitive is not automatically a public script API.
 
 | Layer | Responsibility |
 | --- | --- |
-| Simoder DLL | Low-level operations and verified entry points, native identity, execution/thread boundaries, grants, bounded dispatch and resource lifetime enforcement. |
-| Simoder-Base | Entirely project-authored Luau abstraction layer translating those primitives into high-level semantic APIs, lifecycle, UI and cooperation interfaces. |
+| Simoder DLL | Low-level operations and verified entry points, native identity, execution/thread boundaries, grants, bounded dispatch and resource lifetime enforcement. Per [ADR-0012](decisions/0012-host-built-mod-api-surface.md), the host builds the generic `api.*` tables for Base-hosted Luau in every build: host-built `api.renderer`, `api.settings`, `api.props`, `api.symbols`, `api.engine`, `api.hooks`, `api.time`, `api.keybinds`, `api.uiActions` and `api.assets`, plus the Base-served `api.ui`, `api.interfaces`, `api.windows`, `api.devTools` and `api.i18n` facades attached by the host. Standalone Luau/JS/TS VMs use the `simoder.*` namespace; `api.renderer`/`api.uiActions` are installed only for Base-hosted Luau in Alpha 0.4 (standalone parity pends a Product Owner decision). Interface resolution is two-tier: Base `mod-interfaces` owns Base-Luau exports, the host `InterfaceRegistry` owns standalone interfaces, and the host bridge resolves Base exports for external callers. |
+| Simoder-Base | Entirely project-authored Luau abstraction layer translating those primitives into high-level semantic APIs, lifecycle, UI presentation/composition and cooperation interfaces. Base owns UI element catalogues, layout/style composition, mods UI and game-behavior presentation (for example the Claim City row and intro skip), and consumes the host's generic primitives; it serves the `api.ui`, `api.interfaces`, `api.windows`, `api.devTools` and `api.i18n` per-mod facades the host attaches for Base-hosted Luau mods, and its `mod-interfaces` service is the authoritative broker for Base-Luau-to-Base-Luau exports ([ADR-0012](decisions/0012-host-built-mod-api-surface.md) §8). |
 | DevTools | Optional developer-facing functionality. MCP owns its protocol, transport and tool catalog; it consumes semantic base APIs and appropriate bounded native primitives. |
 | SDK | Canonical declarations and documentation for accepted public contracts, with conformance checks against the actual implementation. |
 
@@ -104,6 +104,15 @@ Report useful errors distinguishing unavailable capability, denied permission,
 invalid/expired context, readiness failure and operation failure. Do not expose
 credentials or privileged internal state through diagnostics. Native authority
 remains enforced by core; a Luau wrapper is not a replacement security boundary.
+
+## Per-mod settings facade
+
+The shipped per-mod settings surface (`api.settings` built by the host for Base-hosted Luau mods,
+`simoder.settings` in standalone script VMs, `SdSettingsApiV2` natively) follows the same boundary:
+it is bound to the caller's own-mod identity, exposes no cross-mod API and takes no `modId` parameter.
+Per [ADR-0012](decisions/0012-host-built-mod-api-surface.md), interface-only host-built tables are
+product API; Base owns only presentation/policy on top. See
+[mod-settings.md](../mod-settings.md) for storage, bounds and the MCP routes.
 
 ## Snapshots, tasks and callback experience
 

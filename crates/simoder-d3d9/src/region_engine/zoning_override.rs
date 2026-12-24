@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Private `cZoningGrid` `Override` consumer (`MiamiCenter/Simoder#48`, tracks `#41`).
+//! Private `cZoningGridOverride` consumer (tracks).
 //!
 //! The last piece of the `Override` path: the region engine owns the game `cZoningGrid` instance and
 //! a private one, and redirects the game grid's query calls to the private grid through the emitted
@@ -26,7 +26,7 @@ static GRID_SLOT: AtomicU32 = AtomicU32::new(0);
 
 /// Verified retail method lengths for the `cZoningGrid` seams an `Override` replaces.
 ///
-/// Each length ends exactly on the last `ret imm16` of the method (see `.analysis/abi/FINDINGS.md`);
+/// Each length ends exactly on the last `ret imm16` of the method;
 /// a method that no longer matches fails to relocate and is skipped.
 const OVERRIDE_SEAMS: &[(RegionSeam, usize)] = &[
     (RegionSeam::ZoningGridPointQuery, 0x266),

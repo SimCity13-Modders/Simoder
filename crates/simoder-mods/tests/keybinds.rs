@@ -41,33 +41,107 @@ fn chord_normalization_and_validation() {
 fn context_overlap_detects_mod_conflicts_accurately() {
     let mut reg = KeybindRegistry::new();
     let id_menu = reg
-        .register(make_desc("mod.a", "open_a", "Open A", "main_menu", Some("E")))
+        .register(make_desc(
+            "mod.a",
+            "open_a",
+            "Open A",
+            "main_menu",
+            Some("E"),
+        ))
         .unwrap();
     let id_build = reg
-        .register(make_desc("mod.b", "build_b", "Build B", "city.build", Some("E")))
+        .register(make_desc(
+            "mod.b",
+            "build_b",
+            "Build B",
+            "city.build",
+            Some("E"),
+        ))
         .unwrap();
 
     // Disjoint contexts (`main_menu` vs `city.build`) must NOT conflict.
     let snap1 = reg.snapshot();
     assert!(!snap1.iter().find(|e| e.id == id_menu).unwrap().has_conflict);
-    assert!(!snap1.iter().find(|e| e.id == id_build).unwrap().has_conflict);
+    assert!(
+        !snap1
+            .iter()
+            .find(|e| e.id == id_build)
+            .unwrap()
+            .has_conflict
+    );
 
     // Parent context (`city`) overlaps child (`city.build`) -> MUST conflict.
     let id_city = reg
         .register(make_desc("mod.c", "city_c", "City C", "city", Some("E")))
         .unwrap();
     let snap2 = reg.snapshot();
-    assert!(snap2.iter().find(|e| e.id == id_build).unwrap().has_conflict);
+    assert!(
+        snap2
+            .iter()
+            .find(|e| e.id == id_build)
+            .unwrap()
+            .has_conflict
+    );
     assert!(snap2.iter().find(|e| e.id == id_city).unwrap().has_conflict);
     assert!(!snap2.iter().find(|e| e.id == id_menu).unwrap().has_conflict);
 
     // Global context overlaps everything.
     let id_global = reg
-        .register(make_desc("mod.d", "global_d", "Global D", "global", Some("E")))
+        .register(make_desc(
+            "mod.d",
+            "global_d",
+            "Global D",
+            "global",
+            Some("E"),
+        ))
         .unwrap();
     let snap3 = reg.snapshot();
     assert!(snap3.iter().find(|e| e.id == id_menu).unwrap().has_conflict);
-    assert!(snap3.iter().find(|e| e.id == id_global).unwrap().has_conflict);
+    assert!(
+        snap3
+            .iter()
+            .find(|e| e.id == id_global)
+            .unwrap()
+            .has_conflict
+    );
+}
+
+/// One mod can reload its script or Dev UI bindings without replacing the other set.
+#[test]
+fn script_and_dev_ui_bindings_coexist_across_independent_reloads() {
+    let owner = "simoder.ui_inspector";
+    let window = make_desc(
+        owner,
+        "toggle_window",
+        "Open Inspector",
+        "global",
+        Some("Ctrl+Shift+I"),
+    );
+    let overlay = make_desc(
+        owner,
+        "toggle_overlay",
+        "Open Overlay",
+        "global",
+        Some("Ctrl+Alt+I"),
+    );
+    let mut registry = KeybindRegistry::new();
+    let window_id = registry.register(window.clone()).unwrap();
+    registry.rebind(&window_id, Some("Ctrl+Shift+J")).unwrap();
+    registry.replace_dev_ui(owner, [overlay.clone()]).unwrap();
+    assert_eq!(registry.snapshot().len(), 2);
+
+    registry = registry
+        .prepare_mod_replacement(owner, [window.clone()])
+        .unwrap();
+    assert_eq!(registry.snapshot().len(), 2);
+    assert!(registry.replace_dev_ui(owner, [window]).is_err());
+    assert_eq!(registry.snapshot().len(), 2);
+    assert_eq!(registry.revoke_dev_ui(owner), 1);
+    assert_eq!(registry.snapshot().len(), 1);
+    assert_eq!(
+        registry.effective_chord(&window_id).unwrap().canonical(),
+        "Ctrl+Shift+J"
+    );
 }
 
 #[test]
@@ -113,7 +187,10 @@ fn detects_vanilla_cheat_console_conflict_and_supports_rebind_reset_persistence(
     ))
     .unwrap();
     let map = reg2.effective_map_for_mod("simoder.ui_inspector");
-    assert_eq!(map.get("toggle_picker").map(String::as_str), Some("Ctrl+Alt+C"));
+    assert_eq!(
+        map.get("toggle_picker").map(String::as_str),
+        Some("Ctrl+Alt+C")
+    );
 
     // Unbind -> None.
     assert_eq!(reg2.rebind(&id, Some("")).unwrap(), None);

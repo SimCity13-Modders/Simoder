@@ -40,8 +40,8 @@ Size, latency, memory and dependency compliance require measurements, not assert
 
 | Owner | Responsibility |
 | --- | --- |
-| Simoder DLL | Verified VM/owner/target identities, scoped invocation and object handles, permission enforcement, bounded scheduling, lifetime, accounting and safe retirement. |
-| Simoder-Base | Public project-authored Luau APIs; hook ordering/body selection, events, timer/localization/utility semantics using narrow native primitives. No second scheduler or authority store. |
+| Simoder DLL | Verified VM/owner/target identities, scoped invocation and object handles, permission enforcement, bounded scheduling, lifetime, accounting and safe retirement; generic interface-only mod-facing tables, bounded timer/event scheduling primitives (`simoder.delayedCalls`, `simoder.events`), and the `InterfaceRegistry` used by standalone Luau/JS/TS/native runtimes per [ADR-0012](decisions/0012-host-built-mod-api-surface.md). Does not own Base-Luau interface exports or public mod event/timer policy. |
+| Simoder-Base | Public project-authored Luau APIs and policy; hook ordering/body selection, event/timer/localization/utility presentation built on the host primitives where exposed; owns the Base-Luau `mod-interfaces` broker. No second scheduler. Alpha 0.4 does not yet expose a public Base event/timer facade; the host primitives are the implemented layer. See [ADR-0012 §5 and §8](decisions/0012-host-built-mod-api-surface.md) for the two-tier interface ownership model. |
 | Simoder-SDK | Canonical public declarations, errors, examples, compatibility rules and conformance tests against actual behavior. |
 | DevTools/MCP | Consume these APIs and expose applicable diagnostics/tests; no ownership of the public Hooks implementation. |
 
@@ -132,6 +132,11 @@ budget cannot preempt an arbitrary blocking native call; exposed primitives rema
 bounded and reviewed. A-to-B-to-A reentry is an explicit proof obligation.
 
 ## Custom events, DelayedCalls and Utils
+
+Current Alpha 0.4 implementation: the host exposes bounded generic timer/event primitives to
+standalone VMs (`simoder.delayedCalls`, `simoder.events`); Simoder-Base does not yet expose the
+public Luau event/timer facade described below. The ownership split is host primitives vs Base
+policy/presentation (ADR-0012 §5), not a Base-only host implementation.
 
 Custom event names belong to their verified owner's namespace. RegisterHook,
 subscription, unsubscription, emission and return-valued events need versioned

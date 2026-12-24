@@ -23,7 +23,7 @@ Raw-resource activation remains gated by implemented capabilities; see
 ## Investigation records
 
 Put audits, experiments, screenshots, logs and per-build investigation narratives
-under ignored `.analysis/`. Preserve exact executable hashes, observation times
+under ignored ignored investigation evidence. Preserve exact executable hashes, observation times
 and confirmed versus inferred conclusions there. Historical attach/detach and
 injection results do not prove the current integrated DLL installation.
 

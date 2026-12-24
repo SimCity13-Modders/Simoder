@@ -2,7 +2,7 @@
 //!
 //! Real multi-city regions store one environment per city, so the region-wide scan reports
 //! [`SaveEnvironmentOutcome::Ambiguous`] there. The city slot the UI reports is what makes the join
-//! unambiguous (`MiamiCenter/Simoder#52`).
+//! unambiguous.
 
 use std::fs;
 
@@ -51,7 +51,10 @@ fn a_city_is_read_even_when_other_cities_disagree() {
     assert_eq!(first.outcome, SaveEnvironmentOutcome::Single(ENVIRONMENT_A));
     assert!(first.failures.is_empty());
     let second = scan_city_environments(root.path(), REGION, 1027).expect("city scan succeeds");
-    assert_eq!(second.outcome, SaveEnvironmentOutcome::Single(ENVIRONMENT_B));
+    assert_eq!(
+        second.outcome,
+        SaveEnvironmentOutcome::Single(ENVIRONMENT_B)
+    );
     assert!(second.failures.is_empty());
 }
 

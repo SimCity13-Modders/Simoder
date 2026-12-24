@@ -13,8 +13,8 @@ use simoder_core::{
 use strum::{EnumString, IntoStaticStr, VariantArray};
 
 use crate::config::{
-    BRIDGE_CLOCK_MAX_AGE_MS, BRIDGE_CLOCK_STALL_MS, RETAIL_EXE_SHARED_RET4_NOOP_RVA,
-    UI_EVENT_SPEED_CHANGED_ID, UI_SPEED_VALUE_PAUSED, UI_SPEED_VALUES_RUNNING,
+    RETAIL_EXE_SHARED_RET4_NOOP_RVA, UI_EVENT_SPEED_CHANGED_ID, UI_SPEED_VALUE_PAUSED,
+    UI_SPEED_VALUES_RUNNING, bridge_observer_limits,
 };
 use crate::types::CrashError;
 
@@ -136,10 +136,13 @@ impl BridgeTime {
         Some(is_paused)
     }
 
-    /// Return `Some(true)` if `periodTimes/0` advanced within `5000 ms`, `Some(false)` if stationary for `>= 3000 ms`, or `None` if stale.
+    /// Return `Some(true)` if `periodTimes/0` advanced within the configured max age, `Some(false)`
+    /// if stationary for at least the configured stall window, or `None` if stale. Both windows are
+    /// configured by [`crate::config::BridgeObserverLimits`].
     pub fn advancing(&self) -> Option<bool> {
+        let limits = bridge_observer_limits();
         let last = self.samples.last()?;
-        if self.last_seen_ms.abs_diff(last.time_ms) > BRIDGE_CLOCK_MAX_AGE_MS {
+        if self.last_seen_ms.abs_diff(last.time_ms) > limits.clock_max_age_ms {
             return None;
         }
         let before = self
@@ -148,7 +151,7 @@ impl BridgeTime {
             .rev()
             .skip(1)
             .find(|s| s.time_ms < last.time_ms)?;
-        if last.time_ms.abs_diff(before.time_ms) <= BRIDGE_CLOCK_MAX_AGE_MS
+        if last.time_ms.abs_diff(before.time_ms) <= limits.clock_max_age_ms
             && (last.seconds - before.seconds).abs() > f64::EPSILON
         {
             return Some(true);
@@ -156,17 +159,17 @@ impl BridgeTime {
         let mut same_since = last.time_ms;
         for sample in self.samples.iter().rev().skip(1) {
             if (sample.seconds - last.seconds).abs() > f64::EPSILON
-                || same_since.abs_diff(sample.time_ms) > BRIDGE_CLOCK_MAX_AGE_MS
+                || same_since.abs_diff(sample.time_ms) > limits.clock_max_age_ms
             {
                 break;
             }
             same_since = sample.time_ms;
         }
-        (last.time_ms.saturating_sub(same_since) >= BRIDGE_CLOCK_STALL_MS).then_some(false)
+        (last.time_ms.saturating_sub(same_since) >= limits.clock_stall_ms).then_some(false)
     }
 
     /// Annotate a bridge JSON record with `gameClockSeconds`, `gameClockSource`, and `gameClockAgeMs`
-    /// from the nearest `periodTimes/0` sample within `5000 ms`.
+    /// from the nearest `periodTimes/0` sample within the configured max age.
     pub fn annotate_row(&self, row: &mut JsonValue) {
         let Some(time_ms) = row["time"].as_i64() else {
             return;
@@ -213,6 +216,7 @@ fn decode_speed_paused(speed: &JsonValue) -> Option<bool> {
 }
 
 fn nearest_clock_sample(samples: &[ClockSample], time_ms: i64) -> Option<ClockSample> {
+    let max_age = bridge_observer_limits().clock_max_age_ms;
     let idx = samples.partition_point(|s| s.time_ms <= time_ms);
     idx.checked_sub(1)
         .and_then(|i| samples.get(i))
@@ -220,7 +224,7 @@ fn nearest_clock_sample(samples: &[ClockSample], time_ms: i64) -> Option<ClockSa
         .chain(samples.get(idx))
         .min_by_key(|s| s.time_ms.abs_diff(time_ms))
         .copied()
-        .filter(|s| s.time_ms.abs_diff(time_ms) <= BRIDGE_CLOCK_MAX_AGE_MS)
+        .filter(|s| s.time_ms.abs_diff(time_ms) <= max_age)
 }
 
 /// Classification of messages emitted by `ChromeClientEA::addMessageToConsole` (`EAWebKit.dll` 12.4.2.2.2).

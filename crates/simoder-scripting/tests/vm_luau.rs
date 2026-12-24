@@ -2,8 +2,9 @@
 
 mod common;
 
+use simoder_formats::{PropApplyStatus, PropScope, PropValue, Value};
 use simoder_scripting::{
-    AggregateMemoryPool, FloatObservation, PropCommandAction, PropHostAccess, ScriptError,
+    AggregateMemoryPool, PropCommandAction, PropHostAccess, PropObservation, ScriptError,
     ScriptModuleSource, ScriptRuntimeState, ScriptVm,
 };
 
@@ -57,7 +58,7 @@ fn luau_vm_lifecycle_require_logs_and_sandbox() {
     let mut vm = ScriptVm::spawn(
         mod_id("author.luau-demo", 1),
         &def,
-        PropHostAccess::Attached(host),
+        PropHostAccess::attached(host),
         &pool,
     )
     .unwrap();
@@ -95,7 +96,12 @@ fn luau_vm_require_rejects_cycles_and_traversal() {
             },
         ],
     );
-    let err = match ScriptVm::spawn(mod_id("author.cyclic", 1), &cyclic, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.cyclic", 1),
+        &cyclic,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("cyclic require must fail"),
         Err(err) => err,
     };
@@ -106,7 +112,12 @@ fn luau_vm_require_rejects_cycles_and_traversal() {
         r#"local x = require("../../secret"); return {}"#,
         vec![],
     );
-    let err = match ScriptVm::spawn(mod_id("author.escape", 2), &traversal, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.escape", 2),
+        &traversal,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("path traversal must fail"),
         Err(err) => err,
     };
@@ -120,13 +131,15 @@ fn luau_vm_props_observations_rollback_and_on_disable_guard() {
     host.insert(
         sample_tgi(),
         0x09AE_19D7,
-        FloatObservation {
-            value: 345.0,
-            vanilla: 200.0,
+        PropObservation {
+            value: PropValue::Scalar(Value::Float(345.0)),
+            vanilla: Some(PropValue::Scalar(Value::Float(200.0))),
+            live: false,
             observed_at_unix_ms: 1_700_000_000_000,
             generation: 7,
             instances: 2,
-            status: "active".into(),
+            status: PropApplyStatus::Active,
+            scope: PropScope::Definition,
         },
     );
 
@@ -154,18 +167,21 @@ fn luau_vm_props_observations_rollback_and_on_disable_guard() {
     let mut vm = ScriptVm::spawn(
         mod_id("author.luau-props", 1),
         &def,
-        PropHostAccess::Attached(host),
+        PropHostAccess::attached(host),
         &pool,
     )
     .unwrap();
     vm.commit().unwrap();
     let enable_cmds = vm.take_patch_commands();
     assert_eq!(enable_cmds.len(), 1);
-    assert_eq!(enable_cmds[0].action, PropCommandAction::SetFloat(450.0));
+    assert_eq!(enable_cmds[0].action, PropCommandAction::set_float(450.0));
 
     let tick_err = vm.tick(0.05).unwrap_err();
     assert!(matches!(tick_err, ScriptError::InvocationFailed(_)));
-    assert!(vm.take_patch_commands().is_empty(), "failed tick must roll back commands");
+    assert!(
+        vm.take_patch_commands().is_empty(),
+        "failed tick must roll back commands"
+    );
 
     let disable_err = vm.stop();
     assert!(
@@ -193,7 +209,12 @@ fn luau_vm_enforces_memory_cap_and_timeout_budget() {
     );
     mem_def.limits.memory_bytes = 2 * 1024 * 1024;
     mem_def.limits.budget_ms = 20;
-    let err = match ScriptVm::spawn(mod_id("author.luau-oom", 1), &mem_def, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.luau-oom", 1),
+        &mem_def,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("2 MiB allocation bomb must hit OOM"),
         Err(err) => err,
     };
@@ -208,7 +229,12 @@ fn luau_vm_enforces_memory_cap_and_timeout_budget() {
         vec![],
     );
     spin_def.limits.budget_ms = 1;
-    let err = match ScriptVm::spawn(mod_id("author.luau-spin", 2), &spin_def, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.luau-spin", 2),
+        &spin_def,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("infinite loop must exceed 1 ms budget"),
         Err(err) => err,
     };

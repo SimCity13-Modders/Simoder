@@ -2,7 +2,7 @@
 //! custom events, and generational [`ProxyArena`] objects.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -15,7 +15,33 @@ use crate::scheduler::{SchedulerState, retire_active_vm};
 use crate::types::{FaultPolicy, ModIdentity, ScriptError};
 use crate::vm::CrossModHost;
 
+/// Default per-frame cross-mod chain execution budget in milliseconds.
 const CROSS_MOD_CHAIN_BUDGET_MS: u64 = 50;
+/// Environment override for the cross-mod chain budget (`SIMODER_CROSS_MOD_CHAIN_BUDGET_MS`).
+pub const CROSS_MOD_CHAIN_BUDGET_ENV: &str = "SIMODER_CROSS_MOD_CHAIN_BUDGET_MS";
+/// Smallest accepted cross-mod chain budget in milliseconds.
+pub const MIN_CROSS_MOD_CHAIN_BUDGET_MS: u64 = 1;
+/// Largest accepted cross-mod chain budget in milliseconds (safety ceiling for a stalled chain).
+pub const MAX_CROSS_MOD_CHAIN_BUDGET_MS: u64 = 5_000;
+
+/// Parse a cross-mod chain budget override; absent/invalid values use the default and accepted
+/// values clamp to the documented safety range.
+pub fn cross_mod_chain_budget_ms_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(CROSS_MOD_CHAIN_BUDGET_MS, |ms| {
+            ms.clamp(MIN_CROSS_MOD_CHAIN_BUDGET_MS, MAX_CROSS_MOD_CHAIN_BUDGET_MS)
+        })
+}
+
+/// Effective process-lifetime cross-mod chain budget in milliseconds.
+pub fn cross_mod_chain_budget_ms() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let value = std::env::var(CROSS_MOD_CHAIN_BUDGET_ENV).ok();
+        cross_mod_chain_budget_ms_from(value.as_deref())
+    })
+}
 
 pub(crate) fn new_cross_mod_host(state: Arc<Mutex<SchedulerState>>) -> Arc<dyn CrossModHost> {
     Arc::new(SchedulerCrossModHost { state })
@@ -57,7 +83,9 @@ impl CrossModHost for SchedulerCrossModHost {
     ) -> Result<EventKey, ScriptError> {
         let mut state = self.state.lock();
         ensure_owner_live(&state, owner)?;
-        state.events.register_event(owner.clone(), event_name, schema)
+        state
+            .events
+            .register_event(owner.clone(), event_name, schema)
     }
 
     fn subscribe_event(
@@ -104,7 +132,7 @@ impl CrossModHost for SchedulerCrossModHost {
             state.frames.push_frame(
                 target,
                 emitter.clone(),
-                Some(Instant::now() + Duration::from_millis(CROSS_MOD_CHAIN_BUDGET_MS)),
+                Some(Instant::now() + Duration::from_millis(cross_mod_chain_budget_ms())),
             )?;
             (
                 expects_return,
@@ -117,7 +145,12 @@ impl CrossModHost for SchedulerCrossModHost {
 
         let mut outcome = EventEmitOutcome::default();
         for (sub_id, cb_id) in targets {
-            let remaining_ms = self.state.lock().frames.remaining_ms().map(|ms| ms.max(1) as u32);
+            let remaining_ms = self
+                .state
+                .lock()
+                .frames
+                .remaining_ms()
+                .map(|ms| ms.max(1) as u32);
             let maybe_vm = {
                 let mut state = self.state.lock();
                 if state.shutting_down
@@ -167,7 +200,9 @@ impl CrossModHost for SchedulerCrossModHost {
                     if fault_policy == FaultPolicy::Dev {
                         return Err(err);
                     }
-                    outcome.diagnostics.push(format!("{}: {err}", sub_id.mod_id));
+                    outcome
+                        .diagnostics
+                        .push(format!("{}: {err}", sub_id.mod_id));
                 }
             }
         }
@@ -181,10 +216,11 @@ impl CrossModHost for SchedulerCrossModHost {
         version: u32,
         methods: Vec<String>,
     ) -> Result<(), ScriptError> {
-        let mut state = self.state.lock();
+        let state = self.state.lock();
         ensure_owner_live(&state, owner)?;
         state
             .interfaces
+            .lock()
             .register(owner.clone(), name, version, methods)?;
         Ok(())
     }
@@ -197,7 +233,11 @@ impl CrossModHost for SchedulerCrossModHost {
     ) -> Result<InterfaceDescriptor, ScriptError> {
         let external = {
             let state = self.state.lock();
-            if let Ok(desc) = state.interfaces.resolve(target_mod_id, name, min_version) {
+            if let Ok(desc) = state
+                .interfaces
+                .lock()
+                .resolve(target_mod_id, name, min_version)
+            {
                 return Ok(desc);
             }
             state.external_cross_mod.clone()
@@ -224,7 +264,11 @@ impl CrossModHost for SchedulerCrossModHost {
         let (maybe_vm, external, remaining_ms) = {
             let mut state = self.state.lock();
             ensure_owner_live(&state, caller)?;
-            let desc = state.interfaces.resolve(target_mod_id, name, None).ok();
+            let desc = state
+                .interfaces
+                .lock()
+                .resolve(target_mod_id, name, None)
+                .ok();
             if let Some(desc) = desc {
                 if desc.owner.generation.get() != expected_gen {
                     return Err(ScriptError::StaleHandle(format!(
@@ -244,15 +288,20 @@ impl CrossModHost for SchedulerCrossModHost {
                 state.frames.push_frame(
                     target,
                     caller.clone(),
-                    Some(Instant::now() + Duration::from_millis(CROSS_MOD_CHAIN_BUDGET_MS)),
+                    Some(Instant::now() + Duration::from_millis(cross_mod_chain_budget_ms())),
                 )?;
                 let remaining_ms = state.frames.remaining_ms().map(|ms| ms.max(1) as u32);
-                let vm = state.active_vms.remove(target_mod_id).ok_or(
-                    ScriptError::ReentryLimitExceeded {
+                if let Some(vm) = state.active_vms.remove(target_mod_id) {
+                    (Some((vm, desc.owner)), None, remaining_ms)
+                } else if let Some(ext) = state.external_cross_mod.clone() {
+                    // The target interface is registered in the shared host registry but is owned
+                    // by an external runtime (Simoder-Base Luau host): route to its bridge.
+                    (None, Some(ext), None)
+                } else {
+                    return Err(ScriptError::ReentryLimitExceeded {
                         max_depth: crate::config::MAX_CROSS_VM_REENTRY_DEPTH,
-                    },
-                )?;
-                (Some((vm, desc.owner)), None, remaining_ms)
+                    });
+                }
             } else if let Some(ext) = state.external_cross_mod.clone() {
                 let target = HookTargetId {
                     target_mod_id: target_mod_id.to_owned(),
@@ -261,7 +310,7 @@ impl CrossModHost for SchedulerCrossModHost {
                 state.frames.push_frame(
                     target,
                     caller.clone(),
-                    Some(Instant::now() + Duration::from_millis(CROSS_MOD_CHAIN_BUDGET_MS)),
+                    Some(Instant::now() + Duration::from_millis(cross_mod_chain_budget_ms())),
                 )?;
                 (None, Some(ext), None)
             } else {
@@ -317,13 +366,18 @@ impl CrossModHost for SchedulerCrossModHost {
     fn proxy_get(&self, handle: &ProxyHandle, field: &str) -> Result<HookValue, ScriptError> {
         let state = self.state.lock();
         ensure_owner_live(&state, &handle.owner)?;
-        let node = state.arena.get(handle.object_key).ok_or_else(|| {
-            ScriptError::StaleHandle("proxy object was retired or freed".into())
-        })?;
+        let node = state
+            .arena
+            .get(handle.object_key)
+            .ok_or_else(|| ScriptError::StaleHandle("proxy object was retired or freed".into()))?;
         if node.owner != handle.owner {
             return Err(ScriptError::StaleHandle("proxy owner mismatch".into()));
         }
-        Ok(node.fields.get(field).cloned().unwrap_or_else(HookValue::nil))
+        Ok(node
+            .fields
+            .get(field)
+            .cloned()
+            .unwrap_or_else(HookValue::nil))
     }
 
     fn proxy_set(
@@ -334,9 +388,10 @@ impl CrossModHost for SchedulerCrossModHost {
     ) -> Result<(), ScriptError> {
         let mut state = self.state.lock();
         ensure_owner_live(&state, &handle.owner)?;
-        let node = state.arena.get_mut(handle.object_key).ok_or_else(|| {
-            ScriptError::StaleHandle("proxy object was retired or freed".into())
-        })?;
+        let node = state
+            .arena
+            .get_mut(handle.object_key)
+            .ok_or_else(|| ScriptError::StaleHandle("proxy object was retired or freed".into()))?;
         if node.owner != handle.owner {
             return Err(ScriptError::StaleHandle("proxy owner mismatch".into()));
         }
@@ -352,18 +407,20 @@ impl CrossModHost for SchedulerCrossModHost {
     fn proxy_has(&self, handle: &ProxyHandle, field: &str) -> Result<bool, ScriptError> {
         let state = self.state.lock();
         ensure_owner_live(&state, &handle.owner)?;
-        let node = state.arena.get(handle.object_key).ok_or_else(|| {
-            ScriptError::StaleHandle("proxy object was retired or freed".into())
-        })?;
+        let node = state
+            .arena
+            .get(handle.object_key)
+            .ok_or_else(|| ScriptError::StaleHandle("proxy object was retired or freed".into()))?;
         Ok(node.fields.contains_key(field))
     }
 
     fn proxy_keys(&self, handle: &ProxyHandle) -> Result<Vec<String>, ScriptError> {
         let state = self.state.lock();
         ensure_owner_live(&state, &handle.owner)?;
-        let node = state.arena.get(handle.object_key).ok_or_else(|| {
-            ScriptError::StaleHandle("proxy object was retired or freed".into())
-        })?;
+        let node = state
+            .arena
+            .get(handle.object_key)
+            .ok_or_else(|| ScriptError::StaleHandle("proxy object was retired or freed".into()))?;
         Ok(node.fields.keys().cloned().collect())
     }
 
@@ -373,9 +430,10 @@ impl CrossModHost for SchedulerCrossModHost {
     ) -> Result<BTreeMap<String, HookValue>, ScriptError> {
         let state = self.state.lock();
         ensure_owner_live(&state, &handle.owner)?;
-        let node = state.arena.get(handle.object_key).ok_or_else(|| {
-            ScriptError::StaleHandle("proxy object was retired or freed".into())
-        })?;
+        let node = state
+            .arena
+            .get(handle.object_key)
+            .ok_or_else(|| ScriptError::StaleHandle("proxy object was retired or freed".into()))?;
         Ok(node.fields.clone())
     }
 
@@ -389,5 +447,70 @@ impl CrossModHost for SchedulerCrossModHost {
                 state.arena.retire_frame(fid);
             }
         }
+    }
+
+    fn invoke_native_hook(
+        &self,
+        owner: &ModIdentity,
+        callback_id: &str,
+    ) -> Result<(), ScriptError> {
+        let mut state = self.state.try_lock().ok_or_else(|| {
+            ScriptError::SchedulerError(format!(
+                "script scheduler is busy; native hook callback for '{}' skipped (fail-closed)",
+                owner.mod_id
+            ))
+        })?;
+        if state.shutting_down
+            || state.active_generations.get(&owner.mod_id) != Some(&owner.generation)
+        {
+            return Err(ScriptError::StaleHandle(format!(
+                "mod '{}' generation {} is not an active VM owner",
+                owner.mod_id, owner.generation
+            )));
+        }
+        let Some(mut vm) = state.active_vms.remove(&owner.mod_id) else {
+            return Err(ScriptError::SchedulerError(format!(
+                "VM for '{}' is busy; native hook callback skipped (fail-closed)",
+                owner.mod_id
+            )));
+        };
+        drop(state);
+        let result = vm.call_native_hook(callback_id);
+        let mut state = self.state.lock();
+        if state.shutting_down
+            || state.active_generations.get(&owner.mod_id) != Some(&owner.generation)
+        {
+            drop(state);
+            let _ = retire_active_vm(vm);
+        } else {
+            state.active_vms.insert(owner.mod_id.clone(), vm);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_mod_chain_budget_is_configurable_with_safety_clamps() {
+        assert_eq!(
+            cross_mod_chain_budget_ms_from(None),
+            CROSS_MOD_CHAIN_BUDGET_MS
+        );
+        assert_eq!(
+            cross_mod_chain_budget_ms_from(Some("invalid")),
+            CROSS_MOD_CHAIN_BUDGET_MS
+        );
+        assert_eq!(cross_mod_chain_budget_ms_from(Some("250")), 250);
+        assert_eq!(
+            cross_mod_chain_budget_ms_from(Some("0")),
+            MIN_CROSS_MOD_CHAIN_BUDGET_MS
+        );
+        assert_eq!(
+            cross_mod_chain_budget_ms_from(Some("999999")),
+            MAX_CROSS_MOD_CHAIN_BUDGET_MS
+        );
     }
 }

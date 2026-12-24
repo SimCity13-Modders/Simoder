@@ -33,6 +33,9 @@ pub fn load_enabled_state(path: &Path) -> Result<Vec<String>, ModError> {
 ///
 /// Enforces [`config::MAX_ENABLED_STATE_IDS`], rejects invalid or duplicate IDs, and publishes through
 /// [`simoder_formats::write_atomic`] (parent directories created, temp file fsynced, then persisted).
+///
+/// This is a whole-document replace; callers that mutate a single mod must use
+/// [`merge_enabled_order`] first so entries written by another component are never dropped.
 pub fn save_enabled_state(path: &Path, enabled: &[String]) -> Result<(), ModError> {
     if enabled.len() > config::MAX_ENABLED_STATE_IDS {
         return Err(ModError::ManifestValidation(format!(
@@ -48,6 +51,28 @@ pub fn save_enabled_state(path: &Path, enabled: &[String]) -> Result<(), ModErro
     encoded.push('\n');
     write_atomic(path, encoded.as_bytes())?;
     Ok(())
+}
+
+/// Merge the persisted enabled list with in-memory intent and the candidate active order.
+///
+/// Ordering preserves `current` (the on-disk list, including entries written outside the manager),
+/// then appends `enabled` and `retained` entries that are not already present, and finally drops
+/// every entry named in `removed`. Duplicates are removed defensively; the result still goes through
+/// [`save_enabled_state`] validation before it is written.
+pub fn merge_enabled_order(
+    current: &[String],
+    enabled: &[String],
+    retained: &[String],
+    removed: &[String],
+) -> Vec<String> {
+    let mut merged = Vec::with_capacity(current.len() + enabled.len() + retained.len());
+    for id in current.iter().chain(enabled).chain(retained) {
+        if !merged.contains(id) {
+            merged.push(id.clone());
+        }
+    }
+    merged.retain(|id| !removed.contains(id));
+    merged
 }
 
 fn validate_enabled_list(enabled: &[String]) -> Result<(), ModError> {

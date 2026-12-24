@@ -87,7 +87,6 @@ window.__simoderGameRpcResolve = function (requestId, ok, payload) {
 <meta charset="utf-8" />
 <base href="/" />
 <title>{title_esc}</title>
-<link rel="stylesheet" href="/game/css/bundle.css" />
 <style>
 html, body, .simoder-app-window-slot {{
     margin: 0;
@@ -564,7 +563,9 @@ mod tests {
     fn frame_drag_accepts_header_descendants_without_capturing_buttons() {
         let html = render_app_window_html("test.main", "Test", None);
         let (_, script) = html.split_once("function __simoderFindDragTarget").unwrap();
-        let (helpers_and_handlers, _) = script.split_once("\nfunction __simoderReportError").unwrap();
+        let (helpers_and_handlers, _) = script
+            .split_once("\nfunction __simoderReportError")
+            .unwrap();
         let javascript = format!("function __simoderFindDragTarget{helpers_and_handlers}");
         let runtime = rquickjs::Runtime::new().unwrap();
         let context = rquickjs::Context::full(&runtime).unwrap();
@@ -600,7 +601,10 @@ mod tests {
             Some(r#"{"op":"sync","text":"</script>"}"#),
         );
         assert!(html.contains("<base href=\"/\" />"));
-        assert!(html.contains("<link rel=\"stylesheet\" href=\"/game/css/bundle.css\" />"));
+        assert!(
+            !html.contains("/game/css/bundle.css"),
+            "Base composes game CSS from raw assets"
+        );
         assert!(html.contains("<script src=\"/game/js/scrui.js\"></script>"));
         assert!(html.contains("window.scrui.Initialize(null, true);"));
         assert!(html.contains("<script src=\"/applicator.js\"></script>"));

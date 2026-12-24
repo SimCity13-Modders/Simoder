@@ -1,13 +1,14 @@
 //! Strongly typed domain errors, single-source `strum` enums, manifest definitions,
 //! asset declarations, and mod UI state snapshots for `simoder-mods`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_with::DeserializeFromStr;
 use simoder_core::{CoreError, Tgi, hex, parse_tgi};
-use simoder_formats::FormatError;
+use simoder_formats::{FormatError, PropType, PropValue, Value as ScPropValue};
 use strum::{EnumString, IntoStaticStr, VariantArray};
 
 use crate::config::{
@@ -125,7 +126,7 @@ impl fmt::Display for ModState {
     }
 }
 
-/// Deterministic arithmetic operation applied by a scalar float property patch.
+/// Deterministic operation applied by a declarative property patch.
 #[derive(
     Debug,
     Clone,
@@ -175,17 +176,116 @@ impl PatchOperation {
     IntoStaticStr,
     VariantArray,
 )]
-#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
-#[serde(rename_all = "lowercase")]
+#[strum(ascii_case_insensitive)]
 pub enum PropertyValueType {
-    /// 32-bit IEEE-754 scalar float (`sc_properties::PropType::Float`, `0x000D0000` runtime metadata).
+    /// Boolean value (`PropType::Bool`, `1`).
+    #[strum(serialize = "bool", to_string = "bool")]
+    #[serde(rename = "bool")]
+    Bool,
+    /// Signed 32-bit integer (`PropType::Int32`, `9`).
+    #[strum(serialize = "int32", to_string = "int32")]
+    #[serde(rename = "int32")]
+    Int32,
+    /// Unsigned 32-bit integer (`PropType::UInt32`, `10`).
+    #[strum(serialize = "uint32", to_string = "uint32")]
+    #[serde(rename = "uint32")]
+    UInt32,
+    /// 32-bit IEEE-754 scalar float (`PropType::Float`, `13`, `0x000D0000` runtime metadata).
+    #[strum(serialize = "float", serialize = "float32", to_string = "float")]
+    #[serde(rename = "float", alias = "float32")]
     Float,
+    /// Narrow UTF-8 string (`PropType::String8`, `18`).
+    #[strum(serialize = "string8", to_string = "string8")]
+    #[serde(rename = "string8")]
+    String8,
+    /// UTF-16 string (`PropType::String16`, `19`).
+    #[strum(serialize = "string16", to_string = "string16")]
+    #[serde(rename = "string16")]
+    String16,
+    /// Three-word TGI key (`PropType::Key`, `32`).
+    #[strum(serialize = "key", to_string = "key")]
+    #[serde(rename = "key")]
+    Key,
+    /// Locale text reference (`PropType::Text`, `34`).
+    #[strum(serialize = "text", to_string = "text")]
+    #[serde(rename = "text")]
+    Text,
+    /// Two-component float vector (`PropType::Vector2`, `48`).
+    #[strum(serialize = "vector2", to_string = "vector2")]
+    #[serde(rename = "vector2")]
+    Vector2,
+    /// Three-component float vector (`PropType::Vector3`, `49`).
+    #[strum(serialize = "vector3", to_string = "vector3")]
+    #[serde(rename = "vector3")]
+    Vector3,
+    /// RGB colour (`PropType::ColorRgb`, `50`).
+    #[strum(serialize = "colorRgb", to_string = "colorRgb")]
+    #[serde(rename = "colorRgb", alias = "colorrgb")]
+    ColorRgb,
+    /// Four-component float vector (`PropType::Vector4`, `51`).
+    #[strum(serialize = "vector4", to_string = "vector4")]
+    #[serde(rename = "vector4")]
+    Vector4,
+    /// RGBA colour (`PropType::ColorRgba`, `52`).
+    #[strum(serialize = "colorRgba", to_string = "colorRgba")]
+    #[serde(rename = "colorRgba", alias = "colorrgba")]
+    ColorRgba,
+    /// Affine transform payload (`PropType::Transform`, `56`).
+    #[strum(serialize = "transform", to_string = "transform")]
+    #[serde(rename = "transform")]
+    Transform,
+    /// Bounding box payload (`PropType::BoundingBox`, `57`).
+    #[strum(serialize = "bbox", serialize = "boundingBox", to_string = "bbox")]
+    #[serde(rename = "bbox", alias = "boundingBox")]
+    BoundingBox,
 }
 
 impl PropertyValueType {
-    /// Return the canonical lowercase type name (`"float"`).
+    /// Return the canonical kind name (`"float"`, `"colorRgb"`, `"bbox"`, ...).
     pub fn as_str(self) -> &'static str {
         self.into()
+    }
+
+    /// Convert this manifest type into its `sc_properties::PropType`.
+    pub const fn to_prop_type(self) -> PropType {
+        match self {
+            Self::Bool => PropType::Bool,
+            Self::Int32 => PropType::Int32,
+            Self::UInt32 => PropType::UInt32,
+            Self::Float => PropType::Float,
+            Self::String8 => PropType::String8,
+            Self::String16 => PropType::String16,
+            Self::Key => PropType::Key,
+            Self::Text => PropType::Text,
+            Self::Vector2 => PropType::Vector2,
+            Self::Vector3 => PropType::Vector3,
+            Self::ColorRgb => PropType::ColorRgb,
+            Self::Vector4 => PropType::Vector4,
+            Self::ColorRgba => PropType::ColorRgba,
+            Self::Transform => PropType::Transform,
+            Self::BoundingBox => PropType::BoundingBox,
+        }
+    }
+
+    /// Convert a `sc_properties::PropType` into its manifest type.
+    pub const fn from_prop_type(prop_type: PropType) -> Self {
+        match prop_type {
+            PropType::Bool => Self::Bool,
+            PropType::Int32 => Self::Int32,
+            PropType::UInt32 => Self::UInt32,
+            PropType::Float => Self::Float,
+            PropType::String8 => Self::String8,
+            PropType::String16 => Self::String16,
+            PropType::Key => Self::Key,
+            PropType::Text => Self::Text,
+            PropType::Vector2 => Self::Vector2,
+            PropType::Vector3 => Self::Vector3,
+            PropType::ColorRgb => Self::ColorRgb,
+            PropType::Vector4 => Self::Vector4,
+            PropType::ColorRgba => Self::ColorRgba,
+            PropType::Transform => Self::Transform,
+            PropType::BoundingBox => Self::BoundingBox,
+        }
     }
 }
 
@@ -299,6 +399,20 @@ pub enum RuntimeCapability {
     #[strum(to_string = "resource.replace")]
     #[serde(rename = "resource.replace")]
     ResourceReplace,
+    /// Permission to supply renderer shader packs and select them through the host renderer
+    /// bridge (`"renderer.shader"`). Declaring the capability and enabling the mod is the consent
+    /// decision; the host still validates every pack strictly and fails closed to retail.
+    #[strum(to_string = "renderer.shader")]
+    #[serde(rename = "renderer.shader")]
+    RendererShader,
+    /// Permission to read retained/live `0x00B1B104` PROP values through host APIs (`"props.read"`).
+    #[strum(to_string = "props.read")]
+    #[serde(rename = "props.read")]
+    PropsRead,
+    /// Permission to publish `0x00B1B104` PROP overrides through host APIs (`"props.write"`).
+    #[strum(to_string = "props.write")]
+    #[serde(rename = "props.write")]
+    PropsWrite,
 }
 
 impl RuntimeCapability {
@@ -361,7 +475,7 @@ impl ModFingerprint {
 /// Descriptive metadata header declared under `[metadata]` in `mod.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModManifest {
-    /// Globally unique canonical mod identifier (for example `"dawid.better-sanitizer"`).
+    /// Globally unique canonical mod identifier (for example `"example.better-sanitizer"`).
     pub id: String,
     /// Human-readable display name.
     pub name: String,
@@ -393,14 +507,80 @@ pub struct PropertySymbolOrigin {
 pub struct PropertyPatch {
     /// FNV-1 property identifier hash inside the target `0x00B1B104` PROP list.
     pub property_id: u32,
-    /// Validated property type (currently [`PropertyValueType::Float`]).
+    /// Declared property type matching [`PropertyPatch::value`].
     pub value_type: PropertyValueType,
-    /// Arithmetic operation to evaluate against the base float value.
+    /// Operation to evaluate against the base property value.
     pub operation: PatchOperation,
-    /// Finite IEEE-754 `f32` operand for `operation`.
-    pub value: f32,
+    /// Validated typed scalar or array operand for `operation`.
+    pub value: PropValue,
     /// Resolved symbol alias and provenance when specified via `[symbols.properties]`.
-    pub symbol: Option<PropertySymbolOrigin>,
+    pub symbol_origin: Option<PropertySymbolOrigin>,
+}
+
+impl PropertyPatch {
+    /// Validate value bounds, declared type compatibility, and operation/type eligibility.
+    pub fn validate(&self) -> Result<(), ModError> {
+        self.value.validate().map_err(|err| {
+            ModError::PatchValidation(format!("patch property 0x{:08X}: {err}", self.property_id))
+        })?;
+        if self.value.prop_type() != self.value_type.to_prop_type() {
+            return Err(ModError::PatchValidation(format!(
+                "patch property 0x{:08X} declares type '{}' but value has type '{}'",
+                self.property_id,
+                self.value_type.as_str(),
+                self.value.kind_name()
+            )));
+        }
+        match self.operation {
+            PatchOperation::Set => Ok(()),
+            PatchOperation::Add
+            | PatchOperation::Subtract
+            | PatchOperation::Multiply
+            | PatchOperation::Divide => {
+                if self.value.is_array() {
+                    return Err(ModError::PatchValidation(format!(
+                        "patch property 0x{:08X}: operation '{}' does not support array values",
+                        self.property_id,
+                        self.operation.as_str()
+                    )));
+                }
+                if !matches!(
+                    self.value_type,
+                    PropertyValueType::Float | PropertyValueType::Int32 | PropertyValueType::UInt32
+                ) {
+                    return Err(ModError::PatchValidation(format!(
+                        "patch property 0x{:08X}: operation '{}' is only supported for numeric scalar types",
+                        self.property_id,
+                        self.operation.as_str()
+                    )));
+                }
+                if self.operation == PatchOperation::Divide {
+                    let is_zero = matches!(
+                        &self.value,
+                        PropValue::Scalar(ScPropValue::Float(value)) if *value == 0.0
+                    ) || matches!(
+                        &self.value,
+                        PropValue::Scalar(ScPropValue::Int32(0) | ScPropValue::UInt32(0))
+                    );
+                    if is_zero {
+                        return Err(ModError::PatchValidation(format!(
+                            "patch property 0x{:08X}: divide patch cannot use zero",
+                            self.property_id
+                        )));
+                    }
+                }
+                match &self.value {
+                    PropValue::Scalar(
+                        ScPropValue::Float(_) | ScPropValue::Int32(_) | ScPropValue::UInt32(_),
+                    ) => Ok(()),
+                    _ => Err(ModError::PatchValidation(format!(
+                        "patch property 0x{:08X}: arithmetic requires a scalar numeric value",
+                        self.property_id
+                    ))),
+                }
+            }
+        }
+    }
 }
 
 /// Resolved symbol metadata and provenance attached when a resource patch references `[symbols.resources]`.
@@ -412,13 +592,54 @@ pub struct ResourceSymbolOrigin {
     pub source: String,
 }
 
+/// Validated `[symbols.resources]` alias exposed to JavaScript/Luau script runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceSymbol {
+    /// Alias key declared under `[symbols.resources]`.
+    pub name: String,
+    /// Exact PROP resource TGI addressed by the alias.
+    pub target: Tgi,
+    /// Mandatory provenance source identifier from the manifest entry.
+    pub source: String,
+}
+
+/// Validated `[symbols.properties]` alias exposed to JavaScript/Luau script runtimes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropertySymbol {
+    /// Alias key declared under `[symbols.properties]`.
+    pub name: String,
+    /// Resolved 32-bit FNV-1 PROP property hash.
+    pub property_id: u32,
+    /// Mandatory provenance source identifier from the manifest entry.
+    pub source: String,
+    /// Optional author-declared PROP type name (`type = "float"`, ...).
+    pub declared_type: Option<String>,
+    /// Optional human-readable description from the manifest entry.
+    pub description: Option<String>,
+    /// Optional unit tag from the manifest entry.
+    pub unit: Option<String>,
+    /// Optional provenance origin note from the manifest entry.
+    pub origin: Option<String>,
+}
+
+/// Validated `[symbols]` catalog attached to a Schema 2 authoring definition.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModSymbolCatalog {
+    /// Resource aliases keyed by declared alias name.
+    pub resources: BTreeMap<String, ResourceSymbol>,
+    /// Property aliases keyed by declared alias name.
+    pub properties: BTreeMap<String, PropertySymbol>,
+}
+
 mod tgi_serde {
     use super::*;
 
+    /// Serialize a [`Tgi`] as its canonical string form.
     pub fn serialize<S: Serializer>(tgi: &Tgi, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&tgi.to_string())
     }
 
+    /// Deserialize a [`Tgi`] from its canonical string form.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Tgi, D::Error> {
         let raw = String::deserialize(deserializer)?;
         parse_tgi(&raw).map_err(de::Error::custom)
@@ -428,6 +649,7 @@ mod tgi_serde {
 mod opt_tgi_serde {
     use super::*;
 
+    /// Serialize an optional [`Tgi`] as its canonical string form.
     pub fn serialize<S: Serializer>(tgi: &Option<Tgi>, serializer: S) -> Result<S::Ok, S::Error> {
         match tgi {
             Some(value) => serializer.serialize_some(&value.to_string()),
@@ -435,6 +657,7 @@ mod opt_tgi_serde {
         }
     }
 
+    /// Deserialize an optional [`Tgi`] from its canonical string form.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Tgi>, D::Error> {
@@ -578,6 +801,8 @@ pub struct NativeModConfig {
 pub struct AuthoringModData {
     /// Validated Schema 2 property patch blocks (`[[patches]]`).
     pub patches: Vec<ResourcePatchDefinition>,
+    /// Validated `[symbols.resources]` and `[symbols.properties]` alias catalog.
+    pub symbols: ModSymbolCatalog,
     /// Validated Schema 2 newly authored asset entries (`[[assets.new]]`).
     pub new_assets: Vec<NewAssetDefinition>,
     /// Validated Schema 2 unbundled vanilla TGI references (`[[assets.references]]`).
@@ -590,6 +815,8 @@ pub struct AuthoringModData {
     pub dev_ui: Option<DevUiModConfig>,
     /// Validated optional `[native]` `.dll` module entrypoint.
     pub native: Option<NativeModConfig>,
+    /// Declared runtime capabilities the mod requires (`requiredCapabilities` in `mod.toml`).
+    pub required_capabilities: Vec<RuntimeCapability>,
 }
 
 /// Schema 3 raw binary DBPF resource payload gated by [`RuntimeCapability`].
@@ -601,13 +828,26 @@ pub struct RawResourcesModData {
     pub required_capabilities: Vec<RuntimeCapability>,
 }
 
-/// Mutually exclusive manifest payload matching either Schema 2 authoring or Schema 3 raw-resources.
+/// Marker payload for a Schema 4 region mod (`mod.toml` `schemaVersion = 4`,
+/// `contract = "simoder.region"`).
+///
+/// Schema 4 region mods carry no generic authoring assets, scripts or patches; the mandatory
+/// region source (`regions/<name>/…`, `[[regions]]`) is validated and mounted by the Schema 4
+/// region path (`crate::schema4`), not by the generic manifest parser. `ModManager` enrols the
+/// directory so `enabled_mod_directories()` hands it to the region declaration loader.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Schema4ModData {}
+
+/// Mutually exclusive manifest payload matching Schema 2 authoring, Schema 3 raw-resources, or a
+/// Schema 4 region mod.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModPayload {
     /// Declarative Schema 2 authoring manifest payload (`simoder.authoring`).
     Authoring(Box<AuthoringModData>),
     /// Privileged Schema 3 raw DBPF resource payload (`simoder.raw-resources`).
     RawResources(RawResourcesModData),
+    /// Schema 4 region mod (`simoder.region`); no generic assets/scripts/patches.
+    Schema4(Schema4ModData),
 }
 
 /// Validated `[localization]` block declaring the mod's fallback dictionary locale (`H-009`).
@@ -640,7 +880,7 @@ impl ModDefinition {
     pub fn authoring(&self) -> Option<&AuthoringModData> {
         match &self.payload {
             ModPayload::Authoring(data) => Some(data),
-            ModPayload::RawResources(_) => None,
+            ModPayload::RawResources(_) | ModPayload::Schema4(_) => None,
         }
     }
 
@@ -648,13 +888,19 @@ impl ModDefinition {
     pub const fn raw_resources(&self) -> Option<&RawResourcesModData> {
         match &self.payload {
             ModPayload::RawResources(data) => Some(data),
-            ModPayload::Authoring(_) => None,
+            ModPayload::Authoring(_) | ModPayload::Schema4(_) => None,
         }
     }
 
     /// Borrow declared property patch blocks (empty for Schema 3 raw-resources mods).
     pub fn patches(&self) -> &[ResourcePatchDefinition] {
         self.authoring().map_or(&[], |data| &data.patches)
+    }
+
+    /// Return a copy of the validated script symbol catalog (`[symbols]`), or an empty catalog.
+    pub fn symbols(&self) -> ModSymbolCatalog {
+        self.authoring()
+            .map_or_else(ModSymbolCatalog::default, |data| data.symbols.clone())
     }
 
     /// Borrow declared new asset entries under `assets/` (empty for Schema 3 mods).
@@ -686,6 +932,18 @@ impl ModDefinition {
     /// Return the optional validated `[native]` DLL configuration when declared in `mod.toml`.
     pub fn native(&self) -> Option<&NativeModConfig> {
         self.authoring().and_then(|data| data.native.as_ref())
+    }
+
+    /// Whether this mod declared `capability` in its manifest.
+    ///
+    /// Schema 2 authoring manifests declare capabilities through `requiredCapabilities`; Schema 3
+    /// raw-resources manifests carry the same closed set. Schema 4 region mods declare none.
+    pub fn has_capability(&self, capability: RuntimeCapability) -> bool {
+        match &self.payload {
+            ModPayload::Authoring(data) => data.required_capabilities.contains(&capability),
+            ModPayload::RawResources(data) => data.required_capabilities.contains(&capability),
+            ModPayload::Schema4(_) => false,
+        }
     }
 }
 

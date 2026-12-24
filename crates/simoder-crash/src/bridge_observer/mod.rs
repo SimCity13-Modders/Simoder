@@ -17,7 +17,7 @@ use strum::{EnumString, IntoStaticStr, VariantArray};
 use crate::config::{
     DEFAULT_BRIDGE_CLOCK_QUOTA, DEFAULT_BRIDGE_COMMAND_QUOTA, DEFAULT_BRIDGE_EVENT_QUOTA,
     DEFAULT_BRIDGE_MUTATION_QUOTA, DEFAULT_BRIDGE_QUERY_QUOTA, DEFAULT_BRIDGE_REGION_QUOTA,
-    DEFAULT_BRIDGE_TEMPLATE_QUOTA, MAX_BRIDGE_CHANNEL_QUEUE,
+    DEFAULT_BRIDGE_TEMPLATE_QUOTA, bridge_observer_limits,
 };
 
 /// All 14 independent UI <-> Native bridge sampling channels.
@@ -92,13 +92,8 @@ impl BridgeChannel {
             "GetRegionDetails" | "LatestBox" | "activeBoxId" | "ActiveCityUID" | "RegionID" => {
                 Self::Region
             }
-            "SaveLocalGame"
-            | "SaveRegionAs"
-            | "UpdateBoxName"
-            | "UpdateRegionName"
-            | "CreateRegion"
-            | "CreateBox"
-            | "ClaimBox" => Self::Mutation,
+            "SaveLocalGame" | "SaveRegionAs" | "UpdateBoxName" | "UpdateRegionName"
+            | "CreateRegion" | "CreateBox" | "ClaimBox" => Self::Mutation,
             _ => Self::Query,
         }
     }
@@ -219,8 +214,9 @@ struct ChannelBucket {
 
 impl ChannelBucket {
     fn new(quota_per_window: usize) -> Self {
+        let queue_capacity = bridge_observer_limits().channel_queue;
         Self {
-            records: VecDeque::with_capacity(MAX_BRIDGE_CHANNEL_QUEUE),
+            records: VecDeque::with_capacity(queue_capacity),
             quota_per_window,
             used_in_window: 0,
             hits_count: 0,
@@ -239,7 +235,7 @@ impl ChannelBucket {
             self.used_in_window += 1;
         }
         self.accepted_count = self.accepted_count.saturating_add(1);
-        if self.records.len() >= MAX_BRIDGE_CHANNEL_QUEUE {
+        if self.records.len() >= bridge_observer_limits().channel_queue {
             let _ = self.records.pop_front();
         }
         self.records.push_back(record);
@@ -372,11 +368,9 @@ impl BridgeCorrelationTracker {
                 meta = Some((r.operation.clone(), r.thread_id, r.owner_mod.clone()));
             }
             if matched_count > 1 {
-                for r in req_bucket
-                    .records
-                    .iter_mut()
-                    .filter(|r| r.sequence == sequence && r.direction == BridgeDirection::UiToNative)
-                {
+                for r in req_bucket.records.iter_mut().filter(|r| {
+                    r.sequence == sequence && r.direction == BridgeDirection::UiToNative
+                }) {
                     r.pairing_issue = Some(BridgePairingIssue::Ambiguous);
                 }
             }

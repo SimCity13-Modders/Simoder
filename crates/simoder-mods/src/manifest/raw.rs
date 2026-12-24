@@ -52,9 +52,7 @@ pub(super) fn parse(directory: &Path, raw_toml: &str) -> Result<ModDefinition, M
     let mut cap_set = HashSet::new();
     for raw_cap in dto.required_capabilities {
         let cap = RuntimeCapability::from_str(&raw_cap).map_err(|_| {
-            ModError::ManifestValidation(format!(
-                "unknown required runtime capability '{raw_cap}'"
-            ))
+            ModError::ManifestValidation(format!("unknown required runtime capability '{raw_cap}'"))
         })?;
         if cap_set.insert(cap) {
             capabilities.push(cap);

@@ -3,11 +3,15 @@
 //! Win32 clipboard helper and versioned native semantic host callbacks.
 
 use std::collections::BTreeSet;
-use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use simoder_core::{LogLevel, LogSourceType};
 use simoder_mods::{SdHandle, SdResult};
+use windows_sys::Win32::Foundation::GlobalFree;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
 
 use crate::proxy_ffi::global_simoder_runtime;
 use crate::win32_loader::emit_log;
@@ -20,22 +24,6 @@ const MAX_SEMANTIC_JS_INPUT_BYTES: usize = 128 * 1024;
 const MAX_HOST_TOOL_NAME_BYTES: usize = 256;
 const MAX_HOST_TOOL_ARGS_BYTES: usize = 128 * 1024;
 const MAX_HOST_TOOL_GRANTS_BYTES: usize = 16 * 1024;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
-    fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
-    fn GlobalUnlock(h_mem: *mut c_void) -> i32;
-    fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn OpenClipboard(h_wnd_new_owner: *mut c_void) -> i32;
-    fn CloseClipboard() -> i32;
-    fn EmptyClipboard() -> i32;
-    fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
-}
 
 struct ClipboardGuard;
 
@@ -56,7 +44,7 @@ pub(crate) fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
             MAX_CLIPBOARD_TEXT_BYTES
         ));
     }
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = crate::win32_cstr::to_wide_null(text)?;
     let byte_len = wide
         .len()
         .checked_mul(std::mem::size_of::<u16>())
@@ -140,9 +128,11 @@ pub(crate) struct SdSemanticHostApiV2Raw {
         out_cap: usize,
         out_len: *mut usize,
     ) -> u32,
-    pub(crate) set_mod_enabled: extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32,
+    pub(crate) set_mod_enabled:
+        extern "C" fn(*const u8, usize, u32, *mut u8, usize, *mut usize) -> u32,
     pub(crate) runtime_snapshot: extern "C" fn(*mut u8, usize, *mut usize) -> u32,
-    pub(crate) install_debug_tool_overlay: extern "C" fn(u32, u32, *mut u8, usize, *mut usize) -> u32,
+    pub(crate) install_debug_tool_overlay:
+        extern "C" fn(u32, u32, *mut u8, usize, *mut usize) -> u32,
     /// Optional v6 callback for named game operations.
     pub(crate) game_operation:
         Option<extern "C" fn(*const u8, usize, *mut u8, usize, *mut usize, u32) -> u32>,
@@ -157,7 +147,14 @@ const _: () = assert!(size_of::<SdSemanticHostApiV2Raw>() == 80);
 
 /// Synchronous call with a borrowed native controller permit and separately returned handle.
 type ScopedGameOperationFn = extern "C" fn(
-    *const GameOperationPermitRaw, *const u8, usize, *mut u8, usize, *mut usize, *mut u64, u32,
+    *const GameOperationPermitRaw,
+    *const u8,
+    usize,
+    *mut u8,
+    usize,
+    *mut usize,
+    *mut u64,
+    u32,
 ) -> u32;
 
 /// Borrowed controller credential. The callback must be nonblocking and return `SdResult::Ok`
@@ -202,7 +199,6 @@ pub(crate) fn write_bytes_to_out_buf(
 }
 
 /// Dispatch a bounded request using the host's fixed game-operation router.
-#[cfg(feature = "game-automation")]
 extern "C" fn host_game_operation(
     request: *const u8,
     request_len: usize,
@@ -211,24 +207,44 @@ extern "C" fn host_game_operation(
     out_len: *mut usize,
     timeout_ms: u32,
 ) -> u32 {
-    use crate::game_operations::{DispatchError, MAX_REQUEST_BYTES, dispatch};
+    use crate::game_operations::{DispatchError, dispatch, limits};
 
-    if request.is_null() || request_len > MAX_REQUEST_BYTES || out_len.is_null() || out_buf.is_null() {
+    let bounds = limits();
+    if request.is_null()
+        || request_len > bounds.max_request_bytes
+        || out_len.is_null()
+        || out_buf.is_null()
+    {
         return SdResult::Invalid as u32;
     }
     // SAFETY: An admitted native module supplies an initialized request of the declared length.
     let request = unsafe { std::slice::from_raw_parts(request, request_len) };
     let (status, payload) = match dispatch(
-        request, timeout_ms, crate::game_operations::SandboxTarget::configured().is_some(),
+        request,
+        timeout_ms,
+        crate::automation_scope::effective().is_some(),
         crate::win32_window_dispatch::run_game_operation,
     ) {
         Ok(reply) => (SdResult::Ok, reply),
-        Err(DispatchError::Invalid) => (SdResult::Invalid, "Unrecognized or invalid game operation".into()),
-        Err(DispatchError::Unavailable(message)) => (SdResult::CapabilityUnavailable, message.into()),
+        Err(DispatchError::Invalid) => (
+            SdResult::Invalid,
+            "Unrecognized or invalid game operation".into(),
+        ),
+        Err(DispatchError::RequestTooLarge { max_request_bytes }) => (
+            SdResult::ResourceLimit,
+            format!("Game operation request exceeds {max_request_bytes} bytes"),
+        ),
+        Err(DispatchError::Unavailable(message)) => {
+            (SdResult::CapabilityUnavailable, message.into())
+        }
         Err(DispatchError::Executor(message)) => (SdResult::OperationFailed, message),
     };
     let written = write_bytes_to_out_buf(payload.as_bytes(), out_buf, out_cap, out_len);
-    if written == SdResult::Ok as u32 { status as u32 } else { written }
+    if written == SdResult::Ok as u32 {
+        status as u32
+    } else {
+        written
+    }
 }
 
 extern "C" fn host_eval_ui_js(
@@ -317,8 +333,10 @@ extern "C" fn host_log_message(
     let source_bytes = unsafe { std::slice::from_raw_parts(source_ptr, source_len) };
     // SAFETY: Caller passes valid UTF-8 byte ranges for `msg_len`.
     let msg_bytes = unsafe { std::slice::from_raw_parts(msg_ptr, msg_len) };
-    let (Ok(source), Ok(msg)) = (std::str::from_utf8(source_bytes), std::str::from_utf8(msg_bytes))
-    else {
+    let (Ok(source), Ok(msg)) = (
+        std::str::from_utf8(source_bytes),
+        std::str::from_utf8(msg_bytes),
+    ) else {
         return SdResult::Invalid as u32;
     };
     let mapped_level = match level {
@@ -332,27 +350,11 @@ extern "C" fn host_log_message(
     SdResult::Ok as u32
 }
 
-extern "C" fn host_list_mod_tools(
-    out_buf: *mut u8,
-    out_cap: usize,
-    out_len: *mut usize,
-) -> u32 {
+extern "C" fn host_list_mod_tools(out_buf: *mut u8, out_cap: usize, out_len: *mut usize) -> u32 {
     let tools = global_simoder_runtime().with_tool_registry_mut(|reg| reg.list_tools());
     let projected: Vec<serde_json::Value> = tools
         .into_iter()
-        .map(|t| {
-            serde_json::json!({
-                "ownerModId": t.owner_mod_id,
-                "ownerGeneration": t.owner_generation,
-                "definition": {
-                    "name": t.name,
-                    "description": t.description,
-                    "inputSchema": t.input_schema,
-                    "annotations": t.annotations,
-                },
-                "requiredGrants": t.required_grants,
-            })
-        })
+        .map(|tool| crate::native_mod_tools::project_tool_descriptor(&tool))
         .collect();
     let Ok(bytes) = serde_json::to_vec(&projected) else {
         return SdResult::OperationFailed as u32;
@@ -436,14 +438,32 @@ extern "C" fn host_invoke_mod_tool(
 }
 
 /// Toggle a mod via the game-thread lifecycle path and return a bounded diagnostic.
-extern "C" fn host_set_mod_enabled(id_ptr: *const u8, id_len: usize, enabled: u32, out: *mut u8, cap: usize, len: *mut usize) -> u32 {
-    if id_ptr.is_null() || id_len == 0 || id_len > 256 || enabled > 1 || out.is_null() || len.is_null() || cap < 4096 {
+extern "C" fn host_set_mod_enabled(
+    id_ptr: *const u8,
+    id_len: usize,
+    enabled: u32,
+    out: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> u32 {
+    if id_ptr.is_null()
+        || id_len == 0
+        || id_len > 256
+        || enabled > 1
+        || out.is_null()
+        || len.is_null()
+        || cap < 4096
+    {
         return SdResult::Invalid as u32;
     }
     // SAFETY: The caller supplies a readable slice of the checked length.
     let bytes = unsafe { std::slice::from_raw_parts(id_ptr, id_len) };
-    let Ok(id) = std::str::from_utf8(bytes) else { return SdResult::Invalid as u32; };
-    if id.eq_ignore_ascii_case("simoder.devtools.mcp") || id.eq_ignore_ascii_case("simoder.devtools") {
+    let Ok(id) = std::str::from_utf8(bytes) else {
+        return SdResult::Invalid as u32;
+    };
+    if id.eq_ignore_ascii_case("simoder.devtools.mcp")
+        || id.eq_ignore_ascii_case("simoder.devtools")
+    {
         let _ = write_bytes_to_out_buf(b"MCP cannot toggle its own hosting mod", out, cap, len);
         return SdResult::OperationFailed as u32;
     }
@@ -463,17 +483,9 @@ extern "C" fn host_runtime_snapshot(out: *mut u8, cap: usize, len: *mut usize) -
         return SdResult::Invalid as u32;
     }
     let runtime = global_simoder_runtime();
-    if !runtime.with_mod_manager_mut(|manager| manager.is_some()) { return SdResult::CapabilityUnavailable as u32; }
-    let mods = runtime.mods_ui_snapshot();
-    let scripts: Vec<_> = runtime.with_script_scheduler_mut(|scheduler| {
-        mods.authoring_mods.iter().filter_map(|item| scheduler.status_snapshot(&item.id).map(|status| {
-            serde_json::json!({"modId": item.id, "generation": status.identity.generation.get(), "language": format!("{:?}", status.language), "state": format!("{:?}", status.state)})
-        })).collect()
-    });
-    let mut snapshot = match serde_json::to_value(mods) { Ok(value) => value, Err(_) => return SdResult::OperationFailed as u32 };
-    snapshot["scriptStatuses"] = serde_json::json!(scripts);
-    snapshot["scriptReloadStatuses"] = serde_json::json!(crate::win32_ui_sync::script_reload_statuses());
-    snapshot["activeRegionId"] = serde_json::json!(runtime.active_region());
+    let Some(snapshot) = runtime.mods_runtime_snapshot_json() else {
+        return SdResult::CapabilityUnavailable as u32;
+    };
     match serde_json::to_vec(&snapshot) {
         Ok(bytes) => write_bytes_to_out_buf(&bytes, out, cap, len),
         Err(_) => SdResult::OperationFailed as u32,
@@ -481,11 +493,20 @@ extern "C" fn host_runtime_snapshot(out: *mut u8, cap: usize, len: *mut usize) -
 }
 
 /// Install the retail debug-tool overlay on the game thread and return a bounded JSON result.
-extern "C" fn host_install_debug_tool_overlay(category: u32, ui_category: u32, out: *mut u8, cap: usize, len: *mut usize) -> u32 {
+extern "C" fn host_install_debug_tool_overlay(
+    category: u32,
+    ui_category: u32,
+    out: *mut u8,
+    cap: usize,
+    len: *mut usize,
+) -> u32 {
     if out.is_null() || len.is_null() || cap < 4096 {
         return SdResult::Invalid as u32;
     }
-    match crate::win32_window_dispatch::install_debug_tool_overlay_on_game_thread(category, ui_category) {
+    match crate::win32_window_dispatch::install_debug_tool_overlay_on_game_thread(
+        category,
+        ui_category,
+    ) {
         Ok(payload) => write_bytes_to_out_buf(payload.as_bytes(), out, cap, len),
         Err(error) => {
             let bytes = error.as_bytes();
@@ -497,7 +518,8 @@ extern "C" fn host_install_debug_tool_overlay(category: u32, ui_category: u32, o
 
 pub(crate) static SEMANTIC_HOST_API_V2: SdSemanticHostApiV2Raw = SdSemanticHostApiV2Raw {
     size: size_of::<SdSemanticHostApiV2Raw>() as u32,
-    version: if cfg!(feature = "game-automation") { 7 } else { 5 },
+    // Every build publishes the automation host surface; runtime scope and consent decide use.
+    version: 7,
     eval_ui_js: host_eval_ui_js,
     log_message: host_log_message,
     list_mod_tools: host_list_mod_tools,
@@ -505,12 +527,25 @@ pub(crate) static SEMANTIC_HOST_API_V2: SdSemanticHostApiV2Raw = SdSemanticHostA
     set_mod_enabled: host_set_mod_enabled,
     runtime_snapshot: host_runtime_snapshot,
     install_debug_tool_overlay: host_install_debug_tool_overlay,
-    #[cfg(feature = "game-automation")]
     game_operation: Some(host_game_operation),
-    #[cfg(not(feature = "game-automation"))]
-    game_operation: None,
-    #[cfg(feature = "game-automation")]
     scoped_game_operation: Some(crate::win32_game_operations::host_scoped_game_operation),
-    #[cfg(not(feature = "game-automation"))]
-    scoped_game_operation: None,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::SEMANTIC_HOST_API_V2;
+
+    /// The production release command builds default features; every build must publish the
+    /// automation host surface (v7) with both owner-bound operation callbacks.
+    #[test]
+    fn production_semantic_host_table_advertises_v7_with_both_operation_callbacks() {
+        assert_eq!(SEMANTIC_HOST_API_V2.version, 7);
+        assert!(SEMANTIC_HOST_API_V2.game_operation.is_some());
+        assert!(SEMANTIC_HOST_API_V2.scoped_game_operation.is_some());
+        assert_eq!(
+            SEMANTIC_HOST_API_V2.size as usize,
+            std::mem::size_of::<super::SdSemanticHostApiV2Raw>()
+        );
+        assert!(SEMANTIC_HOST_API_V2.size <= 128);
+    }
+}

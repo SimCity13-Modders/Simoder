@@ -11,8 +11,8 @@ use serde_json::Value;
 use simoder_core::{Digest, Sha256, hex};
 use simoder_mods::{
     NativeModuleCallbacks, NativeModuleHost, NativeModuleRegistration, NativeModuleScopeState,
-    SD_READY_MENU, SD_READY_RUNTIME, SdHandle, SdLifecycleState, SdModuleDescriptorV2,
-    SdModuleDescriptorV2Ex, SdResult, SD_CONTRACT_SHA256_BYTES,
+    SD_CONTRACT_SHA256_BYTES, SD_READY_MENU, SD_READY_RUNTIME, SdHandle, SdLifecycleState,
+    SdModuleDescriptorV2, SdModuleDescriptorV2Ex, SdResult,
 };
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -122,7 +122,8 @@ fn compat_root() -> PathBuf {
         },
         PathBuf::from,
     );
-    path.canonicalize().expect("Simoder-SDK tests/native-compat")
+    path.canonicalize()
+        .expect("Simoder-SDK tests/native-compat")
 }
 
 fn load_symbol(module: Module, name: &str) -> FarProc {
@@ -158,23 +159,54 @@ fn load_fixture(id: &str) -> Fixture {
         .collect();
     // SAFETY: Absolute fixture path is NUL-terminated and the DLL was hash-pinned above.
     let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-    assert!(!module.is_null(), "LoadLibraryW failed for {}", path.display());
+    assert!(
+        !module.is_null(),
+        "LoadLibraryW failed for {}",
+        path.display()
+    );
 
     let callbacks = Arc::new(RawCallbacks {
         // SAFETY: Export names and signatures are pinned by fixtures.json/SDK.
-        query: unsafe { std::mem::transmute::<FarProc, QueryV2>(load_symbol(module, "SimoderModule_QueryV2")) },
+        query: unsafe {
+            std::mem::transmute::<FarProc, QueryV2>(load_symbol(module, "SimoderModule_QueryV2"))
+        },
         query_ex: entry["hasQueryV2Ex"].as_bool().unwrap_or(false).then(|| {
             // SAFETY: Export name and signature are pinned by fixtures.json/SDK.
-            unsafe { std::mem::transmute::<FarProc, QueryV2Ex>(load_symbol(module, "SimoderModule_QueryV2Ex")) }
+            unsafe {
+                std::mem::transmute::<FarProc, QueryV2Ex>(load_symbol(
+                    module,
+                    "SimoderModule_QueryV2Ex",
+                ))
+            }
         }),
         // SAFETY: Export signatures are the SDK-declared ABI v2 lifecycle.
-        prepare: unsafe { std::mem::transmute::<FarProc, Lifecycle>(load_symbol(module, "SimoderModule_PrepareV2")) },
+        prepare: unsafe {
+            std::mem::transmute::<FarProc, Lifecycle>(load_symbol(
+                module,
+                "SimoderModule_PrepareV2",
+            ))
+        },
         // SAFETY: Export signatures are the SDK-declared ABI v2 lifecycle.
-        admit: unsafe { std::mem::transmute::<FarProc, OwnerLifecycle>(load_symbol(module, "SimoderModule_AdmitV2")) },
+        admit: unsafe {
+            std::mem::transmute::<FarProc, OwnerLifecycle>(load_symbol(
+                module,
+                "SimoderModule_AdmitV2",
+            ))
+        },
         // SAFETY: Export signatures are the SDK-declared ABI v2 lifecycle.
-        quiesce: unsafe { std::mem::transmute::<FarProc, OwnerLifecycle>(load_symbol(module, "SimoderModule_QuiesceV2")) },
+        quiesce: unsafe {
+            std::mem::transmute::<FarProc, OwnerLifecycle>(load_symbol(
+                module,
+                "SimoderModule_QuiesceV2",
+            ))
+        },
         // SAFETY: Export signatures are the SDK-declared ABI v2 lifecycle.
-        drain: unsafe { std::mem::transmute::<FarProc, OwnerLifecycle>(load_symbol(module, "SimoderModule_DrainV2")) },
+        drain: unsafe {
+            std::mem::transmute::<FarProc, OwnerLifecycle>(load_symbol(
+                module,
+                "SimoderModule_DrainV2",
+            ))
+        },
     });
 
     Fixture {
@@ -203,7 +235,11 @@ fn run_lifecycle(id: &str) {
     // SAFETY: The fixture export has the SDK-declared ABI v2 signature.
     let code = unsafe { (fixture.callbacks.query)(2, &mut descriptor) };
     assert_eq!(code, SdResult::Ok as u32, "{id} QueryV2");
-    assert_eq!(descriptor.validate_compatible(), SdResult::Ok, "{id} baseline");
+    assert_eq!(
+        descriptor.validate_compatible(),
+        SdResult::Ok,
+        "{id} baseline"
+    );
     assert_eq!(descriptor.contract_sha256, SD_CONTRACT_SHA256_BYTES);
 
     let mut host = NativeModuleHost::with_limits(8, 16);
@@ -253,7 +289,10 @@ fn native_compat_rejects_a_bad_pin_without_preparing() {
     bad.expected_sha256 = "0".repeat(64);
     let mut host = NativeModuleHost::with_limits(8, 16);
     assert_eq!(
-        host.prepare_module(&bad, Arc::clone(&fixture.callbacks) as Arc<dyn NativeModuleCallbacks>),
+        host.prepare_module(
+            &bad,
+            Arc::clone(&fixture.callbacks) as Arc<dyn NativeModuleCallbacks>
+        ),
         Err(SdResult::Denied)
     );
 }

@@ -29,10 +29,21 @@ fn sample_exception_context(code: ExceptionCode, eip: u32) -> ExceptionContext {
 
 #[test]
 fn redacts_user_profiles_verbatim_posix_env_and_tokens_while_preserving_game_paths() {
-    let raw = r#"Crash at C:\Users\dawid\Documents\SimCity\dump.dmp verbatim=\\?\C:\Users\anna\Desktop\mod.toml posix=/home/marcin/simcity env=%LOCALAPPDATA%\Simoder Authorization: Bearer "abc.123.xyz" GITEA_ACCESS_TOKEN=secret123 api_key=mykey99 json={"home":"C:\Users\bob"} path=C:\Games\SimCity\SimCity.exe"#;
+    let raw = r#"Crash at C:\Users\alice\Documents\SimCity\dump.dmp verbatim=\\?\C:\Users\anna\Desktop\mod.toml posix=/home/marcin/simcity env=%LOCALAPPDATA%\Simoder Authorization: Bearer "abc.123.xyz" GITEA_ACCESS_TOKEN=secret123 api_key=mykey99 json={"home":"C:\Users\bob"} path=C:\Games\SimCity\SimCity.exe"#;
     let clean = redact_sensitive_text(raw);
-    for forbidden in ["dawid", "anna", "marcin", "bob", "abc.123.xyz", "secret123", "mykey99"] {
-        assert!(!clean.contains(forbidden), "leaked '{forbidden}' in: {clean}");
+    for forbidden in [
+        "alice",
+        "anna",
+        "marcin",
+        "bob",
+        "abc.123.xyz",
+        "secret123",
+        "mykey99",
+    ] {
+        assert!(
+            !clean.contains(forbidden),
+            "leaked '{forbidden}' in: {clean}"
+        );
     }
     assert!(clean.contains(r"<USERPROFILE>\Documents\SimCity\dump.dmp"));
     assert!(clean.contains(r"<USERPROFILE>\Desktop\mod.toml"));
@@ -56,12 +67,12 @@ fn redacts_forward_slash_handles_multibyte_utf8_and_validates_shareable_schema()
     );
     validate_shareable_redaction(&redacted).unwrap();
     assert!(matches!(
-        validate_shareable_redaction(r"Leaked C:\Users\dawid\secret.txt"),
+        validate_shareable_redaction(r"Leaked C:\Users\alice\secret.txt"),
         Err(CrashError::RedactionViolation(_))
     ));
 
     let report = CrashReport {
-        summary: redact_sensitive_text(r#"Fault at C:\Users\dawid\bin"#),
+        summary: redact_sensitive_text(r#"Fault at C:\Users\alice\bin"#),
         frames: vec!["simoder_d3d9!init".to_string()],
         redacted_notes: redact_sensitive_text("Bearer token_xyz"),
         build_sha256: Some(RETAIL_SIMCITY_EXE_SHA256.to_string()),
@@ -124,7 +135,7 @@ fn coordinator_rejects_isolated_script_errors_and_symbolizes_exact_vs_mismatched
         },
         LoadedModule {
             name: "d3d9.dll".into(),
-            path: redact_sensitive_text(r"C:\Users\dawid\Games\SimCity\d3d9.dll"),
+            path: redact_sensitive_text(r"C:\Users\alice\Games\SimCity\d3d9.dll"),
             base_address: 0x1000_0000,
             size_bytes: 0x0008_0000,
             sha256: None,
@@ -146,31 +157,49 @@ fn coordinator_rejects_isolated_script_errors_and_symbolizes_exact_vs_mismatched
         ],
         unwind: UnwindCompleteness::Complete,
         loaded_modules: modules,
-        notes: r"Loaded config from C:\Users\dawid\AppData\Local\Simoder with token=topsecret99"
+        notes: r"Loaded config from C:\Users\alice\AppData\Local\Simoder with token=topsecret99"
             .into(),
-        log_tail: vec![r"200 | LOADER | bootstrap | INFO | 1 | Profile C:\Users\dawid\SimCity".into()],
+        log_tail: vec![
+            r"200 | LOADER | bootstrap | INFO | 1 | Profile C:\Users\alice\SimCity".into(),
+        ],
     };
 
     let report = coordinator.capture_fault(&fatal_req).unwrap();
     assert_eq!(report.structured_frames.len(), 4);
-    assert_eq!(report.structured_frames[0].status, SymbolStatus::ExactBuildSymbol);
+    assert_eq!(
+        report.structured_frames[0].status,
+        SymbolStatus::ExactBuildSymbol
+    );
     assert_eq!(
         report.structured_frames[0].symbol_name.as_deref(),
         Some("SimCity::WriteCrashMiniDump")
     );
     assert_eq!(report.structured_frames[0].symbol_displacement, Some(7));
 
-    assert_eq!(report.structured_frames[1].status, SymbolStatus::BuildIdMismatch);
+    assert_eq!(
+        report.structured_frames[1].status,
+        SymbolStatus::BuildIdMismatch
+    );
     assert!(report.structured_frames[1].symbol_name.is_none());
 
-    assert_eq!(report.structured_frames[2].status, SymbolStatus::ModuleOffsetOnly);
-    assert!(report.structured_frames[2].rendered.contains("d3d9.dll+0x00001234"));
+    assert_eq!(
+        report.structured_frames[2].status,
+        SymbolStatus::ModuleOffsetOnly
+    );
+    assert!(
+        report.structured_frames[2]
+            .rendered
+            .contains("d3d9.dll+0x00001234")
+    );
 
-    assert_eq!(report.structured_frames[3].status, SymbolStatus::UnmappedAddress);
+    assert_eq!(
+        report.structured_frames[3].status,
+        SymbolStatus::UnmappedAddress
+    );
     assert!(report.structured_frames[3].rendered.contains("<unmapped>"));
 
     let shareable = report.to_shareable_text().unwrap();
-    assert!(!shareable.contains("dawid"));
+    assert!(!shareable.contains("alice"));
     assert!(!shareable.contains("topsecret99"));
     assert!(shareable.contains("SimCity.exe!SimCity::WriteCrashMiniDump+0x7"));
     assert!(shareable.contains("does not by itself prove mod or engine fault ownership"));

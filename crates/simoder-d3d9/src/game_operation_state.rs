@@ -40,21 +40,42 @@ impl<Context: PartialEq> CaptureLedger<Context> {
 
     /// Create an empty ledger for a new renderer generation's receipts.
     pub(crate) const fn new() -> Self {
-        Self { records: VecDeque::new() }
+        Self {
+            records: VecDeque::new(),
+        }
     }
 
     /// Retain the renderer-issued identity, client namespace and exact presentation context.
-    pub(crate) fn issue(&mut self, id: u64, scope: OperationScope, context: Context, presented_at: Instant) {
+    pub(crate) fn issue(
+        &mut self,
+        id: u64,
+        scope: OperationScope,
+        context: Context,
+        presented_at: Instant,
+    ) {
         if self.records.len() == Self::CAPACITY {
             self.records.pop_front();
         }
-        self.records.push_back(CaptureRecord { id, scope, context, presented_at });
+        self.records.push_back(CaptureRecord {
+            id,
+            scope,
+            context,
+            presented_at,
+        });
     }
 
     /// Match a fresh receipt only in its issuing namespace and presentation context.
-    pub(crate) fn contains(&self, id: u64, scope: OperationScope, context: &Context, now: Instant) -> bool {
+    pub(crate) fn contains(
+        &self,
+        id: u64,
+        scope: OperationScope,
+        context: &Context,
+        now: Instant,
+    ) -> bool {
         self.records.iter().any(|entry| {
-            entry.id == id && entry.scope == scope && &entry.context == context
+            entry.id == id
+                && entry.scope == scope
+                && &entry.context == context
                 && now.saturating_duration_since(entry.presented_at) < Self::MAX_AGE
         })
     }
@@ -69,7 +90,9 @@ pub(crate) fn parse_capture_id(text: &str) -> Option<u64> {
 /// Read the canonical spelling used by capture and operation identities.
 fn parse_wire_id(text: &str) -> Option<u64> {
     if text.len() != 16
-        || !text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || !text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
     {
         return None;
     }
@@ -287,7 +310,12 @@ mod tests {
     #[test]
     fn capture_identity_rejects_noncanonical_spellings() {
         assert_eq!(parse_capture_id("00000000000000ab"), Some(0xab));
-        for invalid in ["0000000000000000", "00000000000000AB", "ab", "00000000000000ag"] {
+        for invalid in [
+            "0000000000000000",
+            "00000000000000AB",
+            "ab",
+            "00000000000000ag",
+        ] {
             assert_eq!(parse_capture_id(invalid), None);
         }
     }

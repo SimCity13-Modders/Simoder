@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Adopt a city's environment from its on-disk saves (`MiamiCenter/Simoder#52`).
+//! Adopt a city's environment from its on-disk saves.
 //!
 //! A region's cities are stored below
 //! `<Documents>\SimCity\Games\<accountHash>\<regionId>\<cityUid>\state_file_<ticks>_<epochMs>.egb`.
@@ -21,12 +21,22 @@
 //! - [`scan_region_environments`] reads every city directory of a region. It is the fallback for
 //!   when no city identity is available, and remains valid for single-city regions.
 //!
+//! [`alias_state_layout`] is the separate layout probe the instance-gate adopter uses for a
+//! custom region's site-0 state: a region created by an earlier build carries the package's retail
+//! `128 x 128` maps, while a region created by this build (the profile-side mount overlay prepared
+//! by [`crate::resource_bridge::region_bootstrap`]) or saved by the engine carries the active
+//! profile's `eco_side` maps. It reuses the same walk, bounds and state-prefix framing as the
+//! environment scans.
+//!
 //! # Outcome
 //!
 //! [`SaveEnvironmentScan`] never guesses. It reports:
 //!
 //! - [`SaveEnvironmentOutcome::None`] when no save could be read; the caller keeps whatever the
-//!   registry selected, because absent data is not evidence that a city is vanilla,
+//!   registry selected — absence of data is not evidence that the city is vanilla, and clearing a
+//!   selection on it would silently change another city's dimensions. A fresh city that has no save
+//!   yet therefore falls back to the environment its declared region template bakes (see
+//!   [`super::activation::decide_city_environment`]),
 //! - [`SaveEnvironmentOutcome::Single`] when every readable save agrees on one environment,
 //! - [`SaveEnvironmentOutcome::Ambiguous`] when readable saves disagree; the distinct environments
 //!   are returned so a caller can log them, and nothing is activated. One city may have several
@@ -61,9 +71,16 @@ use scan::{
     read_environments, region_directory,
 };
 
+mod alias_layout;
 mod scan;
 mod scope;
 
+pub use alias_layout::{
+    AliasStateDecision, AliasStateLayout, AliasStateSource, FRESH_REGION_STATE_WINDOW,
+    MAX_REGION_DIRECTORIES, RETAIL_CITY_STATE_MAP_SIDE, RegionSiteState, SavedCityStateLayout,
+    alias_state_layout, alias_state_layout_for_alias_sharing, saved_city_states_for_environment,
+    scan_region_site_states,
+};
 pub use scope::{ObservedCity, SaveScope, adoption_scope};
 
 /// Maximum number of city saves whose environment one scan reads.
@@ -207,6 +224,12 @@ impl SaveEnvironmentScan {
 /// Why a region's or city's save directory could not be scanned at all.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SaveScanError {
+    /// The save root directory itself could not be listed.
+    #[error("save root directory is unusable: {reason}")]
+    UnreadableSaveRoot {
+        /// Path-free reason, suitable for a log line.
+        reason: String,
+    },
     /// The region directory exists but could not be read, or is not a plain directory.
     #[error("region {region} save directory is unusable: {reason}")]
     UnreadableRegion {
@@ -316,11 +339,14 @@ pub fn scan_region_environments(
 
     let (environments, read_failures) = read_environments(&candidates);
     failures.extend(read_failures);
-    Ok(SaveEnvironmentScan::from_parts(
-        &environments,
-        failures,
-        limit_reached,
-    ))
+    let scan = SaveEnvironmentScan::from_parts(&environments, failures, limit_reached);
+    super::load_diagnostics::warn_unknown_saved_environment(
+        SaveScope::Region { region_id },
+        &scan.outcome,
+        super::global_region_registry(),
+        save_root,
+    );
+    Ok(scan)
 }
 
 /// Scan `save_root/<region_id>/<city_uid>` for the saves of one city.
@@ -387,11 +413,17 @@ pub fn scan_city_environments(
 
     let (environments, read_failures) = read_environments(&candidates);
     failures.extend(read_failures);
-    Ok(SaveEnvironmentScan::from_parts(
-        &environments,
-        failures,
-        limit_reached,
-    ))
+    let scan = SaveEnvironmentScan::from_parts(&environments, failures, limit_reached);
+    super::load_diagnostics::warn_unknown_saved_environment(
+        SaveScope::City {
+            region_id,
+            city_uid,
+        },
+        &scan.outcome,
+        super::global_region_registry(),
+        save_root,
+    );
+    Ok(scan)
 }
 
 #[cfg(test)]

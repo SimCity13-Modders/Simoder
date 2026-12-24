@@ -7,7 +7,7 @@
 //! `crate::win32_pointer_slot::with_slot_protection`; this module only decides *what* to write:
 //! the five-byte `E9 rel32` that replaces the seam entry and the trampoline that continues the
 //! original prologue. It is the primitive the registry's `HookInstaller` builds on, not a second
-//! dispatch path (`MiamiCenter/Simoder#48`).
+//! dispatch path.
 
 use super::relocate::{RelocateError, relocate_prologue};
 
@@ -39,6 +39,39 @@ pub fn emit_entry_jump(site_va: u32, target_va: u32) -> Result<[u8; 5], Relocate
     Ok(bytes)
 }
 
+/// Decode the absolute target of a five-byte `E9 rel32` at `site_va`.
+///
+/// Returns `None` when the bytes do not start with `E9` or the decoded target overflows the
+/// 32-bit address space. Callers use this to verify that a live site still targets the detour
+/// they installed before overwriting or restoring it.
+pub fn decode_entry_jump(site_va: u32, bytes: &[u8; 5]) -> Option<u32> {
+    if bytes[0] != 0xE9 {
+        return None;
+    }
+    let displacement = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    u32::try_from(i64::from(site_va) + 5 + i64::from(displacement)).ok()
+}
+
+/// Verify that the live entry at `site_va` still starts with an `E9` jump to `expected_target`.
+///
+/// Used before restoring or replacing any detour: a site re-pointed by another writer or already
+/// reverted to retail bytes fails closed instead of being clobbered.
+pub fn verify_entry_jump(
+    site_va: u32,
+    bytes: &[u8; 5],
+    expected_target: u32,
+) -> Result<(), String> {
+    match decode_entry_jump(site_va, bytes) {
+        Some(actual) if actual == expected_target => Ok(()),
+        Some(actual) => Err(format!(
+            "entry at 0x{site_va:08X} targets 0x{actual:08X}, not the expected 0x{expected_target:08X}"
+        )),
+        None => Err(format!(
+            "entry at 0x{site_va:08X} no longer starts with a valid E9 detour"
+        )),
+    }
+}
+
 /// Plan an entry detour at `site_va` whose hook runs at `hook_va`, with the relocated prologue
 /// placed at `trampoline_va`.
 ///
@@ -67,7 +100,7 @@ pub fn plan_detour(
 /// FNV-1a 32-bit hash of `bytes` — the integrity digest recorded for a relocated window.
 ///
 /// The installer re-hashes the bytes it reads back from the seam site and refuses to patch when the
-/// digest differs from the authoring-time value (`MiamiCenter/Simoder#48`).
+/// digest differs from the authoring-time value.
 pub fn fnv1a32(bytes: &[u8]) -> u32 {
     let mut hash = 0x811c_9dc5u32;
     for &byte in bytes {
@@ -118,21 +151,17 @@ mod tests {
     /// absolute target.
     fn jump_target(bytes: &[u8], at: usize, base_va: u32) -> u32 {
         assert_eq!(bytes[at], 0xE9);
-        let displacement = i32::from_le_bytes([
-            bytes[at + 1],
-            bytes[at + 2],
-            bytes[at + 3],
-            bytes[at + 4],
-        ]);
+        let displacement =
+            i32::from_le_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]]);
         (i64::from(base_va) + at as i64 + 5 + i64::from(displacement)) as u32
     }
 
     #[test]
     fn entry_jump_reaches_the_hook() {
         let bytes = emit_entry_jump(0x0040_1000, 0x2000_0000).unwrap();
-        let target = 0x0040_1000i64 + 5 + i64::from(i32::from_le_bytes([
-            bytes[1], bytes[2], bytes[3], bytes[4],
-        ]));
+        let target = 0x0040_1000i64
+            + 5
+            + i64::from(i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]));
         assert_eq!(target as u32, 0x2000_0000);
     }
 
@@ -142,6 +171,32 @@ mod tests {
             emit_entry_jump(0x0000_0000, 0xFFFF_FFFF),
             Err(RelocateError::Overflow { .. })
         ));
+    }
+
+    #[test]
+    fn entry_jump_decode_rejects_foreign_and_reverted_sites() {
+        let site = 0x0040_1000;
+        let ours = 0x2000_0000;
+        let foreign = 0x2000_4000;
+        let encoded = emit_entry_jump(site, ours).unwrap();
+        assert_eq!(decode_entry_jump(site, &encoded), Some(ours));
+        verify_entry_jump(site, &encoded, ours).unwrap();
+
+        let forged = emit_entry_jump(site, foreign).unwrap();
+        assert_eq!(decode_entry_jump(site, &forged), Some(foreign));
+        assert!(
+            verify_entry_jump(site, &forged, ours)
+                .unwrap_err()
+                .contains("targets 0x20004000")
+        );
+
+        let reverted = [0x83, 0xEC, 0x30, 0x53, 0x55];
+        assert_eq!(decode_entry_jump(site, &reverted), None);
+        assert!(
+            verify_entry_jump(site, &reverted, ours)
+                .unwrap_err()
+                .contains("no longer starts with a valid E9")
+        );
     }
 
     #[test]
@@ -166,7 +221,16 @@ mod tests {
     #[test]
     fn plan_fails_closed_on_a_prologue_the_decoder_cannot_measure() {
         // VEX prefix is outside the prologue decoder surface.
-        assert!(plan_detour(&[0xC5, 0xF8, 0x77], 0x0040_1000, 0x2000_0000, 0x3000_0000, 3).is_err());
+        assert!(
+            plan_detour(
+                &[0xC5, 0xF8, 0x77],
+                0x0040_1000,
+                0x2000_0000,
+                0x3000_0000,
+                3
+            )
+            .is_err()
+        );
     }
 
     #[test]

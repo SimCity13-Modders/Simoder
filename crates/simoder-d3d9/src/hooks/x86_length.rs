@@ -17,7 +17,7 @@
 //! This table exists to cover function *prologues* — the seam entries a `Pre`/`Post` detour
 //! relocates. If a hook must relocate an arbitrary method *body*, stop extending this table and
 //! switch the decoder to an audited disassembler (`iced-x86`): hand-extending it past the prologue
-//! surface trades proven coverage for guessed coverage (`MiamiCenter/Simoder#48`, audit R-05).
+//! surface trades proven coverage for guessed coverage.
 
 /// Why an instruction could not be measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -91,7 +91,9 @@ pub fn instruction_len(bytes: &[u8], base: usize) -> Result<usize, DecodeError> 
 
     // Legacy prefixes (repeatable, architectural maximum 15 bytes total).
     loop {
-        let byte = *bytes.get(cursor).ok_or(DecodeError::Truncated { offset: base })?;
+        let byte = *bytes
+            .get(cursor)
+            .ok_or(DecodeError::Truncated { offset: base })?;
         match byte {
             0x66 => operand_size_16 = true,
             0x67 => address_size_16 = true,
@@ -105,7 +107,9 @@ pub fn instruction_len(bytes: &[u8], base: usize) -> Result<usize, DecodeError> 
         }
     }
 
-    let opcode = *bytes.get(cursor).ok_or(DecodeError::Truncated { offset: base })?;
+    let opcode = *bytes
+        .get(cursor)
+        .ok_or(DecodeError::Truncated { offset: base })?;
     cursor += 1;
 
     // Two-byte map (0F xx).
@@ -130,10 +134,8 @@ pub fn instruction_len(bytes: &[u8], base: usize) -> Result<usize, DecodeError> 
             0x80..=0x8F => immediate = 4,
             // SSE moves and conversions with ModRM.
             0x10 | 0x11 | 0x28 | 0x29 | 0x2A | 0x2C | 0x2D | 0x2E | 0x2F | 0x51 | 0x54 | 0x55
-            | 0x56 | 0x57 | 0x58 | 0x59 | 0x5A | 0x5C | 0x5D | 0x5E | 0x6E | 0x6F | 0x7E
-            | 0x7F | 0xD6 | 0xD7 | 0xAF | 0xB6 | 0xB7 | 0xBE | 0xBF | 0xC2 | 0xC6 => {
-                has_modrm = true
-            }
+            | 0x56 | 0x57 | 0x58 | 0x59 | 0x5A | 0x5C | 0x5D | 0x5E | 0x6E | 0x6F | 0x7E | 0x7F
+            | 0xD6 | 0xD7 | 0xAF | 0xB6 | 0xB7 | 0xBE | 0xBF | 0xC2 | 0xC6 => has_modrm = true,
             // cmovcc, setcc, bt/bts/btr/btc and the ModRM+imm8 bit-test form.
             0x40..=0x4F | 0x90..=0x9F | 0xA3 | 0xAB | 0xB3 | 0xBB | 0xBA => has_modrm = true,
             // Ud2, fence/pause, endbr, prefetch: no operands.
@@ -270,7 +272,9 @@ mod tests {
     #[test]
     fn walks_the_qualified_retail_prologues() {
         // `cZoningGrid::Init` (`0x0046_0840`): movss, push, push, push, mov.
-        let init = [0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0x53, 0x56, 0x57, 0x8B, 0xF9];
+        let init = [
+            0xF3, 0x0F, 0x10, 0x44, 0x24, 0x04, 0x53, 0x56, 0x57, 0x8B, 0xF9,
+        ];
         assert_eq!(decode_all(&init).unwrap().len(), 5);
         assert_eq!(block_len(&init, 5).unwrap(), init.len());
 
@@ -286,7 +290,9 @@ mod tests {
         assert_eq!(block_len(&point, 4).unwrap(), point.len());
 
         // `cZoningGrid::RemoveParcel` (`0x0046_0530`).
-        let remove = [0x56, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x46, 0x44, 0x57, 0x85, 0xC0, 0x7C];
+        let remove = [
+            0x56, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x46, 0x44, 0x57, 0x85, 0xC0, 0x7C,
+        ];
         // The first 11 bytes decode; the trailing `7C` starts a `jcc rel8` whose displacement lies
         // beyond the verified prefix, so the block must fail closed instead of guessing.
         assert_eq!(decode_all(&remove[..11]).unwrap().len(), 5);
@@ -319,7 +325,10 @@ mod tests {
         assert_eq!(instruction_len(&[0x0F, 0x84, 1, 2, 3, 4], 0).unwrap(), 6);
         assert_eq!(instruction_len(&[0x68, 1, 2, 3, 4], 0).unwrap(), 5);
         assert_eq!(instruction_len(&[0x6A, 0x00], 0).unwrap(), 2);
-        assert_eq!(instruction_len(&[0xC7, 0x44, 0x24, 0x08, 1, 2, 3, 4], 0).unwrap(), 8);
+        assert_eq!(
+            instruction_len(&[0xC7, 0x44, 0x24, 0x08, 1, 2, 3, 4], 0).unwrap(),
+            8
+        );
     }
 
     #[test]
@@ -331,7 +340,10 @@ mod tests {
         // mov eax, [disp32]: ModRM + disp32.
         assert_eq!(instruction_len(&[0x8B, 0x05, 1, 2, 3, 4], 0).unwrap(), 6);
         // mov eax, [esp+sib+disp32].
-        assert_eq!(instruction_len(&[0x8B, 0x84, 0x8D, 1, 2, 3, 4], 0).unwrap(), 7);
+        assert_eq!(
+            instruction_len(&[0x8B, 0x84, 0x8D, 1, 2, 3, 4], 0).unwrap(),
+            7
+        );
     }
 
     #[test]

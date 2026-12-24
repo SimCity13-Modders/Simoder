@@ -11,8 +11,10 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
+use simoder_formats::region_city_state::{
+    CityStateLayout, city_state_layout, environment_from_city_state,
+};
 use simoder_formats::reject_reparse_or_symlink;
-use simoder_formats::region_city_state::environment_from_city_state;
 
 use super::{
     MAX_DECOMPRESSED_PREFIX_BYTES, MAX_DIRECTORY_ENTRIES, MAX_SAVE_FILE_BYTES,
@@ -74,10 +76,7 @@ pub(super) struct BoundedEntries {
 }
 
 /// Read at most `limit` entries from `directory`, reporting whether at least one more existed.
-pub(super) fn read_directory(
-    directory: &Path,
-    limit: usize,
-) -> std::io::Result<BoundedEntries> {
+pub(super) fn read_directory(directory: &Path, limit: usize) -> std::io::Result<BoundedEntries> {
     let mut entries = Vec::new();
     let mut capped = false;
     for entry in fs::read_dir(directory)? {
@@ -148,8 +147,10 @@ pub(super) fn outcome_of(environments: &BTreeSet<u32>) -> SaveEnvironmentOutcome
     }
 }
 
-/// Read one save's environment from its decompressed prefix.
-fn read_city_environment(path: &Path) -> Result<u32, SaveFileError> {
+/// Read one save's decompressed prefix, refusing links, non-files and oversized files.
+fn read_state_prefix(
+    path: &Path,
+) -> Result<(Vec<u8>, Option<std::time::SystemTime>), SaveFileError> {
     let metadata = reject_reparse_or_symlink(path).map_err(|error| io_failure(&error))?;
     if !metadata.is_file() {
         return Err(SaveFileError::NotRegularFile);
@@ -165,7 +166,22 @@ fn read_city_environment(path: &Path) -> Result<u32, SaveFileError> {
         .take(MAX_DECOMPRESSED_PREFIX_BYTES)
         .read_to_end(&mut prefix)
         .map_err(|error| SaveFileError::Decompression(error.to_string()))?;
+    Ok((prefix, metadata.modified().ok()))
+}
+
+/// Read one save's environment from its decompressed prefix.
+fn read_city_environment(path: &Path) -> Result<u32, SaveFileError> {
+    let (prefix, _) = read_state_prefix(path)?;
     environment_from_city_state(&prefix).map_err(SaveFileError::State)
+}
+
+/// Read one save's environment and first serialized EcoMap side plus its modification time.
+pub(super) fn read_state_layout(
+    path: &Path,
+) -> Result<(CityStateLayout, Option<std::time::SystemTime>), SaveFileError> {
+    let (prefix, modified) = read_state_prefix(path)?;
+    let layout = city_state_layout(&prefix).map_err(SaveFileError::State)?;
+    Ok((layout, modified))
 }
 
 /// Classify a file-system failure without repeating the absolute path it carries.

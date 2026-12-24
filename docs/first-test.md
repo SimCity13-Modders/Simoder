@@ -3,7 +3,7 @@
 This procedure verifies the installed DLL, explicit mod lifecycle and service
 ownership in an actual EA-launched game. Synthetic tests and successful compilation
 are prerequisites, not substitutes for these observations. Record current binary
-hashes and results under ignored .analysis/.
+hashes and results under ignored ignored investigation evidence
 
 ## Prepare and launch
 

@@ -1,6 +1,6 @@
 #![cfg_attr(windows, allow(unsafe_code))]
 
-//! Resolve the on-disk SimCity save root for a user account (`MiamiCenter/Simoder#52`).
+//! Resolve the on-disk SimCity save root for a user account.
 //!
 //! SimCity writes each region's cities below
 //! `<Documents>\SimCity\Games\<accountHash>\<regionId>\<cityUid>\state_file_*.egb`. `<Documents>`

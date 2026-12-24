@@ -223,7 +223,7 @@ SDK describes supported boundaries and DevTools owns authenticated tooling ingre
 The m1 unit changed design documentation only. It did not rebuild or rerun runtime
 tests: accepted l2 evidence (26/26,858joint checks) is historical for its exact candidate.
 Source/reference/preservation checks and the independent plan verdict live under
-ignored `.analysis/u3fm1-2026-10-17/`. VM, crash trials and OpenSCP PR #7 stay parked.
+ignored ignored investigation evidence. VM, crash trials and OpenSCP pull request 7 stay parked.
 
 ## MCUT-09 — Isolated m2 structural qualification
 
@@ -266,7 +266,7 @@ teardown, M/D availability during drain, closed/post-destruction callback denial
 anchor expiration and prompt actual scope retirement despite a retained plan.
 Production archive checks found zero test issuers or manager fixture/barrier
 symbols. Exact source/artifact/test evidence and independent verdict belong in
-ignored `.analysis/u3fm2-2026-10-17/`. No new end-user dependency or production
+ignored ignored investigation evidence. No new end-user dependency or production
 provider is introduced; game/VirtualBox/crash/PR actions remain outside qualification.
 
 ## MCUT-10 — Isolated m3 captured preparation
@@ -293,7 +293,7 @@ proof. M4a must bind the actual canonical manager participant into the joint
 transaction and revalidate under its ordered reservations. Production issuance,
 registry/domain effects and actual scheduler publication remain closed. Exact
 qualification and independent audit evidence belong in ignored
-`.analysis/u3fm3-2026-10-17/`; source/build tests do not establish game acceptance.
+ignored investigation evidence; source/build tests do not establish game acceptance.
 
 Win32 Release build passed. The complete 28-test host suite passed in 33.35 seconds,
 including 118 preparation checks, using an independently reviewed temporary
@@ -352,7 +352,7 @@ Allocation/free and lifecycle probes cover the existing native test fence, not
 every C/realloc/Lua allocation or arbitrary file/wait behavior. The defensive
 post-marker Indeterminate branch remains source-reviewed rather than deliberately
 fault-injected. Exact artifacts, limitations and independent audit are recorded
-under ignored `.analysis/u3fm4a-2026-10-17/`. Production issuers, real readiness
+under ignored ignored investigation evidence. Production issuers, real readiness
 observers, operational semantic request-context issuance, delayed command consumer,
 persistence, game, operating-system VM and crash-test acceptance remain outside
 this qualification. No new end-user dependency is introduced.
@@ -400,7 +400,7 @@ queues and retry policy remain m5 decisions; a later no-op success is not proof
 that an earlier failed eviction was repaired. Existing textual-owner Lua logging
 is not newly generation-tagged by this consumer. Stage evidence and verification
 limits belong in ignored
-`.analysis/u3fm4b-2026-10-17/` until exact independent audit and human acceptance.
+ignored investigation evidence until exact independent audit and human acceptance.
 
 The final Win32 Release build and all 30 host tests passed at ordinary process
 priority in 35.48 seconds, including 1021 command checks and 2046 actual-manager
@@ -443,7 +443,7 @@ symbol segregation: all 13 groups absent. DLL remains x86, 1,930,240 bytes.
 Audit V1-AUD-001 required the fixture to distinguish clean unbound, stale and
 partial association. The corrected oracle and all regressions were re-executed;
 production binding behavior is unchanged. Exact source/artifact pins and
-independent audit are retained in `.analysis/u3fm5b2b1-2026-10-17/`. Enrollment
+independent audit are retained in ignored investigation evidence. Enrollment
 is inventory only; no VM retirement or manager finalization certificate follows.
 
 
@@ -452,7 +452,7 @@ Actual retirement checks: 519 (poll-count dependent). Native retirement metadata
 80 bytes and fixture action-holder aggregate 72 bytes, within separate
 128/256-byte bounds. All fourteen fixture symbol groups are absent from production.
 Integrated DLL remains x86, 1,930,240 bytes. Exact source/artifact/evidence and
-independent audit reside in `.analysis/u3fm5b2b2-2026-10-17/`. This is isolated
+independent audit reside in ignored investigation evidence. This is isolated
 current-record VM/slot qualification, not whole-manager Finalizable/Closed.
 
 V3 implements the independently reviewed original-Plan retirement profile in

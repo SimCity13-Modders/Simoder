@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="562" viewBox="0 0 1000 562">
+<defs><filter id="shadowBlur" x="-20%" y="-40%" width="140%" height="180%"><feGaussianBlur stdDeviation="15"/></filter><filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="6"/></filter><linearGradient id="slabTop" x1="0" y1="0" x2="0.2" y2="1"><stop offset="0" stop-color="#c9f7ff"/><stop offset="0.55" stop-color="#9cebfa"/><stop offset="1" stop-color="#7bd9f3"/></linearGradient><linearGradient id="slabLeft" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#57b9ec"/><stop offset="1" stop-color="#368dd2"/></linearGradient><linearGradient id="slabRight" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#74d0f3"/><stop offset="1" stop-color="#4aa2e2"/></linearGradient><radialGradient id="sheen" cx="0.5" cy="0.38" r="0.62"><stop offset="0" stop-color="#f2feff" stop-opacity="0.7"/><stop offset="0.55" stop-color="#d9fbff" stop-opacity="0.22"/><stop offset="1" stop-color="#d9fbff" stop-opacity="0"/></radialGradient></defs>
+<ellipse cx="500" cy="512" rx="400" ry="36" fill="#16384f" opacity="0.38" filter="url(#shadowBlur)"/>
+<polygon points="30.00,286.00 500.00,504.00 500.00,530.00 30.00,312.00" fill="url(#slabLeft)" stroke="#2f7fb6" stroke-width="2.2" stroke-linejoin="round"/>
+<polygon points="500.00,504.00 970.00,286.00 970.00,312.00 500.00,530.00" fill="url(#slabRight)" stroke="#2f7fb6" stroke-width="2.2" stroke-linejoin="round"/>
+<polygon points="500.00,68.00 970.00,286.00 500.00,504.00 30.00,286.00" fill="url(#slabTop)" stroke="#2c80b8" stroke-width="2.6" stroke-linejoin="round"/>
+<polygon points="500.00,68.00 970.00,286.00 500.00,504.00 30.00,286.00" fill="url(#sheen)"/>
+<polygon points="500.00,85.00 944.00,286.00 500.00,487.00 56.00,286.00" fill="none" stroke="#e5fcff" stroke-width="2.0" stroke-linejoin="round" opacity="0.5"/>
+<polygon points="500.00,102.00 916.00,286.00 500.00,470.00 84.00,286.00" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linejoin="round" opacity="0.28"/>
+<polyline points="46.0,286.0 500.0,80.0 954.0,286.0" fill="none" stroke="#f2feff" stroke-width="2.4" opacity="0.65" stroke-linejoin="round"/>
+</svg>

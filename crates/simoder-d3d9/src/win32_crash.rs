@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use simoder_crash::MAX_CRASH_STACK_FRAMES;
 use simoder_crash::{
     CrashHandlerCoordinator, ExceptionCode, ExceptionContext, FaultCaptureRequest,
-    FaultClassification, LoadedModule, MAX_CRASH_LOG_TAIL_LINES, MemoryAccessKind,
-    SymbolCatalog, UnwindCompleteness, redact_sensitive_text,
+    FaultClassification, LoadedModule, MAX_CRASH_LOG_TAIL_LINES, MemoryAccessKind, SymbolCatalog,
+    UnwindCompleteness, redact_sensitive_text,
 };
 
 use crate::proxy_ffi::global_simoder_runtime;
@@ -23,80 +23,20 @@ use crate::win32_crash_ui::show_crash_report_window;
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
-const EXCEPTION_MAXIMUM_PARAMETERS: usize = 15;
-const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
-const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
 const MAX_SNAPSHOT_MODULES: usize = 256;
 
-#[repr(C)]
-struct ExceptionRecord {
-    exception_code: u32,
-    exception_flags: u32,
-    exception_record: *mut ExceptionRecord,
-    exception_address: *mut c_void,
-    number_parameters: u32,
-    exception_information: [usize; EXCEPTION_MAXIMUM_PARAMETERS],
-}
-
-#[repr(C)]
-struct ExceptionPointers {
-    exception_record: *mut ExceptionRecord,
-    context_record: *mut c_void,
-}
-
-#[repr(C)]
-struct ModuleEntry32W {
-    dw_size: u32,
-    th32_module_id: u32,
-    th32_process_id: u32,
-    glblcnt_usage: u32,
-    proccnt_usage: u32,
-    mod_base_addr: *mut u8,
-    mod_base_size: u32,
-    h_module: *mut c_void,
-    sz_module: [u16; 256],
-    sz_exe_path: [u16; 260],
-}
-
-impl Default for ModuleEntry32W {
-    fn default() -> Self {
-        Self {
-            dw_size: std::mem::size_of::<Self>() as u32,
-            th32_module_id: 0,
-            th32_process_id: 0,
-            glblcnt_usage: 0,
-            proccnt_usage: 0,
-            mod_base_addr: std::ptr::null_mut(),
-            mod_base_size: 0,
-            h_module: std::ptr::null_mut(),
-            sz_module: [0; 256],
-            sz_exe_path: [0; 260],
-        }
-    }
-}
-
-type TopLevelExceptionFilter = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn SetUnhandledExceptionFilter(
-        lp_top_level_exception_filter: Option<TopLevelExceptionFilter>,
-    ) -> Option<TopLevelExceptionFilter>;
-    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
-    fn Module32FirstW(h_snapshot: *mut c_void, lpme: *mut ModuleEntry32W) -> i32;
-    fn Module32NextW(h_snapshot: *mut c_void, lpme: *mut ModuleEntry32W) -> i32;
-    fn CloseHandle(h_object: *mut c_void) -> i32;
-    fn GetCurrentProcessId() -> u32;
-    fn GetCurrentProcess() -> *mut c_void;
-    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
-    fn GetConsoleWindow() -> *mut c_void;
-    fn FreeConsole() -> i32;
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
-}
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleWindow};
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, TerminateProcess,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
 
 struct CrashRuntimeConfig {
     primary_crash_dir: PathBuf,
@@ -132,17 +72,19 @@ fn collect_loaded_modules() -> Vec<LoadedModule> {
         return Vec::new();
     }
     let mut modules = Vec::new();
-    let mut entry = ModuleEntry32W::default();
-    // SAFETY: `entry.dw_size` is initialized to `size_of::<ModuleEntry32W>()`.
+    // SAFETY: `MODULEENTRY32W` is a plain Win32 data structure for which all-zero is a valid initial value; `dwSize` is set immediately below.
+    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    // SAFETY: `entry.dwSize` is initialized to `size_of::<MODULEENTRY32W>()`.
     if unsafe { Module32FirstW(snap, &mut entry) } != 0 {
         loop {
-            let name = wide_z_to_string(&entry.sz_module);
-            let path = redact_sensitive_text(&wide_z_to_string(&entry.sz_exe_path));
+            let name = wide_z_to_string(&entry.szModule);
+            let path = redact_sensitive_text(&wide_z_to_string(&entry.szExePath));
             modules.push(LoadedModule {
                 name,
                 path,
-                base_address: entry.mod_base_addr as usize as u32,
-                size_bytes: entry.mod_base_size,
+                base_address: entry.modBaseAddr as usize as u32,
+                size_bytes: entry.modBaseSize,
                 sha256: None,
             });
             if modules.len() >= MAX_SNAPSHOT_MODULES {
@@ -161,6 +103,7 @@ fn collect_loaded_modules() -> Vec<LoadedModule> {
     modules
 }
 
+// SAFETY: Caller passes a valid Win32 x86 `CONTEXT` pointer from `EXCEPTION_POINTERS`; null is handled before reading fixed offsets.
 #[cfg(target_arch = "x86")]
 unsafe fn read_x86_context(ctx_ptr: *const c_void) -> (u32, u32, u32, [u32; 6]) {
     if ctx_ptr.is_null() {
@@ -183,6 +126,7 @@ unsafe fn read_x86_context(ctx_ptr: *const c_void) -> (u32, u32, u32, [u32; 6]) 
     (eip, esp, ebp, [eax, ebx, ecx, edx, esi, edi])
 }
 
+// SAFETY: Target is not x86; the function ignores the pointer and returns a zeroed context without dereferencing.
 #[cfg(not(target_arch = "x86"))]
 unsafe fn read_x86_context(_ctx_ptr: *const c_void) -> (u32, u32, u32, [u32; 6]) {
     (0, 0, 0, [0; 6])
@@ -220,7 +164,8 @@ fn walk_x86_ebp_frames(_start_ebp: u32) -> (Vec<u32>, UnwindCompleteness) {
     (Vec::new(), UnwindCompleteness::PartialLeafNoFramePointer)
 }
 
-unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointers) -> i32 {
+// SAFETY: Windows SEH unhandled-exception filter entry; `info` is either null or a valid `EXCEPTION_POINTERS` whose records are read only after null validation.
+unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
     if IN_CRASH_FILTER
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
@@ -236,7 +181,7 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
     }
 
     // SAFETY: `info` is non-null from Windows SEH dispatcher.
-    let (rec_ptr, ctx_ptr) = unsafe { ((*info).exception_record, (*info).context_record) };
+    let (rec_ptr, ctx_ptr) = unsafe { ((*info).ExceptionRecord, (*info).ContextRecord) };
     if rec_ptr.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -245,11 +190,11 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
     let (raw_code, exc_addr, num_params, info0, info1) = unsafe {
         let r = &*rec_ptr;
         (
-            r.exception_code,
-            r.exception_address as usize as u32,
-            r.number_parameters,
-            r.exception_information[0],
-            r.exception_information[1],
+            r.ExceptionCode as u32,
+            r.ExceptionAddress as usize as u32,
+            r.NumberParameters,
+            r.ExceptionInformation[0],
+            r.ExceptionInformation[1],
         )
     };
 
@@ -264,7 +209,7 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
     };
 
     // SAFETY: `ctx_ptr` comes from `EXCEPTION_POINTERS` on the faulting thread.
-    let (eip, esp, ebp, gpr) = unsafe { read_x86_context(ctx_ptr) };
+    let (eip, esp, ebp, gpr) = unsafe { read_x86_context(ctx_ptr.cast()) };
     let effective_eip = if eip != 0 { eip } else { exc_addr };
     let (raw_return_addresses, unwind) = walk_x86_ebp_frames(ebp);
     let loaded_modules = collect_loaded_modules();
@@ -326,16 +271,16 @@ unsafe extern "system" fn unhandled_exception_filter(info: *mut ExceptionPointer
         "Simoder Crash Report ({:#010X})",
         req.context.raw_exception_code
     );
-    crate::win32_window_dispatch::shutdown_window_dispatch();
+    crate::win32_window_dispatch::stop_window_dispatch_after_fault();
     let game_hwnd = crate::win32_window_dispatch::current_bound_window();
     // SAFETY: Hide the frozen game window and detach/hide the developer console so only the Crash Handler stays visible.
     unsafe {
         if game_hwnd != 0 {
-            let _ = ShowWindow(game_hwnd as *mut c_void, 0);
+            let _ = ShowWindow(game_hwnd as *mut c_void, SW_HIDE);
         }
         let console_hwnd = GetConsoleWindow();
         if !console_hwnd.is_null() {
-            let _ = ShowWindow(console_hwnd, 0);
+            let _ = ShowWindow(console_hwnd, SW_HIDE);
         }
         let _ = FreeConsole();
     }

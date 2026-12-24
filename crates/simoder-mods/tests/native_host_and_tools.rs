@@ -12,7 +12,7 @@ use simoder_mods::{
     ModToolDescriptor, NativeModuleCallbacks, NativeModuleHost, NativeModuleRegistration,
     NativeModuleScopeState, SD_CONTRACT_SHA256_HEX, SD_READY_MENU, SD_READY_RUNTIME, SdHandle,
     SdLifecycleState, SdModuleDescriptorV2, SdModuleDescriptorV2Ex, SdResult,
-    build_retail_debug_tools_overlay_package, build_retail_debug_tool_resources,
+    build_retail_debug_tool_resources, build_retail_debug_tools_overlay_package,
 };
 
 struct MockNativeMcpModule {
@@ -54,6 +54,98 @@ impl NativeModuleCallbacks for MockNativeMcpModule {
             SdResult::Ok
         }
     }
+}
+
+/// Module whose `AdmitV2` fails while its drain is still busy (in-flight callback stand-in).
+struct FailedAdmissionModule {
+    busy_on_drain: AtomicBool,
+}
+
+impl NativeModuleCallbacks for FailedAdmissionModule {
+    fn query_v2(&self, host_version: u32, descriptor: &mut SdModuleDescriptorV2) -> SdResult {
+        if host_version != 2 {
+            return SdResult::Version;
+        }
+        descriptor.fill_canonical()
+    }
+
+    fn prepare_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+
+    fn admit_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::OperationFailed
+    }
+
+    fn quiesce_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+
+    fn drain_v2(&self, _owner: SdHandle) -> SdResult {
+        if self.busy_on_drain.load(Ordering::SeqCst) {
+            SdResult::Busy
+        } else {
+            SdResult::Ok
+        }
+    }
+}
+
+#[test]
+fn failed_admission_with_busy_drain_stays_stopping_until_retry_then_repares_cleanly() {
+    let mut host = NativeModuleHost::with_limits(2, 4);
+    host.set_runtime_readiness(
+        true,
+        SdLifecycleState::Ready,
+        SD_READY_RUNTIME | SD_READY_MENU,
+    );
+    let sha = "b".repeat(64);
+    let reg = NativeModuleRegistration {
+        module_id: "simoder.failed-admission".into(),
+        expected_sha256: sha.clone(),
+        observed_sha256: sha,
+        source_size_bytes: 64 * 1024,
+        mapped_image_bytes: 128 * 1024,
+        native_trust_approved: true,
+    };
+    let module = Arc::new(FailedAdmissionModule {
+        busy_on_drain: AtomicBool::new(true),
+    });
+    let owner = host
+        .prepare_module(&reg, Arc::clone(&module) as Arc<dyn NativeModuleCallbacks>)
+        .expect("trusted module prepares");
+    assert_eq!(host.admit_module(owner), SdResult::OperationFailed);
+    assert_eq!(
+        host.generation_state(owner),
+        Some(NativeModuleScopeState::Stopping),
+        "failed admission with in-flight work must stay Stopping, not Drained"
+    );
+    // The failed-admission cleanup drain is busy while the callback is in flight.
+    assert_eq!(host.drain_module(owner), SdResult::Busy);
+    assert_eq!(
+        host.generation_state(owner),
+        Some(NativeModuleScopeState::Stopping)
+    );
+    // `NativeModuleHost` itself does not schedule retries; without an external retry (the host
+    // runtime queues failed admissions and retries before the next admission/shutdown), re-preparing
+    // the same mod_id is rejected as Conflict until Drain succeeds.
+    assert_eq!(
+        host.prepare_module(&reg, Arc::clone(&module) as Arc<dyn NativeModuleCallbacks>),
+        Err(SdResult::Conflict)
+    );
+    module.busy_on_drain.store(false, Ordering::SeqCst);
+    assert_eq!(host.drain_module(owner), SdResult::Ok);
+    assert_eq!(
+        host.generation_state(owner),
+        Some(NativeModuleScopeState::Drained)
+    );
+    // After a successful retry the same module_id can be re-prepared/admitted again.
+    let retried = host
+        .prepare_module(&reg, Arc::clone(&module) as Arc<dyn NativeModuleCallbacks>)
+        .expect("re-prepare after drain");
+    assert_ne!(retried, owner);
+    assert_eq!(host.admit_module(retried), SdResult::OperationFailed);
+    module.busy_on_drain.store(false, Ordering::SeqCst);
+    assert_eq!(host.drain_module(retried), SdResult::Ok);
 }
 
 #[test]
@@ -137,14 +229,15 @@ fn native_module_host_enforces_abi_v2_trust_base_readiness_single_owner_and_imag
 }
 
 #[test]
-fn decoupled_host_tool_registry_allows_mods_to_register_tools_without_mcp_installed_and_revokes_on_unload() {
+fn decoupled_host_tool_registry_allows_mods_to_register_tools_without_mcp_installed_and_revokes_on_unload()
+ {
     let mut registry = HostToolRegistry::new();
 
     // Mod registers a custom MCP tool while no MCP DevTool mod is installed -> succeeds cleanly!
     registry
         .register_tool(
             ModToolDescriptor {
-                owner_mod_id: "dawid.traffic-analytics".into(),
+                owner_mod_id: "example.traffic-analytics".into(),
                 owner_generation: 3,
                 name: "inspect_congestion".into(),
                 description: "Inspect road congestion metrics.".into(),
@@ -165,13 +258,16 @@ fn decoupled_host_tool_registry_allows_mods_to_register_tools_without_mcp_instal
 
     let listed = registry.list_tools();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].name, "dawid.traffic-analytics.inspect_congestion");
+    assert_eq!(
+        listed[0].name,
+        "example.traffic-analytics.inspect_congestion"
+    );
 
     // Invocation without required grant is denied.
     let empty_grants = BTreeSet::new();
     assert_eq!(
         registry.invoke_tool(
-            "dawid.traffic-analytics.inspect_congestion",
+            "example.traffic-analytics.inspect_congestion",
             &json!({"avenueOnly": true}),
             &empty_grants
         ),
@@ -183,7 +279,7 @@ fn decoupled_host_tool_registry_allows_mods_to_register_tools_without_mcp_instal
     grants.insert("mod.traffic.read".into());
     let res = registry
         .invoke_tool(
-            "dawid.traffic-analytics.inspect_congestion",
+            "example.traffic-analytics.inspect_congestion",
             &json!({"avenueOnly": true}),
             &grants,
         )
@@ -193,13 +289,13 @@ fn decoupled_host_tool_registry_allows_mods_to_register_tools_without_mcp_instal
 
     // When the mod is disabled or reloaded, its generation is revoked and tools become unreachable.
     assert_eq!(
-        registry.revoke_mod_generation("dawid.traffic-analytics", 3),
+        registry.revoke_mod_generation("example.traffic-analytics", 3),
         1
     );
     assert!(registry.list_tools().is_empty());
     assert_eq!(
         registry.invoke_tool(
-            "dawid.traffic-analytics.inspect_congestion",
+            "example.traffic-analytics.inspect_congestion",
             &json!({}),
             &grants
         ),
@@ -220,21 +316,33 @@ fn openscp_debug_tools_overlay_builder_rejects_empty_packages_deterministically(
         Some(DEFAULT_UI_CATEGORY),
     )
     .expect_err("Missing debug tool definitions must fail deterministically");
-    assert!(err.to_string().contains(&format!("0x{:08X}", DEBUG_TOOLS[0])));
+    assert!(
+        err.to_string()
+            .contains(&format!("0x{:08X}", DEBUG_TOOLS[0]))
+    );
 }
 
 /// @summary Prepare all three debug-tool replacements without publishing partial resources.
 #[test]
 fn debug_tool_resources_are_owner_scoped_validated_and_hashed() {
     use simoder_core::{Digest, Sha256, Tgi, hex};
-    use simoder_formats::{Key, Kind, PropType, Property, PropertyFile, Value, build_resource_overlay};
     use simoder_formats::sc_properties::PropertyEncoding;
-    use simoder_mods::{HASH_PARENT, HASH_TOOL_CATEGORY, HASH_UI_TOOL_CATEGORY, LIVE_TOOL_PARENT, PROP_TYPE_ID, RawResourceOperation, TOOL_GROUP};
+    use simoder_formats::{
+        Key, Kind, PropType, Property, PropertyFile, Value, build_resource_overlay,
+    };
+    use simoder_mods::{
+        HASH_PARENT, HASH_TOOL_CATEGORY, HASH_UI_TOOL_CATEGORY, LIVE_TOOL_PARENT, PROP_TYPE_ID,
+        RawResourceOperation, TOOL_GROUP,
+    };
 
     let make_key = |hash, instance| Property {
         hash,
         prop_type: PropType::Key,
-        kind: Kind::Scalar(Value::Key(Key { type_id: PROP_TYPE_ID, group: TOOL_GROUP, instance })),
+        kind: Kind::Scalar(Value::Key(Key {
+            type_id: PROP_TYPE_ID,
+            group: TOOL_GROUP,
+            instance,
+        })),
         encoding: PropertyEncoding::default(),
     };
     let payload = PropertyFile {
@@ -244,24 +352,49 @@ fn debug_tool_resources_are_owner_scoped_validated_and_hashed() {
             make_key(HASH_PARENT, 0x33333333),
         ],
         claimed_count: 3,
-    }.encode_canonical().unwrap();
-    let entries: Vec<_> = DEBUG_TOOLS.iter().map(|instance| (
-        Tgi { type_id: PROP_TYPE_ID, group: TOOL_GROUP, instance: *instance }, payload.clone()
-    )).collect();
+    }
+    .encode_canonical()
+    .unwrap();
+    let entries: Vec<_> = DEBUG_TOOLS
+        .iter()
+        .map(|instance| {
+            (
+                Tgi {
+                    type_id: PROP_TYPE_ID,
+                    group: TOOL_GROUP,
+                    instance: *instance,
+                },
+                payload.clone(),
+            )
+        })
+        .collect();
     let temp = tempfile::tempdir().unwrap();
     let package = temp.path().join("game.package");
     std::fs::write(&package, build_resource_overlay(&entries).unwrap()).unwrap();
-    let (resources, patches) = build_retail_debug_tool_resources(&package, "simoder.devtools", None, None).unwrap();
+    let (resources, patches) =
+        build_retail_debug_tool_resources(&package, "simoder.devtools", None, None).unwrap();
     assert_eq!(resources.len(), 3);
     assert_eq!(patches.len(), 3);
     for (resource, expected_instance) in resources.iter().zip(DEBUG_TOOLS) {
         assert_eq!(resource.owner, "simoder.devtools");
         assert_eq!(resource.operation, RawResourceOperation::Replace);
-        assert_eq!(resource.id, format!("{PROP_TYPE_ID:08X}:{TOOL_GROUP:08X}:{expected_instance:016X}"));
-        assert_eq!(resource.sha256, hex::encode(Sha256::digest(&resource.bytes)));
+        assert_eq!(
+            resource.id,
+            format!("{PROP_TYPE_ID:08X}:{TOOL_GROUP:08X}:{expected_instance:016X}")
+        );
+        assert_eq!(
+            resource.sha256,
+            hex::encode(Sha256::digest(&resource.bytes))
+        );
         let decoded = PropertyFile::parse(&resource.bytes).unwrap();
-        for (hash, expected) in [(HASH_TOOL_CATEGORY, DEFAULT_CATEGORY), (HASH_UI_TOOL_CATEGORY, DEFAULT_UI_CATEGORY), (HASH_PARENT, LIVE_TOOL_PARENT)] {
-            assert!(matches!(decoded.get(hash).map(|p| &p.kind), Some(Kind::Scalar(Value::Key(key))) if key.instance == expected));
+        for (hash, expected) in [
+            (HASH_TOOL_CATEGORY, DEFAULT_CATEGORY),
+            (HASH_UI_TOOL_CATEGORY, DEFAULT_UI_CATEGORY),
+            (HASH_PARENT, LIVE_TOOL_PARENT),
+        ] {
+            assert!(
+                matches!(decoded.get(hash).map(|p| &p.kind), Some(Kind::Scalar(Value::Key(key))) if key.instance == expected)
+            );
         }
     }
     assert!(build_retail_debug_tool_resources(&package, "../bad", None, None).is_err());
@@ -273,10 +406,15 @@ fn debug_tool_resources_are_owner_scoped_validated_and_hashed() {
 #[test]
 #[ignore = "requires SIMODER_RETAIL_PACKAGE pointing to an installed retail package"]
 fn debug_tool_resources_prepare_from_local_retail_package() {
-    let path = std::env::var_os("SIMODER_RETAIL_PACKAGE").expect("SIMODER_RETAIL_PACKAGE must be set");
+    let path =
+        std::env::var_os("SIMODER_RETAIL_PACKAGE").expect("SIMODER_RETAIL_PACKAGE must be set");
     let (resources, patches) = build_retail_debug_tool_resources(
-        std::path::Path::new(&path), "simoder.devtools", None, None,
-    ).expect("retail package must contain valid debug-tool definitions");
+        std::path::Path::new(&path),
+        "simoder.devtools",
+        None,
+        None,
+    )
+    .expect("retail package must contain valid debug-tool definitions");
     assert_eq!(resources.len(), 3);
     assert_eq!(patches.len(), 3);
 }
@@ -391,8 +529,7 @@ fn native_host_accepts_old_v2_contract_digest_for_compatible_layout() {
 fn native_host_accepts_abi_2_1_query_ex() {
     let mut host = NativeModuleHost::with_limits(2, 4);
     let callbacks = Arc::new(
-        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES)
-            .with_ex(ex_descriptor()),
+        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES).with_ex(ex_descriptor()),
     );
     let owner = host
         .prepare_module(
@@ -413,8 +550,7 @@ fn native_host_rejects_incompatible_abi_2_1_descriptors() {
     let mut future_minor = ex_descriptor();
     future_minor.abi_minor = 2;
     let callbacks = Arc::new(
-        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES)
-            .with_ex(future_minor),
+        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES).with_ex(future_minor),
     );
     assert_eq!(
         host.prepare_module(
@@ -426,9 +562,8 @@ fn native_host_rejects_incompatible_abi_2_1_descriptors() {
 
     let mut feature = ex_descriptor();
     feature.feature_bits = 1;
-    let callbacks = Arc::new(
-        CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES).with_ex(feature),
-    );
+    let callbacks =
+        Arc::new(CompatCallbacks::new(simoder_mods::SD_CONTRACT_SHA256_BYTES).with_ex(feature));
     assert_eq!(
         host.prepare_module(
             &compat_registration("author.unknown-feature"),

@@ -174,6 +174,8 @@ pub struct SdHandle {
     pub generation: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<SdHandle>() == 8);
+
 /// Structure negotiation header prefix (`SdHeader`: `size` + `version`, 8 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +185,8 @@ pub struct SdHeader {
     /// Structure schema version.
     pub version: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<SdHeader>() == 8);
 
 /// Module contract identity descriptor (`SdModuleDescriptorV2`, 56 bytes).
 #[repr(C)]
@@ -201,6 +205,9 @@ pub struct SdModuleDescriptorV2 {
     /// 32-byte raw SHA-256 digest matching [`SD_CONTRACT_SHA256_HEX`].
     pub contract_sha256: [u8; 32],
 }
+
+const _: () =
+    assert!(std::mem::size_of::<SdModuleDescriptorV2>() == SD_MODULE_DESCRIPTOR_V2_SIZE as usize);
 
 impl SdModuleDescriptorV2 {
     /// Construct an empty caller-sized V2 descriptor header ready for `SimoderModule_QueryV2`.
@@ -290,6 +297,10 @@ pub struct SdModuleDescriptorV2Ex {
     /// Exact v2 baseline contract SHA-256.
     pub contract_sha256: [u8; 32],
 }
+
+const _: () = assert!(
+    std::mem::size_of::<SdModuleDescriptorV2Ex>() == SD_MODULE_DESCRIPTOR_V2EX_SIZE as usize
+);
 
 impl SdModuleDescriptorV2Ex {
     /// Construct an empty caller-sized descriptor ready for `SimoderModule_QueryV2Ex`.
@@ -494,15 +505,19 @@ impl NativeModuleHost {
             return Err(SdResult::Invalid);
         }
         if !reg.native_trust_approved
-            || !reg.expected_sha256.eq_ignore_ascii_case(&reg.observed_sha256)
+            || !reg
+                .expected_sha256
+                .eq_ignore_ascii_case(&reg.observed_sha256)
             || reg.expected_sha256.len() != 64
         {
             return Err(SdResult::Denied);
         }
 
-        if self.generations.iter().any(|g| {
-            g.module_id == reg.module_id && g.state != NativeModuleScopeState::Drained
-        }) {
+        if self
+            .generations
+            .iter()
+            .any(|g| g.module_id == reg.module_id && g.state != NativeModuleScopeState::Drained)
+        {
             return Err(SdResult::Conflict);
         }
 

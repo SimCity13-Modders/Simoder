@@ -14,6 +14,7 @@ oxc_sourcemap = "9.0.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+simoder-formats = { path = "../simoder-formats" }
 tempfile.workspace = true
 walkdir.workspace = true
 

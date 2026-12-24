@@ -88,8 +88,7 @@ The scheduler's real coverage is the integration suite in
 `crates/simoder-scripting/tests/`: `vm_luau.rs` and `vm_js.rs` exercise VM
 lifecycle, `require`, sandboxing, timeouts and out-of-memory handling;
 `beta_extensions.rs` covers the scheduler lifecycle, the PROP patch reducer,
-delayed calls and retirement; `cross_vm_hooks.rs` and `cross_mod_collab.rs` cover
-synchronous cross-VM chains and cross-mod events/interfaces; `engine_events.rs`
+delayed calls and retirement; `cross_mod_collab.rs` covers cross-mod events/interfaces; `engine_events.rs`
 covers deterministic subscription fanout and mod-reload cleanup. The original
 `simoder-script-scheduler-tests` / `simoder-script-lifecycle-transaction-tests`
 targets named in earlier drafts are not part of this workspace.

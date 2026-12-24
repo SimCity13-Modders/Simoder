@@ -207,7 +207,10 @@ fn normalized_windows_path(path: &Path) -> String {
         raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
     };
     let unc_prefix = stripped.starts_with(r"\\");
-    let parts: Vec<&str> = stripped.split('\\').filter(|s| !s.is_empty() && *s != ".").collect();
+    let parts: Vec<&str> = stripped
+        .split('\\')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
     let joined = if unc_prefix {
         format!(r"\\{}", parts.join(r"\"))
     } else {

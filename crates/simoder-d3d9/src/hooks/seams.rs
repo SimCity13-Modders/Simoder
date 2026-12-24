@@ -6,4 +6,6 @@
 //! [`crate::hooks::domains::region`]; this module keeps the historical `hooks::seams` path working
 //! for the call sites that still reference it.
 
-pub use crate::hooks::domains::region::{PATCHED_SEAMS, RegionSeam, ResolvedRegionSeams};
+pub use crate::hooks::domains::region::{
+    PATCHED_SEAMS, RegionDecalExtentWord, RegionSeam, ResolvedRegionSeams,
+};

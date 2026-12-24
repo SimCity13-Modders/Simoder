@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Multi-region slot assignment rules for declared regions (`MiamiCenter/Simoder#50` item 3,
-//! `MiamiCenter/Simoder#75`).
+//! Multi-region slot assignment rules for declared regions.
 //!
 //! [`RegionSlotMap`] owns one decision at a time; this module owns the batch the loader actually
 //! holds: every declared region with its optional preference, assigned in one pass so that two
@@ -21,7 +20,7 @@
 //!    batch never rewrites a stored free slot. A stored slot that lies in a retail range is the one
 //!    exception: it is migrated to a free slot and reported as
 //!    [`super::region_slots::Reassignment::VanillaStoredSlot`], because keeping it would keep the
-//!    mod's region in a retail position (the `superflat,9` case from `MiamiCenter/Simoder#75`).
+//!    mod's region in a retail position (the `superflat,9` case).
 //! 5. The batch is all-or-nothing: it validates on a copy and commits only after every request
 //!    succeeded, so an invalid id, a duplicate region, or an exhausted map leaves the caller's map
 //!    untouched.
@@ -126,7 +125,10 @@ pub fn assign_region_slots(
     *map = staged;
 
     decided.sort_unstable_by_key(|(index, _)| *index);
-    Ok(decided.into_iter().map(|(_, assignment)| assignment).collect())
+    Ok(decided
+        .into_iter()
+        .map(|(_, assignment)| assignment)
+        .collect())
 }
 
 #[cfg(test)]
@@ -210,9 +212,14 @@ mod tests {
     fn re_assigning_returns_the_existing_slot() {
         let mut map = RegionSlotMap::new();
         let first = assign_region_slots(&mut map, &[request("superflat", Some(FREE))]).unwrap();
-        let second = assign_region_slots(&mut map, &[request("superflat", Some(FREE + 5))]).unwrap();
+        let second =
+            assign_region_slots(&mut map, &[request("superflat", Some(FREE + 5))]).unwrap();
         assert_eq!(first[0].slot(), FREE);
-        assert_eq!(second[0].slot(), FREE, "a stored free slot is never rewritten");
+        assert_eq!(
+            second[0].slot(),
+            FREE,
+            "a stored free slot is never rewritten"
+        );
         assert_eq!(second[0].outcome(), SlotOutcome::Existing);
     }
 
@@ -291,7 +298,10 @@ mod tests {
                 region_id: "alpha".to_string()
             }
         );
-        assert!(map.assignments().next().is_none(), "the batch is all-or-nothing");
+        assert!(
+            map.assignments().next().is_none(),
+            "the batch is all-or-nothing"
+        );
     }
 
     #[test]
@@ -310,7 +320,10 @@ mod tests {
         assign_region_slots(&mut map, &[request("alpha", Some(FREE))]).unwrap();
         let assigned = assign_region_slots(
             &mut map,
-            &[request("alpha", Some(FREE + 1)), request("beta", Some(FREE))],
+            &[
+                request("alpha", Some(FREE + 1)),
+                request("beta", Some(FREE)),
+            ],
         )
         .unwrap();
         assert_eq!(assigned[0].outcome(), SlotOutcome::Existing);

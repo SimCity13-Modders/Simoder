@@ -1,7 +1,7 @@
 //! Round-robin script scheduler coordinating Luau and QuickJS-NG VMs, staged atomic replacement,
 //! aggregate memory accounting, `DelayedCalls`, custom events, and isolated per-mod fault policies.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,12 +13,15 @@ use crate::delayed_calls::{
     DelayedCallQueue, DelayedCallScheduleRequest, DueDelayedCall, SimulationClockSample,
 };
 use crate::engine_events::{
-    EngineEventBus, EngineEventHandler, EngineEventId, EngineEventPayload, EngineEventPublishOutcome,
-    EngineEventSubscriptionId,
+    EngineEventBus, EngineEventHandler, EngineEventId, EngineEventPayload,
+    EngineEventPublishOutcome, EngineEventSubscriptionId,
 };
-use crate::events::{EventBus, EventEmitOutcome, EventHandler, EventKey, EventSchema, EventSubscriptionId};
+use crate::events::{
+    EventBus, EventEmitOutcome, EventHandler, EventKey, EventSchema, EventSubscriptionId,
+};
 use crate::hooks::{HookPolicyRegistry, HookValue, InvocationFrameStack};
 use crate::interfaces::InterfaceRegistry;
+use crate::native_hooks::SeamHooksHost;
 use crate::types::{
     FaultPolicy, ModIdentity, PropHostAccess, ScriptDefinition, ScriptError, ScriptPatchCommand,
     ScriptStatusSnapshot, VmGeneration,
@@ -85,13 +88,19 @@ pub(crate) struct SchedulerState {
     pub(crate) events: EventBus,
     pub(crate) engine_events: EngineEventBus,
     engine_support: fn(EngineEventId) -> bool,
-    pub(crate) interfaces: InterfaceRegistry,
+    /// Single authoritative cross-mod interface registry shared with external runtimes
+    /// (the Base Luau host) through [`ScriptScheduler::interface_registry`].
+    pub(crate) interfaces: Arc<Mutex<InterfaceRegistry>>,
     pub(crate) arena: ProxyArena,
     pub(crate) frames: InvocationFrameStack,
     pub(crate) hooks: HookPolicyRegistry,
     pub(crate) fault_policy: FaultPolicy,
     pub(crate) load_order: Vec<String>,
     pub(crate) external_cross_mod: Option<Arc<dyn ExternalCrossModBridge>>,
+    pub(crate) seam_hooks: Option<Arc<dyn SeamHooksHost>>,
+    pub(crate) mod_settings: Option<Arc<dyn crate::vm::ModSettingsHost>>,
+    pub(crate) renderer_host: Option<Arc<dyn crate::vm::RendererHost>>,
+    pub(crate) ui_actions_host: Option<Arc<dyn crate::vm::UiActionsHost>>,
     pub(crate) shutting_down: bool,
 }
 
@@ -119,13 +128,17 @@ impl ScriptScheduler {
                 events: EventBus::new(),
                 engine_events: EngineEventBus::new(),
                 engine_support: |_| false,
-                interfaces: InterfaceRegistry::new(),
+                interfaces: Arc::new(Mutex::new(InterfaceRegistry::new())),
                 arena: ProxyArena::default(),
                 frames: InvocationFrameStack::default(),
                 hooks: HookPolicyRegistry::default(),
                 fault_policy,
                 load_order: Vec::new(),
                 external_cross_mod: None,
+                seam_hooks: None,
+                mod_settings: None,
+                renderer_host: None,
+                ui_actions_host: None,
                 shutting_down: false,
             })),
         }
@@ -136,6 +149,34 @@ impl ScriptScheduler {
         self.state.lock().external_cross_mod = bridge;
     }
 
+    /// Borrow the single authoritative cross-mod interface registry shared with every runtime.
+    pub fn interface_registry(&self) -> Arc<Mutex<InterfaceRegistry>> {
+        Arc::clone(&self.state.lock().interfaces)
+    }
+
+    /// Attach the host-owned renderer API backend for standalone script VMs.
+    pub fn set_renderer_host(&self, host: Option<Arc<dyn crate::vm::RendererHost>>) {
+        self.state.lock().renderer_host = host;
+    }
+
+    /// Attach the host-owned UI actions backend for standalone script VMs.
+    pub fn set_ui_actions_host(&self, host: Option<Arc<dyn crate::vm::UiActionsHost>>) {
+        self.state.lock().ui_actions_host = host;
+    }
+
+    /// Attach the loader-owned native seam-hook registry for TS/JS authoring mods.
+    ///
+    /// Must be called before any script VM is staged so every JavaScript VM receives the same
+    /// host table; `None` makes `simoder.hooks` operations fail closed with an explicit error.
+    pub fn set_seam_hooks_host(&self, host: Option<Arc<dyn SeamHooksHost>>) {
+        self.state.lock().seam_hooks = host;
+    }
+
+    /// Attach the per-mod settings host shared by every staged script VM.
+    pub fn set_mod_settings_host(&self, host: Option<Arc<dyn crate::vm::ModSettingsHost>>) {
+        self.state.lock().mod_settings = host;
+    }
+
     /// Configure which engine notifications the host exposes to staged script VMs.
     pub fn set_engine_event_support(&self, supports: fn(EngineEventId) -> bool) {
         self.state.lock().engine_support = supports;
@@ -144,13 +185,15 @@ impl ScriptScheduler {
     fn allocate_generation(&self) -> Result<VmGeneration, ScriptError> {
         let mut current = self.next_generation.load(Ordering::Acquire);
         loop {
-            let next = current
-                .checked_add(1)
-                .ok_or_else(|| ScriptError::SchedulerError("script generation counter overflow".into()))?;
-            match self
-                .next_generation
-                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
-            {
+            let next = current.checked_add(1).ok_or_else(|| {
+                ScriptError::SchedulerError("script generation counter overflow".into())
+            })?;
+            match self.next_generation.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(raw) => return VmGeneration::new(raw),
                 Err(actual) => current = actual,
             }
@@ -178,7 +221,9 @@ impl ScriptScheduler {
         {
             let state = self.state.lock();
             if state.shutting_down {
-                return Err(ScriptError::RuntimeClosed("scheduler is shutting down".into()));
+                return Err(ScriptError::RuntimeClosed(
+                    "scheduler is shutting down".into(),
+                ));
             }
             if state.active_vms.len() + state.staged_vms.len() >= MAX_VM_SLOTS {
                 return Err(ScriptError::SchedulerError(format!(
@@ -199,7 +244,16 @@ impl ScriptScheduler {
             .staged_generations
             .insert(identity.mod_id.clone(), identity.generation);
         let cross_mod = crate::scheduler_cross_mod::new_cross_mod_host(Arc::clone(&self.state));
-        let engine_support = self.state.lock().engine_support;
+        let (engine_support, seam_hooks, mod_settings, renderer_host, ui_actions_host) = {
+            let state = self.state.lock();
+            (
+                state.engine_support,
+                state.seam_hooks.clone(),
+                state.mod_settings.clone(),
+                state.renderer_host.clone(),
+                state.ui_actions_host.clone(),
+            )
+        };
         let vm = match ScriptVm::spawn_with_host_capabilities(
             identity.clone(),
             definition,
@@ -207,12 +261,24 @@ impl ScriptScheduler {
             &self.pool,
             Some(cross_mod),
             engine_support,
+            seam_hooks.clone(),
+            mod_settings,
+            renderer_host,
+            ui_actions_host.clone(),
         ) {
             Ok(vm) => vm,
             Err(err) => {
-                let mut state = self.state.lock();
-                state.staged_generations.remove(&identity.mod_id);
-                retire_generation_metadata(&mut state, &identity);
+                {
+                    let mut state = self.state.lock();
+                    state.staged_generations.remove(&identity.mod_id);
+                    retire_generation_metadata(&mut state, &identity);
+                }
+                if let Some(host) = &seam_hooks {
+                    host.uninstall_generation(&identity.mod_id, identity.generation.get());
+                }
+                if let Some(host) = &ui_actions_host {
+                    host.revoke_ui_actions(&identity);
+                }
                 return Err(err);
             }
         };
@@ -221,13 +287,29 @@ impl ScriptScheduler {
         if state.shutting_down {
             state.staged_generations.remove(&identity.mod_id);
             retire_generation_metadata(&mut state, &identity);
-            return Err(ScriptError::RuntimeClosed("scheduler shut down while staging".into()));
+            drop(state);
+            if let Some(host) = &seam_hooks {
+                host.uninstall_generation(&identity.mod_id, identity.generation.get());
+            }
+            if let Some(host) = &ui_actions_host {
+                host.revoke_ui_actions(&identity);
+            }
+            return Err(ScriptError::RuntimeClosed(
+                "scheduler shut down while staging".into(),
+            ));
         }
         if state.active_vms.len() + state.staged_vms.len() >= MAX_VM_SLOTS
             || state.staged_vms.contains_key(&definition.mod_id)
         {
             state.staged_generations.remove(&identity.mod_id);
             retire_generation_metadata(&mut state, &identity);
+            drop(state);
+            if let Some(host) = &seam_hooks {
+                host.uninstall_generation(&identity.mod_id, identity.generation.get());
+            }
+            if let Some(host) = &ui_actions_host {
+                host.revoke_ui_actions(&identity);
+            }
             return Err(ScriptError::SchedulerError(format!(
                 "slot conflict staging candidate for '{}'",
                 definition.mod_id
@@ -255,6 +337,12 @@ impl ScriptScheduler {
             state.staged_vms.remove(&identity.mod_id)
         };
         drop(removed);
+        if let Some(host) = self.state.lock().seam_hooks.clone() {
+            host.uninstall_generation(&identity.mod_id, identity.generation.get());
+        }
+        if let Some(host) = self.state.lock().ui_actions_host.clone() {
+            host.revoke_ui_actions(identity);
+        }
         Ok(())
     }
 
@@ -276,7 +364,9 @@ impl ScriptScheduler {
         let (old_vm, startup_logs, patch_commands) = {
             let mut state = self.state.lock();
             if state.shutting_down {
-                return Err(ScriptError::RuntimeClosed("scheduler is shutting down".into()));
+                return Err(ScriptError::RuntimeClosed(
+                    "scheduler is shutting down".into(),
+                ));
             }
             let staged_ref = state.staged_vms.get(&identity.mod_id).ok_or_else(|| {
                 ScriptError::StaleHandle(format!("no staged VM found for '{}'", identity.mod_id))
@@ -295,13 +385,34 @@ impl ScriptScheduler {
                     identity.mod_id
                 )));
             }
-            let staged_vm = state.staged_vms.remove(&identity.mod_id)
+            let staged_vm = state
+                .staged_vms
+                .remove(&identity.mod_id)
                 .expect("staged candidate under the same lock");
             state.staged_generations.remove(&identity.mod_id);
             let patch_commands = staged_vm.take_patch_commands();
-            validate(&patch_commands)?;
+            if let Err(err) = validate(&patch_commands) {
+                let seam_hooks = state.seam_hooks.clone();
+                drop(state);
+                drop(staged_vm);
+                if let Some(host) = &seam_hooks {
+                    host.uninstall_generation(&identity.mod_id, identity.generation.get());
+                }
+                if let Some(host) = self.state.lock().ui_actions_host.clone() {
+                    host.revoke_ui_actions(identity);
+                }
+                return Err(err);
+            }
             // Commit before retiring the live VM while publication remains serialized.
-            staged_vm.commit()?;
+            let ui_actions_host = state.ui_actions_host.clone();
+            if let Err(err) = staged_vm.commit() {
+                drop(staged_vm);
+                drop(state);
+                if let Some(host) = ui_actions_host {
+                    host.revoke_ui_actions(identity);
+                }
+                return Err(err);
+            }
             let startup_logs = staged_vm.drain_logs();
             let startup_delayed = staged_vm.take_delayed_call_commands();
             let prior = state.active_vms.insert(identity.mod_id.clone(), staged_vm);
@@ -324,7 +435,9 @@ impl ScriptScheduler {
                     vm.fail(&format!("DelayedCall failed: {err}"));
                 }
             }
-            state.active_generations.insert(identity.mod_id.clone(), identity.generation);
+            state
+                .active_generations
+                .insert(identity.mod_id.clone(), identity.generation);
             state.hooks.activate_generation(identity);
             if !state.turn_order.iter().any(|id| id == &identity.mod_id) {
                 state.turn_order.push_back(identity.mod_id.clone());
@@ -332,7 +445,16 @@ impl ScriptScheduler {
             (prior, startup_logs, patch_commands)
         };
 
+        let old_identity = old_vm.as_ref().map(|vm| vm.identity().clone());
         let retired_generation = old_vm.map(|vm| retire_active_vm(vm).identity);
+        if let (Some(host), Some(old_identity)) =
+            (self.state.lock().ui_actions_host.clone(), old_identity)
+        {
+            host.revoke_ui_actions(&old_identity);
+        }
+        if let Some(host) = self.state.lock().seam_hooks.clone() {
+            retire_older_generation_hooks(&host, &identity.mod_id, identity.generation.get());
+        }
 
         Ok(CommitOutcome {
             identity: identity.clone(),
@@ -354,7 +476,15 @@ impl ScriptScheduler {
             }
             state.active_vms.remove(mod_id)?
         };
-        Some(retire_active_vm(vm))
+        let identity = vm.identity().clone();
+        let outcome = retire_active_vm(vm);
+        if let Some(host) = self.state.lock().ui_actions_host.clone() {
+            host.revoke_ui_actions(&identity);
+        }
+        if let Some(host) = self.state.lock().seam_hooks.clone() {
+            host.uninstall_owner(mod_id);
+        }
+        Some(outcome)
     }
 
     /// Enqueue or replace a `DelayedCall` bound strictly to an active mod generation.
@@ -383,7 +513,9 @@ impl ScriptScheduler {
     ) -> Result<EventKey, ScriptError> {
         let mut state = self.state.lock();
         ensure_active_gen(&state.active_generations, owner)?;
-        state.events.register_event(owner.clone(), event_name, schema)
+        state
+            .events
+            .register_event(owner.clone(), event_name, schema)
     }
 
     /// Subscribe an active mod generation to an existing registered event.
@@ -421,7 +553,9 @@ impl ScriptScheduler {
     ) -> Result<EngineEventSubscriptionId, ScriptError> {
         let mut state = self.state.lock();
         ensure_active_gen(&state.active_generations, subscriber)?;
-        state.engine_events.subscribe(subscriber.clone(), event, handler)
+        state
+            .engine_events
+            .subscribe(subscriber.clone(), event, handler)
     }
 
     /// Unsubscribe an active mod generation from a host-owned engine event.
@@ -444,7 +578,8 @@ impl ScriptScheduler {
         for vm in state.active_vms.values() {
             if !vm.queue_engine_event(*payload) {
                 outcome.diagnostics.push(format!(
-                    "{}: script engine notification queue is full", vm.identity().mod_id,
+                    "{}: script engine notification queue is full",
+                    vm.identity().mod_id,
                 ));
             }
         }
@@ -509,7 +644,10 @@ impl ScriptScheduler {
                 }
                 {
                     let mut state = self.state.lock();
-                    if state.shutting_down || state.active_generations.get(&owner_id.mod_id) != Some(&owner_id.generation) {
+                    if state.shutting_down
+                        || state.active_generations.get(&owner_id.mod_id)
+                            != Some(&owner_id.generation)
+                    {
                         drop(state);
                         let _ = retire_active_vm(vm);
                     } else {
@@ -567,12 +705,16 @@ impl ScriptScheduler {
             let identity = vm.identity().clone();
             let mut delayed_cmds = Vec::new();
             if vm.is_running() {
-                if Instant::now() < cycle_deadline && let Err(error) = vm.deliver_engine_event() {
+                if Instant::now() < cycle_deadline
+                    && let Err(error) = vm.deliver_engine_event()
+                {
                     sink.on_log(&identity, &format!("Engine notification failed: {error}"));
                 }
                 report.ticked_mods.push(identity.clone());
                 if let Err(err) = vm.tick(-1.0) {
-                    report.faulted_mods.push((identity.clone(), err.to_string()));
+                    report
+                        .faulted_mods
+                        .push((identity.clone(), err.to_string()));
                 } else {
                     let cmds = vm.take_patch_commands();
                     if !cmds.is_empty()
@@ -591,7 +733,9 @@ impl ScriptScheduler {
             }
 
             let mut state = self.state.lock();
-            if state.shutting_down || state.active_generations.get(&identity.mod_id) != Some(&identity.generation) {
+            if state.shutting_down
+                || state.active_generations.get(&identity.mod_id) != Some(&identity.generation)
+            {
                 drop(state);
                 let _ = retire_active_vm(vm);
             } else {
@@ -640,19 +784,69 @@ impl ScriptScheduler {
 
     /// Stop all active VMs cleanly (`onDisable`), discard any staged candidates, and free memory reservations.
     pub fn shutdown(&self) -> Vec<StopOutcome> {
-        let (active, staged) = {
+        let (active, staged, seam_hooks, ui_actions_host) = {
             let mut state = self.state.lock();
             state.shutting_down = true;
             state.turn_order.clear();
             let active = std::mem::take(&mut state.active_vms);
             let staged = std::mem::take(&mut state.staged_vms);
+            let seam_hooks = state.seam_hooks.clone();
+            let ui_actions_host = state.ui_actions_host.clone();
             for vm in active.values() {
                 retire_generation_metadata(&mut state, vm.identity());
             }
-            (active, staged)
+            (active, staged, seam_hooks, ui_actions_host)
         };
+        if let Some(host) = ui_actions_host {
+            for vm in active.values().chain(staged.values()) {
+                host.revoke_ui_actions(vm.identity());
+            }
+        }
+        let mut mods = BTreeSet::new();
+        mods.extend(active.keys().cloned());
+        mods.extend(staged.keys().cloned());
         drop(staged);
-        active.into_values().map(retire_active_vm).collect()
+        let outcomes: Vec<StopOutcome> = active.into_values().map(retire_active_vm).collect();
+        if let Some(host) = seam_hooks {
+            for mod_id in mods {
+                host.uninstall_owner(&mod_id);
+            }
+        }
+        outcomes
+    }
+}
+
+/// Retire every seam-hook generation older than `keep_generation` after a commit.
+///
+/// Calling `uninstall_generation(old)` once can hand an adopted record back to an even older
+/// generation; looping descending removes those restored records too, while records owned by the
+/// new generation remain. A failed native uninstall keeps its record and stops the loop instead of
+/// spinning.
+fn retire_older_generation_hooks(
+    host: &Arc<dyn SeamHooksHost>,
+    mod_id: &str,
+    keep_generation: u64,
+) {
+    let mut previous = None;
+    for _ in 0..64 {
+        let Some(newest_retired) = host.list(None).ok().and_then(|records| {
+            records
+                .into_iter()
+                .filter(|record| {
+                    record.owner == mod_id
+                        && record.generation < keep_generation
+                        && record.origin != "loader"
+                })
+                .map(|record| record.generation)
+                .max()
+        }) else {
+            return;
+        };
+        if previous == Some(newest_retired) {
+            return;
+        }
+        previous = Some(newest_retired);
+        host.uninstall_generation(mod_id, newest_retired);
     }
 }
 
@@ -726,7 +920,7 @@ pub(crate) fn retire_generation_metadata(state: &mut SchedulerState, identity: &
     state.hooks.retire_generation(identity);
     state.events.retire_generation(identity);
     state.engine_events.retire_generation(identity);
-    state.interfaces.retire_generation(identity);
+    state.interfaces.lock().retire_generation(identity);
     state.arena.retire_generation(identity);
     state.delayed_calls.retire_generation(identity);
 }

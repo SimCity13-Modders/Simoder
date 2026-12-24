@@ -11,13 +11,16 @@ mod surface_retail;
 use std::ops::Range;
 
 use simoder_d3d9::{
-    CONTOUR_PROGRAMS_PER_QUALITY, CityDimensionProfile, R7_STAMP_BODY, R7_STAMP_FNV1A64,
-    RETAIL_CONTOUR_FNV1A64, RETAIL_STAMP_FNV1A64, SHADER_LIBRARY_GROUP_ID, SurfaceResourceEntry,
-    SurfaceResourceKind, TerrainLodProgramRevision, fnv1a64, patch_surface_shader_library,
-    patch_terrain_lod_programs, substitute_surface_resource, terrain_lod_program_revision,
-    verify_surface_source_digest,
+    CONTOUR_PROGRAMS_PER_QUALITY, CityDimensionProfile, ContourUvMode, R7_STAMP_BODY,
+    R7_STAMP_FNV1A64, RETAIL_CONTOUR_FNV1A64, RETAIL_STAMP_FNV1A64, SHADER_LIBRARY_GROUP_ID,
+    SurfaceResourceEntry, SurfaceResourceKind, TerrainLodProgramRevision, fnv1a64,
+    patch_surface_shader_library, patch_terrain_lod_programs,
+    patch_terrain_lod_programs_for_f0_with_contour_mode, substitute_surface_resource,
+    terrain_lod_program_revision, verify_surface_source_digest,
 };
-use surface_retail::{custom_profiles, diff_within, retail_package, retail_payload, surface_entries};
+use surface_retail::{
+    custom_profiles, diff_within, retail_package, retail_payload, surface_entries,
+};
 
 /// FNV-1a64 of the emitted r7 contour body for each verified retail variant, in scan order.
 ///
@@ -109,7 +112,10 @@ fn scan(data: &[u8]) -> Vec<Program> {
             let opcode = op & 0xFFFF;
             let length = ((op >> 24) & 15) as usize;
             let zero_operand = matches!(opcode, 0 | 0x1C | 0x1D | 0x27 | 0x2A | 0x2B | 0x2C);
-            assert!(length > 0 || zero_operand, "invalid retail instruction at {end}");
+            assert!(
+                length > 0 || zero_operand,
+                "invalid retail instruction at {end}"
+            );
             end += (1 + length) * 4;
             assert!(end <= data.len(), "retail instruction overrun at {end}");
         }
@@ -184,7 +190,12 @@ fn retail_r7_programs_are_emitted_byte_exactly_and_nothing_else_changes() {
             .iter()
             .filter(|program| is_contour(&source, program))
             .collect();
-        assert_eq!(stamps.len(), 1, "retail stamp count for quality {}", entry.instance);
+        assert_eq!(
+            stamps.len(),
+            1,
+            "retail stamp count for quality {}",
+            entry.instance
+        );
         assert_eq!(
             contours.len(),
             CONTOUR_PROGRAMS_PER_QUALITY,
@@ -216,7 +227,12 @@ fn retail_r7_programs_are_emitted_byte_exactly_and_nothing_else_changes() {
                 entry.instance
             )
         });
-        assert_eq!(patched.len(), source.len(), "quality {} must not resize", entry.instance);
+        assert_eq!(
+            patched.len(),
+            source.len(),
+            "quality {} must not resize",
+            entry.instance
+        );
         let after = scan(&patched);
         let stamp = after
             .iter()
@@ -294,12 +310,51 @@ fn retail_r7_programs_are_emitted_byte_exactly_and_nothing_else_changes() {
             entry.instance
         );
 
+        // The live `REGION_UV`-mounted contour mode preserves the retail UV instruction and is
+        // recognized as r7, so either mode is rejected on a second transform.
+        let mut region_scaled = source.clone();
+        patch_terrain_lod_programs_for_f0_with_contour_mode(
+            &mut region_scaled,
+            1024,
+            ContourUvMode::RegionUvScaled,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "RegionUvScaled r7 transform rejected retail quality {}: {error}",
+                entry.instance
+            )
+        });
+        assert_ne!(
+            region_scaled, patched,
+            "quality {} RegionUvScaled must differ from the RetailVertexUv fallback",
+            entry.instance
+        );
+        assert_eq!(
+            terrain_lod_program_revision(&region_scaled).unwrap(),
+            TerrainLodProgramRevision::R7
+        );
+        let error = patch_terrain_lod_programs(&mut region_scaled.clone()).unwrap_err();
+        assert!(
+            error.contains("already carries the r7 terrain-LOD programs"),
+            "quality {} RegionUvScaled double patch: {error}",
+            entry.instance
+        );
+
         // Gateway: the custom profile accepts the retail payload and composes both passes.
         let (profile, _label) = custom_profiles()[1];
         let gated = substitute_surface_resource(entry, &source, &profile).unwrap();
         let mut direct = patch_surface_shader_library(&source, profile.side_meters()).unwrap();
-        patch_terrain_lod_programs(&mut direct).unwrap();
-        assert_eq!(gated, direct, "quality {} gateway composition", entry.instance);
+        patch_terrain_lod_programs_for_f0_with_contour_mode(
+            &mut direct,
+            profile.f0_side(),
+            ContourUvMode::RegionUvScaled,
+        )
+        .unwrap();
+        assert_eq!(
+            gated, direct,
+            "quality {} gateway composition",
+            entry.instance
+        );
 
         // The vanilla 2048 m mount never substitutes the pixel cache.
         assert!(
@@ -307,9 +362,12 @@ fn retail_r7_programs_are_emitted_byte_exactly_and_nothing_else_changes() {
         );
 
         // An r7 payload is detected before the digest gate and never transformed twice.
-        let error =
-            substitute_surface_resource(&fabricated_entry(&digest_hex(&patched)), &patched, &profile)
-                .unwrap_err();
+        let error = substitute_surface_resource(
+            &fabricated_entry(&digest_hex(&patched)),
+            &patched,
+            &profile,
+        )
+        .unwrap_err();
         assert!(
             error.contains("already carries the r7 terrain-LOD programs"),
             "quality {} gateway double patch: {error}",

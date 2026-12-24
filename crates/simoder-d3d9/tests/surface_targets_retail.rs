@@ -14,8 +14,8 @@ use simoder_d3d9::{
 };
 use surface_retail::{
     RENDER_TARGETS, custom_profiles, diff_within, expected_side, prefixed_offset,
-    renderscript_allowed_ranges, retail_package, retail_payload, sampler_state_offset, sha256_hex,
-    surface_entries,
+    region_city_paths_uv_word_offset, renderscript_allowed_ranges, retail_package, retail_payload,
+    sampler_state_offset, sha256_hex, surface_entries,
 };
 
 /// Upstream `runtime_targets::WIDTHS` offsets, which the name-derived lookup must reproduce.
@@ -41,7 +41,10 @@ fn retail_surface_digests_and_sizes_match_the_pinned_table() {
         let digest = sha256_hex(&payload);
         eprintln!(
             "local {:08X}:{:08X}:{:08X} size={} sha256={digest}",
-            SURFACE_RENDERSCRIPT_TYPE_ID, entry.group, entry.instance, payload.len()
+            SURFACE_RENDERSCRIPT_TYPE_ID,
+            entry.group,
+            entry.instance,
+            payload.len()
         );
         assert_eq!(
             payload.len(),
@@ -68,12 +71,16 @@ fn retail_render_target_names_reproduce_the_upstream_fixed_offsets() {
     let Some(package) = retail_package() else {
         return;
     };
-    for entry in surface_entries().iter().filter(|entry| is_renderscript(entry)) {
+    for entry in surface_entries()
+        .iter()
+        .filter(|entry| is_renderscript(entry))
+    {
         let payload = retail_payload(&package, entry);
         for (index, (name, _)) in RENDER_TARGETS.iter().enumerate() {
             let width_at = prefixed_offset(&payload, name) + name.len() + 16;
             assert_eq!(
-                width_at, UPSTREAM_TARGET_OFFSETS[index],
+                width_at,
+                UPSTREAM_TARGET_OFFSETS[index],
                 "target '{}' offset moved in {:08X}:{:08X}",
                 String::from_utf8_lossy(name),
                 entry.group,
@@ -88,7 +95,10 @@ fn retail_renderscript_ladder_writes_the_profile_sides_and_nothing_else() {
     let Some(package) = retail_package() else {
         return;
     };
-    for entry in surface_entries().iter().filter(|entry| is_renderscript(entry)) {
+    for entry in surface_entries()
+        .iter()
+        .filter(|entry| is_renderscript(entry))
+    {
         let source = retail_payload(&package, entry);
         let allowed = renderscript_allowed_ranges(&source);
         for (profile, label) in custom_profiles() {
@@ -98,7 +108,12 @@ fn retail_renderscript_ladder_writes_the_profile_sides_and_nothing_else() {
                     entry.group, entry.instance
                 )
             });
-            assert_eq!(patched.len(), source.len(), "{label} length for {:08X}", entry.group);
+            assert_eq!(
+                patched.len(),
+                source.len(),
+                "{label} length for {:08X}",
+                entry.group
+            );
 
             for (name, span) in RENDER_TARGETS {
                 let width_at = prefixed_offset(&source, name) + name.len() + 16;
@@ -125,6 +140,21 @@ fn retail_renderscript_ladder_writes_the_profile_sides_and_nothing_else() {
                 entry.group
             );
 
+            let uv_at = region_city_paths_uv_word_offset(&source)
+                .expect("retail graph carries the regionCityPaths producer UV pair");
+            assert_eq!(
+                &patched[uv_at..uv_at + 4],
+                &(1.0_f32 / profile.side_meters() as f32).to_be_bytes(),
+                "{label} regionCityPaths producer UV scale for {:08X}",
+                entry.group
+            );
+            assert_eq!(
+                &patched[uv_at + 4..uv_at + 8],
+                &[0x00, 0x00, 0x00, 0x3F],
+                "{label} regionCityPaths producer UV offset for {:08X}",
+                entry.group
+            );
+
             let report = diff_within(&source, &patched, &allowed);
             assert!(
                 report.outside.is_empty(),
@@ -138,7 +168,14 @@ fn retail_renderscript_ladder_writes_the_profile_sides_and_nothing_else() {
             );
 
             validate_render_target_strides(&patched, profile.physics_face()).unwrap();
-            assert!(validate_render_target_strides(&patched, 4096 * 2).is_err());
+            assert!(
+                validate_render_target_strides(
+                    &patched,
+                    profile.layer_resolutions().control_rt_side * 2,
+                )
+                .is_err(),
+                "{label} a physics face above the control-map side must be rejected"
+            );
         }
     }
 }
@@ -149,19 +186,28 @@ fn retail_renderscript_gateway_and_tamper_rejection() {
         return;
     };
     let (profile, label) = custom_profiles()[1];
-    for entry in surface_entries().iter().filter(|entry| is_renderscript(entry)) {
+    for entry in surface_entries()
+        .iter()
+        .filter(|entry| is_renderscript(entry))
+    {
         let source = retail_payload(&package, entry);
 
         // The digest-gated gateway produces exactly the same bytes as the direct transform.
         let gated = substitute_surface_resource(entry, &source, &profile).unwrap();
-        assert_eq!(gated, patch_surface_renderscript(&source, &profile).unwrap());
+        assert_eq!(
+            gated,
+            patch_surface_renderscript(&source, &profile).unwrap()
+        );
 
         // One flipped byte is an unknown retail revision: the gateway must fail closed.
         let mut tampered = source.clone();
         let middle = tampered.len() / 2;
         tampered[middle] ^= 0xFF;
         let error = substitute_surface_resource(entry, &tampered, &profile).unwrap_err();
-        assert!(error.contains("unsupported retail payload"), "{label} {error}");
+        assert!(
+            error.contains("unsupported retail payload"),
+            "{label} {error}"
+        );
 
         // An ambiguous duplicate render-target name must be rejected, not picked arbitrarily.
         let target = b"controlMapRT";
@@ -186,9 +232,11 @@ fn retail_renderscript_gateway_and_tamper_rejection() {
         assert!(patch_surface_renderscript(&source[..100], &profile).is_err());
         let vanilla = simoder_d3d9::CityDimensionProfile::vanilla();
         assert!(patch_surface_renderscript(&source, &vanilla).is_err());
-        assert!(patch_surface_renderscript(&source, &vanilla)
-            .unwrap_err()
-            .contains("vanilla"));
+        assert!(
+            patch_surface_renderscript(&source, &vanilla)
+                .unwrap_err()
+                .contains("vanilla")
+        );
     }
 }
 

@@ -5,14 +5,14 @@
 
 use std::collections::VecDeque;
 
-use parking_lot::Mutex;
-use simoder_scripting::EngineEventPayload;
-use simoder_scripting::engine_events::ReadyCity;
 use crate::ui_patch_host::CityReadinessObservation;
 #[cfg(all(windows, not(test)))]
 use crate::ui_patch_host::LoadingWorkObservation;
+use parking_lot::Mutex;
 #[cfg(all(windows, not(test)))]
 use simoder_scripting::EngineEventId;
+use simoder_scripting::EngineEventPayload;
+use simoder_scripting::engine_events::ReadyCity;
 #[cfg(all(windows, not(test)))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -81,13 +81,19 @@ pub(crate) fn observe_loading_status(
 ) {
     use simoder_scripting::{LoadingProgress, LoadingStage};
     let status = stage.map(|stage| {
-        let stage = if stage == LoadingStage::Complete { LoadingStage::Waiting } else { stage };
+        let stage = if stage == LoadingStage::Complete {
+            LoadingStage::Waiting
+        } else {
+            stage
+        };
         let work = work.filter(|work| work.stage == stage && work.is_valid());
         LoadingStatus { stage, work }
     });
     let previous = {
         let mut last = LAST_LOADING_STATUS.lock();
-        if *last == status { return; }
+        if *last == status {
+            return;
+        }
         std::mem::replace(&mut *last, status)
     };
     if let Some(status) = status {
@@ -96,7 +102,10 @@ pub(crate) fn observe_loading_status(
             queue.push(EngineEventPayload::loading_stage(status.stage));
         }
         let progress = status.work.map_or(LoadingProgress::Indeterminate, |work| {
-            LoadingProgress::Determinate { completed: u64::from(work.completed), total: u64::from(work.total) }
+            LoadingProgress::Determinate {
+                completed: u64::from(work.completed),
+                total: u64::from(work.total),
+            }
         });
         queue.push(EngineEventPayload::loading_progress(progress));
     }
@@ -133,8 +142,29 @@ pub(crate) fn observe_city(observation: CityReadinessObservation) {
     if let Some(city) = city {
         let mut pending = PENDING.lock();
         pending.push(EngineEventPayload::CityReady { city });
-        pending.push(EngineEventPayload::loading_stage(simoder_scripting::LoadingStage::Complete));
+        pending.push(EngineEventPayload::loading_stage(
+            simoder_scripting::LoadingStage::Complete,
+        ));
     }
+}
+
+/// Return the latest native `city_readiness_v1` identity `(regionId, cityId, cityUid)`, if a city
+/// is currently finalized and ready.
+///
+/// The box/city id (`activeBoxId`, the city's position in its region) is part of the native
+/// observation; it is not derived from the UI region/city strings. The UI-reported
+/// `active_region_id`/`active_city_uid` strings can be empty for a loaded city (the Base UI drops
+/// its region context outside the main menu), so exit authorization reads the native observation
+/// first. `None` before any ready city or after `NotReady`.
+#[cfg(all(windows, not(test)))]
+pub(crate) fn observed_city_identity() -> Option<(u32, u32, u32)> {
+    CITY_READINESS.lock().last_ready.map(|city| {
+        (
+            city.region_id.get(),
+            city.city_id.get(),
+            city.city_uid.get(),
+        )
+    })
 }
 
 /// Wire tokens present in compatible Base bundles and their availability bits.
@@ -158,7 +188,9 @@ pub(crate) fn set_ui_bundle(applicator: &str) {
             bits |= UI_LOADING_WORK;
         }
         if applicator.contains("engineEventsV1") {
-            bits = UI_EVENTS.iter().filter(|(_, token, _)| applicator.contains(token))
+            bits = UI_EVENTS
+                .iter()
+                .filter(|(_, token, _)| applicator.contains(token))
                 .fold(bits, |bits, (_, _, event_bit)| bits | event_bit);
         }
     }
@@ -172,14 +204,27 @@ pub(crate) fn supports_event(event: EngineEventId) -> bool {
         return false;
     }
     match event {
-        EngineEventId::LoadingStage => (UI_BRIDGE_EVENTS_V1.load(Ordering::Acquire) & UI_STAGE) != 0,
-        EngineEventId::CityReady => (UI_BRIDGE_EVENTS_V1.load(Ordering::Acquire) & UI_CITY_READY) != 0,
-        EngineEventId::LoadingProgress => (UI_BRIDGE_EVENTS_V1.load(Ordering::Acquire) & UI_LOADING_WORK) != 0,
-        EngineEventId::ResourceOverlayMounted | EngineEventId::ResourceOverlayUnmounted
-        | EngineEventId::ResourceOverlayUncertain => crate::resource_bridge::is_resource_bridge_ready(),
-        EngineEventId::GameLoaded | EngineEventId::SimulationBeats | EngineEventId::RegionUpdated => {
+        EngineEventId::LoadingStage => {
+            (UI_BRIDGE_EVENTS_V1.load(Ordering::Acquire) & UI_STAGE) != 0
+        }
+        EngineEventId::CityReady => {
+            (UI_BRIDGE_EVENTS_V1.load(Ordering::Acquire) & UI_CITY_READY) != 0
+        }
+        EngineEventId::LoadingProgress => {
+            (UI_BRIDGE_EVENTS_V1.load(Ordering::Acquire) & UI_LOADING_WORK) != 0
+        }
+        EngineEventId::ResourceOverlayMounted
+        | EngineEventId::ResourceOverlayUnmounted
+        | EngineEventId::ResourceOverlayUncertain => {
+            crate::resource_bridge::is_resource_bridge_ready()
+        }
+        EngineEventId::GameLoaded
+        | EngineEventId::SimulationBeats
+        | EngineEventId::RegionUpdated => {
             let bits = UI_BRIDGE_EVENTS_V1.load(Ordering::Acquire);
-            UI_EVENTS.iter().any(|(id, _, event_bit)| *id == event && (bits & event_bit) != 0)
+            UI_EVENTS
+                .iter()
+                .any(|(id, _, event_bit)| *id == event && (bits & event_bit) != 0)
         }
     }
 }
@@ -208,7 +253,9 @@ mod tests {
             city_uid: 1026.try_into().unwrap(),
             region_id: std::num::NonZeroU32::new(region_id).unwrap(),
         };
-        let ready = |region_id| CityReadinessObservation::Ready { city: city(region_id) };
+        let ready = |region_id| CityReadinessObservation::Ready {
+            city: city(region_id),
+        };
         assert_eq!(state.observe(ready(6)), Some(city(6)));
         assert_eq!(state.observe(CityReadinessObservation::Unknown), None);
         assert_eq!(state.observe(ready(6)), None);
@@ -226,10 +273,15 @@ mod tests {
         pending.push(EngineEventPayload::ResourceOverlayUnmounted);
         pending.push(EngineEventPayload::ResourceOverlayMounted);
         pending.push(sample);
-        assert_eq!(pending.events, [
-            sample, EngineEventPayload::ResourceOverlayUnmounted,
-            EngineEventPayload::ResourceOverlayMounted, sample,
-        ]);
+        assert_eq!(
+            pending.events,
+            [
+                sample,
+                EngineEventPayload::ResourceOverlayUnmounted,
+                EngineEventPayload::ResourceOverlayMounted,
+                sample,
+            ]
+        );
         assert_eq!(pending.dropped, 0);
     }
 
@@ -241,7 +293,10 @@ mod tests {
             pending.push(EngineEventPayload::ResourceOverlayMounted);
         }
         assert_eq!(pending.events.len(), CAPACITY);
-        assert_eq!(pending.events.front(), Some(&EngineEventPayload::ResourceOverlayMounted));
+        assert_eq!(
+            pending.events.front(),
+            Some(&EngineEventPayload::ResourceOverlayMounted)
+        );
         assert_eq!(pending.dropped, 1);
     }
 }

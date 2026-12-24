@@ -8,6 +8,11 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 use simoder_core::{Tgi, hex, parse_tgi, tgi_key};
+use simoder_formats::symbol_dictionary::{
+    RESERVED_SYMBOL_PREFIXES, SYMBOL_DICTIONARY_VERSION, is_reserved_symbol_name,
+    lookup_property_symbol, lookup_resource_symbol,
+};
+use simoder_formats::{PropValue, PropValueDto, prop_type_kind_name};
 
 use crate::{assets, config, types::*};
 
@@ -56,6 +61,13 @@ struct AuthoringManifestDto {
     native: Option<NativeDto>,
     #[serde(default)]
     localization: Option<LocalizationDto>,
+    /// Runtime capabilities requested by the mod (closed [`RuntimeCapability`] set).
+    #[serde(
+        default,
+        rename = "requiredCapabilities",
+        alias = "required_capabilities"
+    )]
+    required_capabilities: Vec<String>,
 }
 
 impl AuthoringManifestDto {
@@ -88,7 +100,8 @@ impl AuthoringManifestDto {
                 ));
             }
         }
-        if self.service_api_version.is_some() && self.kind.as_deref() != Some("developer-services") {
+        if self.service_api_version.is_some() && self.kind.as_deref() != Some("developer-services")
+        {
             return Err(ModError::ManifestValidation(
                 "'serviceApiVersion' requires kind = \"developer-services\"".into(),
             ));
@@ -213,14 +226,9 @@ struct PropertyPatchDto {
     #[serde(rename = "type")]
     value_type: String,
     operation: String,
-    value: NumberDto,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum NumberDto {
-    Float(f64),
-    Int(i64),
+    value: toml::Value,
+    #[serde(default)]
+    array: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -272,6 +280,53 @@ struct SymbolCatalog {
     resources: HashMap<String, (Tgi, String)>,
 }
 
+impl SymbolCatalog {
+    /// Convert the validated parser catalog into the public script-facing catalog.
+    fn into_public(self) -> ModSymbolCatalog {
+        let resources = self
+            .resources
+            .into_iter()
+            .map(|(name, (target, source))| {
+                (
+                    name.clone(),
+                    ResourceSymbol {
+                        name,
+                        target,
+                        source,
+                    },
+                )
+            })
+            .collect();
+        let properties = self
+            .properties
+            .into_iter()
+            .map(|(name, symbol)| {
+                let declared_type = if symbol.declared_type.is_empty() {
+                    None
+                } else {
+                    Some(symbol.declared_type)
+                };
+                (
+                    name.clone(),
+                    PropertySymbol {
+                        name,
+                        property_id: symbol.id.0,
+                        source: symbol.source,
+                        declared_type,
+                        description: symbol.description,
+                        unit: symbol.unit,
+                        origin: symbol.origin,
+                    },
+                )
+            })
+            .collect();
+        ModSymbolCatalog {
+            resources,
+            properties,
+        }
+    }
+}
+
 pub(super) fn parse(
     directory: &Path,
     raw_toml: &str,
@@ -299,6 +354,7 @@ pub(super) fn parse(
     let manifest = dto.metadata.into_manifest(allow_reserved_base)?;
     let catalog = build_symbol_catalog(dto.symbols)?;
     let patches = resolve_patches(dto.patches, &catalog)?;
+    let symbols = catalog.into_public();
     let (new_assets, vanilla_references, materials) = resolve_assets(directory, dto.assets)?;
     let scripts = dto
         .scripts
@@ -313,15 +369,33 @@ pub(super) fn parse(
         .map(|n| resolve_native(directory, n))
         .transpose()?;
 
+    let mut required_capabilities = Vec::with_capacity(dto.required_capabilities.len());
+    for raw in &dto.required_capabilities {
+        let capability = RuntimeCapability::from_str(raw).map_err(|_| {
+            ModError::ManifestValidation(format!("unknown required runtime capability '{raw}'"))
+        })?;
+        if !required_capabilities.contains(&capability) {
+            required_capabilities.push(capability);
+        }
+    }
+
     if patches.is_empty()
         && new_assets.is_empty()
         && vanilla_references.is_empty()
         && scripts.is_none()
         && dev_ui.is_none()
         && native.is_none()
+        && !required_capabilities.iter().any(|capability| {
+            matches!(
+                capability,
+                RuntimeCapability::RendererShader
+                    | RuntimeCapability::PropsRead
+                    | RuntimeCapability::PropsWrite
+            )
+        })
     {
         return Err(ModError::ManifestValidation(
-            "authoring mod must declare at least one [[patches]], [[assets.new]], [[assets.references]], [scripts], [dev_ui], or [native] entry".into(),
+            "authoring mod must declare at least one [[patches]], [[assets.new]], [[assets.references]], [scripts], [dev_ui], or [native] entry, or declare the 'renderer.shader', 'props.read' or 'props.write' capability".into(),
         ));
     }
 
@@ -331,12 +405,14 @@ pub(super) fn parse(
         localization,
         payload: ModPayload::Authoring(Box::new(AuthoringModData {
             patches,
+            symbols,
             new_assets,
             vanilla_references,
             materials,
             scripts,
             dev_ui,
             native,
+            required_capabilities,
         })),
     })
 }
@@ -398,7 +474,8 @@ fn localization_file_exists(directory: &Path, locale: &str) -> Result<bool, ModE
     Ok(false)
 }
 
-fn resolve_scripts(directory: &Path, dto: ScriptsDto) -> Result<ScriptModConfig, ModError> {    check_bounded_non_empty(&dto.language, "scripts.language", config::MAX_FIELD_LEN)?;
+fn resolve_scripts(directory: &Path, dto: ScriptsDto) -> Result<ScriptModConfig, ModError> {
+    check_bounded_non_empty(&dto.language, "scripts.language", config::MAX_FIELD_LEN)?;
     let language = dto.language.trim().to_ascii_lowercase();
     if !matches!(language.as_str(), "luau" | "js" | "typescript") {
         return Err(ModError::ManifestValidation(format!(
@@ -410,7 +487,10 @@ fn resolve_scripts(directory: &Path, dto: ScriptsDto) -> Result<ScriptModConfig,
     let resolved_path = assets::resolve_safe_relative_path(directory, &dto.entry, None)?;
     if language == "typescript"
         && (!dto.entry.starts_with("scripts/")
-            || !matches!(resolved_path.extension().and_then(|ext| ext.to_str()), Some("ts" | "tsx"))
+            || !matches!(
+                resolved_path.extension().and_then(|ext| ext.to_str()),
+                Some("ts" | "tsx")
+            )
             || dto.entry.ends_with(".d.ts"))
     {
         return Err(ModError::ManifestValidation(
@@ -494,10 +574,19 @@ fn build_symbol_catalog(dto: SymbolsDto) -> Result<SymbolCatalog, ModError> {
     let mut catalog = SymbolCatalog::default();
     for sym in dto.properties {
         check_bounded_non_empty(&sym.name, "symbols.properties.name", config::MAX_FIELD_LEN)?;
-        check_bounded_non_empty(&sym.source, "symbols.properties.source", config::MAX_SOURCE_LEN)?;
+        reject_reserved_symbol_name("symbols.properties", &sym.name)?;
+        check_bounded_non_empty(
+            &sym.source,
+            "symbols.properties.source",
+            config::MAX_SOURCE_LEN,
+        )?;
         check_bounded(&sym.declared_type, "symbols.properties.type", 64)?;
         if let Some(desc) = &sym.description {
-            check_bounded(desc, "symbols.properties.description", config::MAX_DESCRIPTION_LEN)?;
+            check_bounded(
+                desc,
+                "symbols.properties.description",
+                config::MAX_DESCRIPTION_LEN,
+            )?;
         }
         if let Some(unit) = &sym.unit {
             check_bounded(unit, "symbols.properties.unit", 64)?;
@@ -514,7 +603,12 @@ fn build_symbol_catalog(dto: SymbolsDto) -> Result<SymbolCatalog, ModError> {
     }
     for sym in dto.resources {
         check_bounded_non_empty(&sym.name, "symbols.resources.name", config::MAX_FIELD_LEN)?;
-        check_bounded_non_empty(&sym.source, "symbols.resources.source", config::MAX_SOURCE_LEN)?;
+        reject_reserved_symbol_name("symbols.resources", &sym.name)?;
+        check_bounded_non_empty(
+            &sym.source,
+            "symbols.resources.source",
+            config::MAX_SOURCE_LEN,
+        )?;
         let target = Tgi {
             type_id: sym.type_id.0,
             group: sym.group.0,
@@ -532,6 +626,18 @@ fn build_symbol_catalog(dto: SymbolsDto) -> Result<SymbolCatalog, ModError> {
         }
     }
     Ok(catalog)
+}
+
+/// Reject a mod-local symbol alias that shadows or enters a reserved canonical namespace (D3).
+fn reject_reserved_symbol_name(field: &str, name: &str) -> Result<(), ModError> {
+    if !is_reserved_symbol_name(name) {
+        return Ok(());
+    }
+    Err(ModError::ManifestValidation(format!(
+        "{field} symbol '{name}' is reserved by the canonical symbol dictionary v{SYMBOL_DICTIONARY_VERSION} \
+         (reserved prefixes: {}); declare a mod-local alias without a reserved prefix instead",
+        RESERVED_SYMBOL_PREFIXES.join(", ")
+    )))
 }
 
 fn resolve_patches(
@@ -572,7 +678,27 @@ fn resolve_patch_target(
     catalog: &SymbolCatalog,
 ) -> Result<(Tgi, Option<ResourceSymbolOrigin>), ModError> {
     match dto {
-        PatchTargetDto::Text(raw) => Ok((parse_tgi(&raw)?, None)),
+        PatchTargetDto::Text(raw) => {
+            if let Some((target, source)) = catalog.resources.get(&raw) {
+                return Ok((
+                    *target,
+                    Some(ResourceSymbolOrigin {
+                        name: raw,
+                        source: source.clone(),
+                    }),
+                ));
+            }
+            if let Ok(canonical) = lookup_resource_symbol(&raw) {
+                return Ok((
+                    canonical.tgi,
+                    Some(ResourceSymbolOrigin {
+                        name: canonical.symbol.to_string(),
+                        source: canonical.provenance.source().to_string(),
+                    }),
+                ));
+            }
+            Ok((parse_tgi(&raw)?, None))
+        }
         PatchTargetDto::Table {
             name: Some(alias),
             type_id,
@@ -580,9 +706,16 @@ fn resolve_patch_target(
             instance,
         } => {
             check_bounded_non_empty(&alias, "patches.target.name", config::MAX_FIELD_LEN)?;
-            let (sym_target, sym_source) = catalog.resources.get(&alias).ok_or_else(|| {
-                ModError::PatchValidation(format!("unknown resource symbol name '{alias}'"))
-            })?;
+            let (sym_target, sym_source) =
+                if let Some((target, source)) = catalog.resources.get(&alias) {
+                    (*target, source.clone())
+                } else if let Ok(canonical) = lookup_resource_symbol(&alias) {
+                    (canonical.tgi, canonical.provenance.source().to_string())
+                } else {
+                    return Err(ModError::PatchValidation(format!(
+                        "unknown resource symbol name '{alias}'"
+                    )));
+                };
             match (type_id, group, instance) {
                 (None, None, None) => {}
                 (Some(t), Some(g), Some(i)) => {
@@ -591,7 +724,7 @@ fn resolve_patch_target(
                         group: g.0,
                         instance: i.0,
                     };
-                    if explicit != *sym_target {
+                    if explicit != sym_target {
                         return Err(ModError::PatchValidation(format!(
                             "resource name/TGI mismatch for '{alias}'"
                         )));
@@ -604,10 +737,10 @@ fn resolve_patch_target(
                 }
             }
             Ok((
-                *sym_target,
+                sym_target,
                 Some(ResourceSymbolOrigin {
                     name: alias,
-                    source: sym_source.clone(),
+                    source: sym_source,
                 }),
             ))
         }
@@ -634,38 +767,87 @@ fn resolve_property_patch(
     dto: PropertyPatchDto,
     catalog: &SymbolCatalog,
 ) -> Result<PropertyPatch, ModError> {
+    let value_type = PropertyValueType::from_str(&dto.value_type).map_err(|_| {
+        ModError::PatchValidation(format!("unsupported property type '{}'", dto.value_type))
+    })?;
+    let operation = PatchOperation::from_str(&dto.operation).map_err(|_| {
+        ModError::PatchValidation(format!("unsupported patch operation '{}'", dto.operation))
+    })?;
+
     let (property_id, symbol_origin) = match (dto.name, dto.id) {
         (Some(alias), explicit_id) => {
             check_bounded_non_empty(&alias, "patches.properties.name", config::MAX_FIELD_LEN)?;
-            let sym = catalog.properties.get(&alias).ok_or_else(|| {
-                ModError::PatchValidation(format!("unknown property symbol name '{alias}'"))
-            })?;
-            if let Some(id) = explicit_id
-                && id.0 != sym.id.0
-            {
+            if let Some(sym) = catalog.properties.get(&alias) {
+                if let Some(id) = explicit_id
+                    && id.0 != sym.id.0
+                {
+                    return Err(ModError::PatchValidation(format!(
+                        "property name/id mismatch for '{alias}'"
+                    )));
+                }
+                if !sym.declared_type.is_empty() {
+                    let declared =
+                        PropertyValueType::from_str(&sym.declared_type).map_err(|_| {
+                            ModError::PatchValidation(format!(
+                                "symbol '{alias}' declares unknown property type '{}'",
+                                sym.declared_type
+                            ))
+                        })?;
+                    if declared != value_type {
+                        return Err(ModError::PatchValidation(format!(
+                            "symbol '{alias}' declares type '{}', incompatible with '{}' patch",
+                            sym.declared_type,
+                            value_type.as_str()
+                        )));
+                    }
+                }
+                (
+                    sym.id.0,
+                    Some(PropertySymbolOrigin {
+                        name: alias,
+                        source: sym.source.clone(),
+                        description: sym.description.clone(),
+                        unit: sym.unit.clone(),
+                        origin: sym.origin.clone(),
+                    }),
+                )
+            } else if let Ok(canonical) = lookup_property_symbol(&alias) {
+                if let Some(id) = explicit_id
+                    && id.0 != canonical.property_id
+                {
+                    return Err(ModError::PatchValidation(format!(
+                        "property name/id mismatch for '{alias}'"
+                    )));
+                }
+                let declared_type = prop_type_kind_name(canonical.prop_type);
+                let declared = PropertyValueType::from_str(declared_type).map_err(|_| {
+                    ModError::PatchValidation(format!(
+                        "canonical symbol '{alias}' has unsupported property type '{declared_type}'"
+                    ))
+                })?;
+                if declared != value_type {
+                    return Err(ModError::PatchValidation(format!(
+                        "symbol '{alias}' declares type '{declared_type}', incompatible with '{}' patch",
+                        value_type.as_str()
+                    )));
+                }
+                (
+                    canonical.property_id,
+                    Some(PropertySymbolOrigin {
+                        name: canonical.symbol.to_string(),
+                        source: canonical.provenance.source().to_string(),
+                        description: Some(canonical.description.to_string()),
+                        unit: None,
+                        origin: Some(format!(
+                            "canonical symbol dictionary v{SYMBOL_DICTIONARY_VERSION}"
+                        )),
+                    }),
+                )
+            } else {
                 return Err(ModError::PatchValidation(format!(
-                    "property name/id mismatch for '{alias}'"
+                    "unknown property symbol name '{alias}'"
                 )));
             }
-            if !sym.declared_type.is_empty()
-                && !sym.declared_type.eq_ignore_ascii_case("float")
-                && !sym.declared_type.eq_ignore_ascii_case("float32")
-            {
-                return Err(ModError::PatchValidation(format!(
-                    "symbol '{alias}' declares type '{}', incompatible with float patch",
-                    sym.declared_type
-                )));
-            }
-            (
-                sym.id.0,
-                Some(PropertySymbolOrigin {
-                    name: alias,
-                    source: sym.source.clone(),
-                    description: sym.description.clone(),
-                    unit: sym.unit.clone(),
-                    origin: sym.origin.clone(),
-                }),
-            )
         }
         (None, Some(id)) => (id.0, None),
         (None, None) => {
@@ -675,39 +857,49 @@ fn resolve_property_patch(
         }
     };
 
-    let value_type = PropertyValueType::from_str(&dto.value_type).map_err(|_| {
-        ModError::PatchValidation(format!(
-            "unsupported property type '{}'; only 'float' is supported",
-            dto.value_type
-        ))
-    })?;
-    let operation = PatchOperation::from_str(&dto.operation).map_err(|_| {
-        ModError::PatchValidation(format!("unsupported patch operation '{}'", dto.operation))
-    })?;
+    let value = PropValue::from_dto(&PropValueDto {
+        kind: value_type.as_str().to_string(),
+        value: toml_value_to_json(&dto.value)?,
+        array: dto.array,
+    })
+    .map_err(|err| ModError::PatchValidation(format!("patch field 'value': {err}")))?;
 
-    let raw_f64 = match dto.value {
-        NumberDto::Float(f) => f,
-        NumberDto::Int(i) => i as f64,
-    };
-    if !raw_f64.is_finite() || raw_f64.abs() > f32::MAX as f64 {
-        return Err(ModError::PatchValidation(
-            "patch field 'value' must fit within finite IEEE-754 f32 range".into(),
-        ));
-    }
-    let value = raw_f64 as f32;
-    if operation == PatchOperation::Divide && value == 0.0 {
-        return Err(ModError::PatchValidation(
-            "divide patch cannot use zero".into(),
-        ));
-    }
-
-    Ok(PropertyPatch {
+    let patch = PropertyPatch {
         property_id,
         value_type,
         operation,
         value,
-        symbol: symbol_origin,
-    })
+        symbol_origin,
+    };
+    patch.validate()?;
+    Ok(patch)
+}
+
+/// Convert one TOML patch value into JSON accepted by [`PropValueDto`].
+fn toml_value_to_json(value: &toml::Value) -> Result<serde_json::Value, ModError> {
+    match value {
+        toml::Value::String(text) => Ok(serde_json::Value::String(text.clone())),
+        toml::Value::Integer(number) => Ok(serde_json::Value::from(*number)),
+        toml::Value::Float(number) => serde_json::Number::from_f64(*number)
+            .map(serde_json::Value::Number)
+            .ok_or_else(|| ModError::PatchValidation("patch field 'value' must be finite".into())),
+        toml::Value::Boolean(flag) => Ok(serde_json::Value::Bool(*flag)),
+        toml::Value::Datetime(_) => Err(ModError::PatchValidation(
+            "patch field 'value' cannot be a TOML datetime".into(),
+        )),
+        toml::Value::Array(items) => items
+            .iter()
+            .map(toml_value_to_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map(serde_json::Value::Array),
+        toml::Value::Table(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, item) in map {
+                out.insert(key.clone(), toml_value_to_json(item)?);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+    }
 }
 
 type ResolvedAuthoringAssets = (
@@ -716,10 +908,7 @@ type ResolvedAuthoringAssets = (
     Vec<MaterialBundleDefinition>,
 );
 
-fn resolve_assets(
-    directory: &Path,
-    dto: AssetsDto,
-) -> Result<ResolvedAuthoringAssets, ModError> {
+fn resolve_assets(directory: &Path, dto: AssetsDto) -> Result<ResolvedAuthoringAssets, ModError> {
     let mut references = Vec::with_capacity(dto.references.len());
     let mut ref_aliases = HashSet::new();
     let mut ref_targets = HashSet::new();
@@ -731,7 +920,11 @@ fn resolve_assets(
             ));
         }
         check_bounded_non_empty(&r.alias, "assets.references.alias", config::MAX_FIELD_LEN)?;
-        check_bounded_non_empty(&r.source, "assets.references.source", config::MAX_SOURCE_LEN)?;
+        check_bounded_non_empty(
+            &r.source,
+            "assets.references.source",
+            config::MAX_SOURCE_LEN,
+        )?;
         if !ref_aliases.insert(r.alias.clone()) {
             return Err(ModError::ManifestValidation(format!(
                 "duplicate vanilla reference alias '{}'",
@@ -769,7 +962,10 @@ fn resolve_assets(
             )));
         }
         let kind = AssetKind::from_str(&a.kind).map_err(|_| {
-            ModError::AssetValidation(format!("unsupported asset kind '{}' for '{}'", a.kind, a.id))
+            ModError::AssetValidation(format!(
+                "unsupported asset kind '{}' for '{}'",
+                a.kind, a.id
+            ))
         })?;
         check_bounded_non_empty(&a.path, "assets.new.path", config::MAX_SOURCE_LEN)?;
         let assets_prefix = format!("{}/", config::ASSETS_ROOT_DIR_NAME);

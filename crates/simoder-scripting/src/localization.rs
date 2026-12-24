@@ -11,10 +11,10 @@ use simoder_formats::{
 pub use simoder_core::is_valid_locale_tag;
 
 use crate::config::{
-    MAX_LOCALE_ENTRIES_PER_FILE, MAX_LOCALE_FILES_PER_MOD, MAX_LOCALE_FILE_BYTES,
+    MAX_LOCALE_ENTRIES_PER_FILE, MAX_LOCALE_FILE_BYTES, MAX_LOCALE_FILES_PER_MOD,
     VANILLA_LOCALE_TABLE_IDS,
 };
-use crate::types::{ScriptError, normalize_contained_posix_path};
+use crate::types::ScriptError;
 
 /// Prefix of the player-visible marker rendered when no dictionary in the chain defines a key.
 ///
@@ -69,8 +69,13 @@ impl LocaleFallbackChain {
     }
 
     /// Insert a bounded key-value translation dictionary for one exact `locale` tag.
-    pub fn insert_dictionary(&mut self, locale: impl Into<String>, entries: HashMap<String, String>) {
-        self.dictionaries.insert(locale.into().to_ascii_lowercase(), entries);
+    pub fn insert_dictionary(
+        &mut self,
+        locale: impl Into<String>,
+        entries: HashMap<String, String>,
+    ) {
+        self.dictionaries
+            .insert(locale.into().to_ascii_lowercase(), entries);
     }
 
     /// Resolve one translation `key` without implicit cross-region guessing (Beta rule H-009).
@@ -139,8 +144,8 @@ struct BoundedLocaleMapDto(
 
 /// Validate a normalized POSIX translation file path under `"locales/"` or `"locs/"`.
 pub fn validate_locale_file_path(relative: &str) -> Result<(), ScriptError> {
-    if normalize_contained_posix_path("", relative, "locs/").is_ok()
-        || normalize_contained_posix_path("", relative, "locales/").is_ok()
+    if simoder_core::normalize_contained_posix_path("", relative, "locs/").is_ok()
+        || simoder_core::normalize_contained_posix_path("", relative, "locales/").is_ok()
     {
         return Ok(());
     }
@@ -158,10 +163,12 @@ pub fn parse_bounded_locale_toon(raw: &[u8]) -> Result<BTreeMap<String, String>,
             MAX_LOCALE_FILE_BYTES
         )));
     }
-    let text = std::str::from_utf8(raw)
-        .map_err(|err| ScriptError::LocalizationError(format!("locale file is not valid UTF-8: {err}")))?;
-    let val = parse_toon(text)
-        .map_err(|err| ScriptError::LocalizationError(format!("invalid TOON translation dictionary: {err}")))?;
+    let text = std::str::from_utf8(raw).map_err(|err| {
+        ScriptError::LocalizationError(format!("locale file is not valid UTF-8: {err}"))
+    })?;
+    let val = parse_toon(text).map_err(|err| {
+        ScriptError::LocalizationError(format!("invalid TOON translation dictionary: {err}"))
+    })?;
     let ToonValue::Object(root) = val else {
         return Err(ScriptError::LocalizationError(
             "TOON translation dictionary root must be an object".into(),

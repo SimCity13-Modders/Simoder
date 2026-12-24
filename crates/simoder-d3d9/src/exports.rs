@@ -13,7 +13,9 @@ use strum::{EnumString, FromRepr, IntoStaticStr, VariantArray};
 /// variants represent `NONAME` ordinal-only Windows exports).
 #[repr(u16)]
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, FromRepr, IntoStaticStr, VariantArray)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, FromRepr, IntoStaticStr, VariantArray,
+)]
 pub enum D3d9Export {
     /// Internal Windows `d3d9.dll` `NONAME` export at ordinal 16.
     Ordinal16 = 16,

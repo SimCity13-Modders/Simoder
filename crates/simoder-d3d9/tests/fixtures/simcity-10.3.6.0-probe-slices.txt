@@ -1,4 +1,4 @@
-# SimCity.exe 10.3.6.0 probe slice fixture (engine-hook-probe authoring input)
+# SimCity.exe 10.3.6.0 verified live-image slice fixture (byte-exact seam/anchor tests)
 #
 # source image sha256: f48672523a467f63eb0057163a6baced00a03347cda544ff010fe5cd1923c365
 #
@@ -18,7 +18,7 @@
 # entry <name> va=<hex> bytes=<hex> [target=<hex>]
 # branch <id> va=<hex> target=<hex> bytes=<6-byte 0F 8x rel32>
 #
-# `zoning-grid-probe` oversized/unplaced anchors (verified 2026-12-11 against the same live image):
+# Retired zoning-grid oversized/unplaced anchors (verified 2026-12-11 against the same live image):
 # - The `cZoningGrid::AddOrUpdateParcel` body only carries the engine's `E9` entry detour in the
 #   captured process (the first five bytes), so every window below is genuine retail code.
 # - `0x0086_2098` is the oversized branch target of the two `ja` comparisons at
@@ -54,6 +54,10 @@
 entry read va=0x005ED820 bytes=81EC8C0300005556578BF1E8
 entry mapcheck va=0x00618030 bytes=5355578B7C24106A008D4424145057
 entry sendresult va=0x00631F80 bytes=8B44240485C0751DE8533CDDFF8B106A00681D
+# Runtime HLSL compile seam (D3DXCompileShader): the only `E8 07 4A 67 00` in the image
+entry d3dxcompileshader va=0x00422dd4 bytes=e8074a6700 target=0x00a977e0
+# The 38-byte ten-argument push window immediately before that call (site - 0x21)
+entry d3dxcompileshaderwindow va=0x00422db3 bytes=6a006a008d4c2414518b4c2410508b44241868c4f2dd006878a2cf006a00525051e8074a6700
 entry endload va=0x00632C90 bytes=5356578B7C241033DB8BF13BFB7514389EEC01
 entry mapbounds va=0x00431870 bytes=8B4C240485C974608B018B40288D54
 entry terrainstage va=0x005FAD20 bytes=83EC685355568BE957896C242CE83EAFE0FF85
@@ -125,3 +129,45 @@ entry originalheightmaximum va=0x00D02BA4 bytes=00007F43
 #   is the following seven-byte stack cleanup + extents-vector `lea` the gated stub replaces
 #   (`add esp, 18h ; lea eax, [esp+28h]`). The next instruction is `push eax` (0x50).
 entry collisionaddterrain va=0x0068ABF1 bytes=83C4188D442428
+
+# Compiled-shader-cache vertex seam (`CreateVertexShaderCache`, RVA 0x0014_B8FB, live VA 0x0054_B8FB):
+# - `createvertexshadercache`: the five-byte `E8 B0 6B ED FF` call to the vertex device wrapper
+#   `0x004224B0` (which reads device vtable `+0x16C`); the pixel twin calls `0x004224E0`.
+# - `vertexshadercachelengthwindow`: the twenty-two bytes in front of that call, read from the same
+#   live image (`site - 0x11`). `mov ecx,[esp+1Ch]` holds the loader's declared program length, the
+#   next three pushes feed the stream reader `0x004F13D0`, and `lea eax,[ebx+40h] ; push eax ;
+#   push esi` supplies the device-call arguments. The five argument pushes place the length word at
+#   stub-entry `[esp+0x30]` and leave `[esp] = bytecode`, `[esp+4] = out_shader`.
+entry createvertexshadercache va=0x0054B8FB bytes=E8B06BEDFF
+entry vertexshadercachelengthwindow va=0x0054B8EA bytes=8B4C241C515657E8DA5A3A008D43405056E8B06BEDFF
+
+# Region RenderScript graph `pathsTopDown` veto (seam 30, `MiamiCenter/Simoder#114` / #120), verified
+# 2026-12-13 against the same live image:
+# - `regionrenderscriptinit`: the terrain RenderScript instance initializer at module RVA
+#   `0x0080_27C0` (live VA `0x00C0_27C0`). The reviewed prologue is ten bytes — four whole
+#   instructions `mov eax,[esp+4] ; push esi ; mov esi,ecx ; mov [esi+0Ch],eax` — followed by the
+#   `call 0x5CD0` registration-singleton getter (`mov eax, ds:[00E4FF5Ch]; ret`). The function is
+#   `__thiscall` with one `u32` stack argument and its only epilogue is `ret 4` at live VA
+#   `0x00C0_29EC`; the window records the prologue and the getter call so the seam prefix pin and
+#   the `mov eax,[esp+4]` argument shape are both fixture-verified.
+# - The initializer's own per-node switch (retail precedent for the veto) follows at live VA
+#   `0x00C0_29C4`: `call 0x5D00 ; mov edx,[eax] ; mov ecx,eax ; mov eax,[edx+68h] ; push
+#   0D72255F8h ; call eax` resolves `fnv1("scmain")`, then `mov edx,[eax] ; push 1 ; mov ecx,eax ;
+#   mov eax,[edx+3Ch] ; push 0897C9ED1h ; call eax` enables `terrainAvailable`; the teardown twin at
+#   live VA `0x00C0_29F0` pushes `0` instead. `pathsTopDown` is program node `0x0686B304` and the
+#   containing `paths` pass is `0xAD52D3EB` (both pinned in `region_paths`).
+entry regionrenderscriptinit va=0x00C027C0 bytes=8B442404568BF189460CE8013580FF8B106A0068ADD4300D8BC88B4260
+# 2026-12-21 (`MiamiCenter/Simoder#162`): the two forest top-down invalidation entry seams,
+# verified against the same live `10.3.6.0` image and the runtime-code image
+# (`SimCity.runtime-code.bin`, sha256 DE4ACEEF753F251872E83A22B51F053D5041C2D920B9BEC2B07C1E20D2EFC7A3):
+# - `terrainforesttopdowntextures`: `cTerrainForest2::RenderTopDownTreeTextures` at RVA
+#   `0x007F_FEF0` (live VA `0x00BF_FEF0`), `__thiscall` void with two stack arguments (`ret 8`);
+#   the six stolen prologue bytes are `push ebp ; mov ebp,esp ; and esp,-16` (`55 8B EC 83 E4 F0`).
+#   The body branches on page load stage `[page+0x44]` 7/8 and walks the page list at
+#   `[*(this+0xF4)+0x23440]`.
+# - `terrainpageupdate`: `cTerrainPage::Update` at RVA `0x0080_C0C0` (live VA `0x00C0_C0C0`),
+#   `__thiscall` (`ret 8`); the six stolen prologue bytes are `push esi ; mov esi,ecx ; mov
+#   eax,[esi+0x44]` (`56 8B F1 8B 46 44`). Case 9 consumes the dirty byte `[esi+0x54]` and sets
+#   load stage `5`.
+entry terrainforesttopdowntextures va=0x00BFFEF0 bytes=558BEC83E4F083EC145356578BF9E89D
+entry terrainpageupdate va=0x00C0C0C0 bytes=568BF18B46444883F8080F878A000000

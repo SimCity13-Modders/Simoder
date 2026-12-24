@@ -60,10 +60,7 @@ pub const fn mount_overrides_base_game(location: PackageMountLocation) -> bool {
 /// Rewrite matching [`Key`] TGI references across scalar and array properties in `prop`.
 ///
 /// Returns the number of [`Key`] values rewritten.
-pub fn rewrite_tgi_references(
-    prop: &mut PropertyFile,
-    replacements: &HashMap<Tgi, Tgi>,
-) -> usize {
+pub fn rewrite_tgi_references(prop: &mut PropertyFile, replacements: &HashMap<Tgi, Tgi>) -> usize {
     let mut rewritten = 0usize;
     for property in &mut prop.values {
         match &mut property.kind {

@@ -154,7 +154,10 @@ pub extern "system" fn DllMain(
     const DLL_PROCESS_DETACH: u32 = 0;
     if reason == DLL_PROCESS_ATTACH {
         crate::win32_loader::on_process_attach(instance);
-    } else if reason == DLL_PROCESS_DETACH && lpv_reserved.is_null() && crate::win32_loader::bootstrap_started() {
+    } else if reason == DLL_PROCESS_DETACH
+        && lpv_reserved.is_null()
+        && crate::win32_loader::bootstrap_started()
+    {
         crate::win32_loader::shutdown_loaded_native_modules();
     }
     1
@@ -169,10 +172,10 @@ pub extern "system" fn Direct3DCreate9(sdk_version: u32) -> usize {
 
     let result = global_d3d9_forwarder().invoke_create9(sdk_version);
 
-    #[cfg(all(windows, feature = "game-automation", not(test)))]
+    #[cfg(all(windows, not(test)))]
     if result != 0 {
         // SAFETY: The genuine forwarder returned a live IDirect3D9 reference.
-        unsafe { crate::win32_frame_capture::attach_factory(result) };
+        unsafe { crate::device_proxy::native::attach_factory(result) };
     }
 
     #[cfg(all(windows, not(test)))]
@@ -351,8 +354,8 @@ pub extern "system" fn DebugSetMute() {}
 pub extern "system" fn Direct3D9EnableMaximizedWindowedModeShim(enable: i32) -> i32 {
     #[cfg(all(windows, not(test)))]
     crate::win32_loader::ensure_system_d3d9_loaded();
-    let addr =
-        global_d3d9_forwarder().ordinal_target(D3d9Export::Direct3D9EnableMaximizedWindowedModeShim);
+    let addr = global_d3d9_forwarder()
+        .ordinal_target(D3d9Export::Direct3D9EnableMaximizedWindowedModeShim);
     if addr != 0 {
         // SAFETY: `addr` resolved from system `d3d9.dll!Direct3D9EnableMaximizedWindowedModeShim`.
         let f: FnMaximizedWindowedShim = unsafe { std::mem::transmute(addr) };

@@ -10,6 +10,19 @@ permissions:
 env:
   CARGO_INCREMENTAL: 0
 jobs:
+  docs-check:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: Simoder
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          path: Simoder
+      - name: Check documentation links, anchors and hygiene
+        run: python tools/repository/check_docs.py
+
   x64-check-and-test:
     runs-on: windows-2022
     timeout-minutes: 35
@@ -23,13 +36,18 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-Base
-          ref: 9a1d9e0fcc02372a59913e83094c7f54dea79fe1
+          ref: alpha-v0.4.0
           path: Simoder-Base
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-UI-Gallery
-          ref: 80f1fd89899ba84d9fbf0f510758747010299807
+          ref: alpha-v0.4.0
           path: Simoder-UI-Gallery
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: SimCity13-Modders/Simoder-SDK
+          ref: alpha-v0.4.0
+          path: Simoder-SDK
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: Simoder
@@ -52,13 +70,18 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-Base
-          ref: 9a1d9e0fcc02372a59913e83094c7f54dea79fe1
+          ref: alpha-v0.4.0
           path: Simoder-Base
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
           repository: SimCity13-Modders/Simoder-UI-Gallery
-          ref: 80f1fd89899ba84d9fbf0f510758747010299807
+          ref: alpha-v0.4.0
           path: Simoder-UI-Gallery
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          repository: SimCity13-Modders/Simoder-SDK
+          ref: alpha-v0.4.0
+          path: Simoder-SDK
       - name: Install i686-pc-windows-msvc target
         run: rustup target add i686-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
@@ -88,6 +111,7 @@ jobs:
           shared-key: windows-x86-release
       - name: Build integrated 32-bit x86 d3d9.dll release artifact
         run: |
+          cargo test --release --target i686-pc-windows-msvc -p simoder-d3d9 --lib production_semantic_host_table
           cargo build --release --target i686-pc-windows-msvc -p simoder-d3d9
           New-Item -ItemType Directory -Force -Path build/staged/licenses | Out-Null
           Copy-Item target/i686-pc-windows-msvc/release/simoder_d3d9.dll build/staged/d3d9.dll

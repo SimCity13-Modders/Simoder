@@ -5,9 +5,7 @@ mod common;
 
 use std::time::Instant;
 
-use simoder_scripting::{
-    FaultPolicy, PropHostAccess, ScriptScheduler, SimulationClockSample,
-};
+use simoder_scripting::{FaultPolicy, PropHostAccess, ScriptScheduler, SimulationClockSample};
 
 use common::{RecordingTickSink, js_def, luau_def};
 
@@ -79,15 +77,23 @@ fn cross_mod_interfaces_events_and_mutable_proxies_work_across_luau_and_js() {
         vec![],
     );
 
-    let gen_a = scheduler.stage_script(&mod_a, PropHostAccess::Detached).unwrap();
+    let gen_a = scheduler
+        .stage_script(&mod_a, PropHostAccess::Detached)
+        .unwrap();
     scheduler.commit_staged(&gen_a).unwrap();
 
-    let gen_b = scheduler.stage_script(&mod_b, PropHostAccess::Detached).unwrap();
+    let gen_b = scheduler
+        .stage_script(&mod_b, PropHostAccess::Detached)
+        .unwrap();
     scheduler.commit_staged(&gen_b).unwrap();
 
     let mut sink = RecordingTickSink::new();
     let report = scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink);
-    assert!(report.faulted_mods.is_empty(), "unexpected faults: {:?}", report.faulted_mods);
+    assert!(
+        report.faulted_mods.is_empty(),
+        "unexpected faults: {:?}",
+        report.faulted_mods
+    );
     assert!(
         sink.logs.iter().any(|(_, line)| line == "js-got-tax:9"),
         "expected JS subscriber log, got: {:?}",
@@ -121,7 +127,9 @@ fn hot_reload_retires_old_interface_generation_and_prevents_cycles() {
         "#,
         vec![],
     );
-    let gen1 = scheduler.stage_script(&lib_v1, PropHostAccess::Detached).unwrap();
+    let gen1 = scheduler
+        .stage_script(&lib_v1, PropHostAccess::Detached)
+        .unwrap();
     scheduler.commit_staged(&gen1).unwrap();
 
     let consumer = js_def(
@@ -148,7 +156,9 @@ fn hot_reload_retires_old_interface_generation_and_prevents_cycles() {
         "#,
         vec![],
     );
-    let gen_c = scheduler.stage_script(&consumer, PropHostAccess::Detached).unwrap();
+    let gen_c = scheduler
+        .stage_script(&consumer, PropHostAccess::Detached)
+        .unwrap();
     scheduler.commit_staged(&gen_c).unwrap();
 
     // Hot-reload author.lib to version 2
@@ -165,12 +175,18 @@ fn hot_reload_retires_old_interface_generation_and_prevents_cycles() {
         "#,
         vec![],
     );
-    let gen2 = scheduler.stage_script(&lib_v2, PropHostAccess::Detached).unwrap();
+    let gen2 = scheduler
+        .stage_script(&lib_v2, PropHostAccess::Detached)
+        .unwrap();
     scheduler.commit_staged(&gen2).unwrap();
 
     let mut sink = RecordingTickSink::new();
     let report = scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink);
-    assert!(report.faulted_mods.is_empty(), "unexpected faults: {:?}", report.faulted_mods);
+    assert!(
+        report.faulted_mods.is_empty(),
+        "unexpected faults: {:?}",
+        report.faulted_mods
+    );
     assert!(
         sink.logs.iter().any(|(_, line)| line.starts_with("stale:")),
         "expected stale handle error on old generation, got: {:?}",

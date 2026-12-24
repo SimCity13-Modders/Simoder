@@ -18,7 +18,8 @@ fn button_node(label: &str, action: &str) -> UiNode {
 }
 
 #[test]
-fn ui_patch_registry_composes_multiple_mods_on_same_view_detects_conflicts_and_revokes_generations() {
+fn ui_patch_registry_composes_multiple_mods_on_same_view_detects_conflicts_and_revokes_generations()
+{
     let mut registry = UiPatchRegistry::new();
 
     // Two different mods append buttons into the exact same `(view, slot)`.
@@ -40,7 +41,7 @@ fn ui_patch_registry_composes_multiple_mods_on_same_view_detects_conflicts_and_r
     let rev2 = registry
         .register_patch(UiPatchDescriptor {
             patch_id: "road-presets".into(),
-            owner_mod_id: "dawid.road-builder".into(),
+            owner_mod_id: "example.road-builder".into(),
             owner_generation: 2,
             view: "main.menu".into(),
             slot: "menu.actions".into(),
@@ -55,7 +56,7 @@ fn ui_patch_registry_composes_multiple_mods_on_same_view_detects_conflicts_and_r
     let (_rev, patches, conflicts) = registry.composed_patches_for_view("main.menu");
     assert!(conflicts.is_empty());
     assert_eq!(patches.len(), 2);
-    assert_eq!(patches[0].patch_id, "dawid.road-builder.road-presets");
+    assert_eq!(patches[0].patch_id, "example.road-builder.road-presets");
     assert_eq!(patches[1].patch_id, "simoder.base.mods-btn");
 
     // Two mods issuing `replace_slot` on the same `(view, slot, target)` produce an explicit conflict.
@@ -96,7 +97,7 @@ fn ui_patch_registry_composes_multiple_mods_on_same_view_detects_conflicts_and_r
     assert!(matches!(
         registry.register_patch(UiPatchDescriptor {
             patch_id: "simoder.base.mods-btn".into(),
-            owner_mod_id: "dawid.evil".into(),
+            owner_mod_id: "example.evil".into(),
             owner_generation: 1,
             view: "main.menu".into(),
             slot: "menu.actions".into(),
@@ -109,10 +110,14 @@ fn ui_patch_registry_composes_multiple_mods_on_same_view_detects_conflicts_and_r
     ));
 
     // Unloading/reloading mod generation automatically removes only its patches and advances revision.
-    assert_eq!(registry.revoke_generation("dawid.road-builder", 2), 1);
+    assert_eq!(registry.revoke_generation("example.road-builder", 2), 1);
     let (rev_after, remaining, _) = registry.composed_patches_for_view("main.menu");
     assert!(rev_after > rev2);
-    assert!(!remaining.iter().any(|p| p.owner_mod_id == "dawid.road-builder"));
+    assert!(
+        !remaining
+            .iter()
+            .any(|p| p.owner_mod_id == "example.road-builder")
+    );
 }
 
 #[test]
@@ -123,7 +128,7 @@ fn ui_patch_registry_preserves_arbitrary_custom_components_and_enforces_low_leve
     let rev = registry
         .register_patch(UiPatchDescriptor {
             patch_id: "custom-gallery".into(),
-            owner_mod_id: "dawid.tools".into(),
+            owner_mod_id: "example.tools".into(),
             owner_generation: 1,
             view: "app.window".into(),
             slot: "window.root".into(),
@@ -171,14 +176,14 @@ fn ui_patch_registry_preserves_arbitrary_custom_components_and_enforces_low_leve
         Some("round")
     );
 
-    // Reject oversized collection (> 256 items).
-    let too_many: Vec<_> = (0..257)
+    // Reject oversized collection (> 4096 items).
+    let too_many: Vec<_> = (0..4097)
         .map(|idx| json!({ "value": format!("v{idx}"), "label": format!("Label {idx}") }))
         .collect();
     assert!(matches!(
         registry.register_patch(UiPatchDescriptor {
             patch_id: "bad-array".into(),
-            owner_mod_id: "dawid.tools".into(),
+            owner_mod_id: "example.tools".into(),
             owner_generation: 1,
             view: "main.menu".into(),
             slot: "menu.actions".into(),
@@ -192,17 +197,32 @@ fn ui_patch_registry_preserves_arbitrary_custom_components_and_enforces_low_leve
 
     // Reject unsafe className, raw execution keys, and excessive depth (> 32).
     for (id, bad_node) in [
-        ("bad-class-chars", json!({ "kind": "panel", "className": "Panel_Background;color:red" })),
-        ("bad-class-len", json!({ "kind": "panel", "className": "a".repeat(257) })),
-        ("bad-html", json!({ "kind": "panel", "html": "<script>alert(1)</script>" })),
-        ("bad-onclick", json!({ "kind": "button", "onClick": "evil()" })),
-        ("bad-style", json!({ "kind": "panel", "style": { "background": "url(javascript:alert(1))" } })),
+        (
+            "bad-class-chars",
+            json!({ "kind": "panel", "className": "Panel_Background;color:red" }),
+        ),
+        (
+            "bad-class-len",
+            json!({ "kind": "panel", "className": "a".repeat(1025) }),
+        ),
+        (
+            "bad-html",
+            json!({ "kind": "panel", "html": "<script>alert(1)</script>" }),
+        ),
+        (
+            "bad-onclick",
+            json!({ "kind": "button", "onClick": "evil()" }),
+        ),
+        (
+            "bad-style",
+            json!({ "kind": "panel", "style": { "background": "url(javascript:alert(1))" } }),
+        ),
     ] {
         assert!(
             matches!(
                 registry.register_patch(UiPatchDescriptor {
                     patch_id: id.into(),
-                    owner_mod_id: "dawid.tools".into(),
+                    owner_mod_id: "example.tools".into(),
                     owner_generation: 1,
                     view: "main.menu".into(),
                     slot: "menu.actions".into(),
@@ -224,7 +244,7 @@ fn ui_patch_registry_preserves_arbitrary_custom_components_and_enforces_low_leve
     assert!(matches!(
         registry.register_patch(UiPatchDescriptor {
             patch_id: "too-deep".into(),
-            owner_mod_id: "dawid.tools".into(),
+            owner_mod_id: "example.tools".into(),
             owner_generation: 1,
             view: "main.menu".into(),
             slot: "menu.actions".into(),

@@ -6,7 +6,7 @@
 //! workspace keeps running without a game installation.
 //!
 //! Point the variable at `SimCity_App.package` (the only retail package that owns the
-//! `0x40212004`/`0x40212005`/`0x40212015` resources; see `.analysis/surface-digest-verification.md`).
+//! `0x40212004`/`0x40212005`/`0x40212015` resources).
 
 // Each integration-test binary compiles this module separately and only uses the helpers of its
 // own scenario, so cross-binary dead code is expected here.
@@ -109,19 +109,23 @@ pub fn custom_profiles() -> [(CityDimensionProfile, &'static str); 3] {
 pub enum TargetSpan {
     /// Surface/Eco map side.
     Eco,
+    /// Data-view contour map side (`ecoSide`, 16 m/cell).
+    Contour,
     /// Control-map side.
     Control,
     /// Control-map mip side (`control / divisor`).
     Mip(u32),
-    /// Fixed retail side.
-    Fixed(u32),
+    /// Grass/mask side from the profile's layer-resolution policy.
+    Grass,
+    /// Roadbed side from the profile's layer-resolution policy.
+    Road,
 }
 
 /// The seventeen render-target records, byte-for-byte identical to
 /// `surface_targets::RENDERSCRIPT_RENDER_TARGETS`.
 pub const RENDER_TARGETS: [(&[u8], TargetSpan); 17] = [
     (b"combinedEcoMapRT", TargetSpan::Eco),
-    (b"combinedContourMapRT", TargetSpan::Eco),
+    (b"combinedContourMapRT", TargetSpan::Contour),
     (b"controlMapRT", TargetSpan::Control),
     (b"controlMapRT2", TargetSpan::Control),
     (b"controlMapDepth", TargetSpan::Control),
@@ -134,18 +138,21 @@ pub const RENDER_TARGETS: [(&[u8], TargetSpan); 17] = [
     (b"controlMapDepth_Mip1", TargetSpan::Mip(2)),
     (b"controlMapDepth_Mip2", TargetSpan::Mip(4)),
     (b"controlMapDepth_Mip3", TargetSpan::Mip(8)),
-    (b"grassXYNormalRT", TargetSpan::Fixed(1024)),
-    (b"grassXYColorRT", TargetSpan::Fixed(1024)),
-    (b"regionCityRoads", TargetSpan::Fixed(2048)),
+    (b"grassXYNormalRT", TargetSpan::Grass),
+    (b"grassXYColorRT", TargetSpan::Grass),
+    (b"regionCityRoads", TargetSpan::Road),
 ];
 
-/// Expected side of one render target for `profile`.
+/// Expected side of one render target for `profile` (the layer policy owns the derived sides).
 pub fn expected_side(span: TargetSpan, profile: &CityDimensionProfile) -> u32 {
+    let layers = profile.layer_resolutions();
     match span {
-        TargetSpan::Eco => profile.eco_side(),
-        TargetSpan::Control => profile.control_rt_side(),
-        TargetSpan::Mip(divisor) => profile.control_rt_side() / divisor,
-        TargetSpan::Fixed(side) => side,
+        TargetSpan::Eco => layers.eco_rt_side,
+        TargetSpan::Contour => layers.contour_rt_side,
+        TargetSpan::Control => layers.control_rt_side,
+        TargetSpan::Mip(divisor) => layers.control_rt_side / divisor,
+        TargetSpan::Grass => layers.grass_rt_side,
+        TargetSpan::Road => layers.road_rt_side,
     }
 }
 
@@ -170,17 +177,48 @@ pub fn prefixed_offset(data: &[u8], name: &[u8]) -> usize {
     matches[0]
 }
 
-/// Byte ranges the RenderScript ladder may rewrite: the seventeen width/height pairs and the
-/// twelve `s14` filter bytes.
+/// Byte ranges the RenderScript ladder may rewrite: the seventeen width/height pairs, the twelve
+/// `s14` filter bytes and the `regionCityPaths` producer `1/2048` world→UV scale word.
 pub fn renderscript_allowed_ranges(data: &[u8]) -> Vec<Range<usize>> {
-    let mut ranges = Vec::with_capacity(18);
+    let mut ranges = Vec::with_capacity(19);
     for (name, _) in RENDER_TARGETS {
         let width_at = prefixed_offset(data, name) + name.len() + 16;
         ranges.push(width_at..width_at + 8);
     }
     let sampler = sampler_state_offset(data);
     ranges.push(sampler + 8..sampler + 20);
+    if let Some(uv) = region_city_paths_uv_word_offset(data) {
+        ranges.push(uv..uv + 4);
+    }
     ranges
+}
+
+/// Offset of the in-block `1/2048` word of the `regionCityPaths` producer pair (`1/2048`, `0.5`),
+/// bounded by the `RenderGlobalShadows` node record that follows the `regionCityPaths` block.
+pub fn region_city_paths_uv_word_offset(data: &[u8]) -> Option<usize> {
+    const NODE: &[u8] = b"regionCityPaths";
+    const END: &[u8] = b"RenderGlobalShadows";
+    const PAIR: [u8; 8] = [0x00, 0x00, 0x00, 0x3A, 0x00, 0x00, 0x00, 0x3F];
+    let node_name = prefixed_offset(data, NODE);
+    let block_start = node_name + NODE.len() + 4;
+    let end_prefix = (END.len() as u32).to_be_bytes();
+    let block_end = data
+        .get(block_start..)?
+        .windows(4 + END.len())
+        .position(|window| window[0..4] == end_prefix && &window[4..] == END)?
+        + block_start;
+    let hits: Vec<usize> = data[block_start..block_end]
+        .windows(PAIR.len())
+        .enumerate()
+        .filter_map(|(index, window)| (window == PAIR).then_some(block_start + index))
+        .collect();
+    assert_eq!(
+        hits.len(),
+        1,
+        "retail regionCityPaths pair count = {}",
+        hits.len()
+    );
+    Some(hits[0])
 }
 
 /// Offset of the retail `s14` sampler state before `bindCurrentHeightMapAsTarget`.
@@ -201,7 +239,11 @@ pub struct DiffReport {
 
 /// Count differing bytes and report the first few that fall outside `allowed`.
 pub fn diff_within(source: &[u8], patched: &[u8], allowed: &[Range<usize>]) -> DiffReport {
-    assert_eq!(source.len(), patched.len(), "the transform must not resize the payload");
+    assert_eq!(
+        source.len(),
+        patched.len(),
+        "the transform must not resize the payload"
+    );
     let mut report = DiffReport {
         changed: 0,
         outside: Vec::new(),
@@ -220,12 +262,16 @@ pub fn diff_within(source: &[u8], patched: &[u8], allowed: &[Range<usize>]) -> D
 
 /// Read a little-endian `u32` (returns `None` on truncation).
 pub fn le_u32(data: &[u8], at: usize) -> Option<u32> {
-    data.get(at..at + 4).and_then(|slice| <[u8; 4]>::try_from(slice).ok()).map(u32::from_le_bytes)
+    data.get(at..at + 4)
+        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        .map(u32::from_le_bytes)
 }
 
 /// Read a big-endian `u32` (returns `None` on truncation).
 pub fn be_u32(data: &[u8], at: usize) -> Option<u32> {
-    data.get(at..at + 4).and_then(|slice| <[u8; 4]>::try_from(slice).ok()).map(u32::from_be_bytes)
+    data.get(at..at + 4)
+        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        .map(u32::from_be_bytes)
 }
 
 /// One parsed D3D9 program (magic + `DBUG` comment chain + instructions).
@@ -243,8 +289,9 @@ pub fn dbug_programs(data: &[u8]) -> Vec<DbugProgram> {
     let mut programs = Vec::new();
     let mut pos = 0usize;
     while pos + 12 <= data.len() {
-        let Some(relative) =
-            data[pos..].windows(4).position(|window| window == [0x00, 0x03, 0xFF, 0xFF])
+        let Some(relative) = data[pos..]
+            .windows(4)
+            .position(|window| window == [0x00, 0x03, 0xFF, 0xFF])
         else {
             break;
         };
@@ -285,7 +332,9 @@ pub fn dbug_programs(data: &[u8]) -> Vec<DbugProgram> {
 pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
         && haystack.len() >= needle.len()
-        && haystack.windows(needle.len()).any(|window| window == needle)
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// Offset of the `controlDecalPS` instruction stream in a pixel cache.
@@ -325,4 +374,185 @@ pub fn lot_uv_definition_ranges(data: &[u8]) -> Vec<Range<usize>> {
         }
     }
     ranges
+}
+
+/// One world-position control-map `mad` in a `vs_3_0` terrain revision.
+#[derive(Debug, Clone)]
+pub struct VertexControlMad {
+    /// Offset of the program's `vs_3_0` version token.
+    pub program: usize,
+    /// Offset of the multiplier (`src1`) source token.
+    pub src1: usize,
+    /// Multiplier token before the transform.
+    pub original_src1: u32,
+    /// Spare `DEF` component that receives `1 / city_meters`, when the revision allows a retarget.
+    pub spare_constant: Option<usize>,
+}
+
+fn vs_register_type(token: u32) -> u32 {
+    (token >> 28) & 0x7
+}
+
+fn vs_register(token: u32) -> u16 {
+    (token & 0x7FF) as u16
+}
+
+fn vs_swizzle(token: u32) -> [u8; 4] {
+    [0, 1, 2, 3].map(|component| ((token >> (16 + 2 * component)) & 0x3) as u8)
+}
+
+/// Parse every well-formed `vs_3_0` program (`00 03 FE FF` + `DBUG` chain) in `data`.
+pub fn vs_programs(data: &[u8]) -> Vec<DbugProgram> {
+    let mut programs = Vec::new();
+    let mut pos = 0usize;
+    while pos + 6 <= data.len() {
+        let Some(relative) = data[pos..]
+            .windows(6)
+            .position(|window| window == [0x00, 0x03, 0xFE, 0xFF, 0xFE, 0xFF])
+        else {
+            break;
+        };
+        let program = pos + relative;
+        pos = program + 4;
+        if data.get(program + 8..program + 12) != Some(b"DBUG") {
+            continue;
+        }
+        let mut instruction = program + 4;
+        let mut valid = true;
+        while instruction + 4 <= data.len() {
+            let token = le_u32(data, instruction).expect("checked length");
+            if token & 0xFFFF != 0xFFFE {
+                break;
+            }
+            let step = 4 * (1 + (token >> 16) as usize);
+            if step <= 4 || instruction + step > data.len() {
+                valid = false;
+                break;
+            }
+            instruction += step;
+        }
+        if valid && instruction + 12 <= data.len() {
+            programs.push(DbugProgram {
+                program,
+                instruction,
+                comments: program + 4..instruction,
+            });
+        }
+    }
+    programs
+}
+
+/// Locate every world-position control-map `mad` across the `heightMapUV` `vs_3_0` revisions.
+///
+/// Mirrors `surface_shader_cache::terrain_control_map_mads`: it decodes the program-local `DEF`
+/// components, records every constant component the program reads, then matches
+/// `mad oT#.zw, <world>.xyxy, cInv.<x>, cHalf.<y>` whose two constant sources read the same
+/// register (a `vs_3_0` instruction may read only one constant register). The in-place spare is
+/// only searched in that same register; a spare elsewhere cannot be used by the length-preserving
+/// pass.
+pub fn terrain_vertex_control_mads(data: &[u8]) -> Vec<VertexControlMad> {
+    let mut mads = Vec::new();
+    for program in vs_programs(data) {
+        if !contains(&data[program.comments.clone()], b"heightMapUV") {
+            continue;
+        }
+        let mut definitions: Vec<((u16, u8), u32, usize)> = Vec::new();
+        let mut reads: Vec<(u16, u8)> = Vec::new();
+        let mut instructions: Vec<(usize, u32, Vec<u32>)> = Vec::new();
+        let mut cursor = program.instruction;
+        while cursor + 4 <= data.len() {
+            let token = le_u32(data, cursor).expect("checked length");
+            if token == 0x0000_FFFF || (token & 0xFFFF) == 0xFFFE {
+                break;
+            }
+            let words = (token >> 24) & 0xF;
+            if words == 0 {
+                break;
+            }
+            let parameters: Vec<u32> = (1..=words)
+                .map(|word| le_u32(data, cursor + 4 * word as usize).expect("instruction word"))
+                .collect();
+            instructions.push((cursor, token, parameters.clone()));
+            if token & 0xFFFF == 0x0051 && parameters.len() == 5 {
+                let register = vs_register(parameters[0]);
+                for component in 0..4 {
+                    let at = cursor + 8 + component * 4;
+                    definitions.push((
+                        (register, component as u8),
+                        le_u32(data, at).expect("def component"),
+                        at,
+                    ));
+                }
+            } else if token & 0xFFFF != 0x001F {
+                for parameter in &parameters[1..] {
+                    if vs_register_type(*parameter) != 2 {
+                        continue;
+                    }
+                    let register = vs_register(*parameter);
+                    for component in vs_swizzle(*parameter) {
+                        reads.push((register, component));
+                    }
+                }
+            }
+            cursor += 4 * (1 + words as usize);
+        }
+        let value = |key: (u16, u8)| {
+            definitions
+                .iter()
+                .find(|(candidate, _, _)| *candidate == key)
+                .map(|(_, bits, _)| *bits)
+        };
+        let offset = |key: (u16, u8)| {
+            definitions
+                .iter()
+                .find(|(candidate, _, _)| *candidate == key)
+                .map(|(_, _, at)| *at)
+        };
+        for (instruction, token, parameters) in &instructions {
+            if token & 0xFFFF != 0x0004 || ((token >> 24) & 0xF) != 4 || parameters.len() != 4 {
+                continue;
+            }
+            let (dst, src0, src1, src2) =
+                (parameters[0], parameters[1], parameters[2], parameters[3]);
+            if vs_register_type(dst) != 6 || (dst >> 16) & 0xC != 0xC {
+                continue;
+            }
+            if vs_register_type(src0) != 0 || vs_swizzle(src0) != [0, 1, 0, 1] {
+                continue;
+            }
+            if vs_register_type(src1) != 2 || vs_register_type(src2) != 2 {
+                continue;
+            }
+            let inv_swizzle = vs_swizzle(src1);
+            let half_swizzle = vs_swizzle(src2);
+            if inv_swizzle[2] != inv_swizzle[3] || half_swizzle[2] != half_swizzle[3] {
+                continue;
+            }
+            let inv = (vs_register(src1), inv_swizzle[2]);
+            let half = (vs_register(src2), half_swizzle[2]);
+            if inv.0 != half.0
+                || value(inv) != Some(0x3A00_0000)
+                || value(half) != Some(0.5_f32.to_bits())
+            {
+                continue;
+            }
+            let mut spare = None;
+            for component in 0..4u8 {
+                if reads.contains(&(inv.0, component)) {
+                    continue;
+                }
+                if let Some(at) = offset((inv.0, component)) {
+                    spare = Some(at);
+                    break;
+                }
+            }
+            mads.push(VertexControlMad {
+                program: program.program,
+                src1: instruction + 12,
+                original_src1: src1,
+                spare_constant: spare,
+            });
+        }
+    }
+    mads
 }

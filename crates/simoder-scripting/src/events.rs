@@ -12,7 +12,8 @@ use crate::hooks::{HookValue, rank_in_load_order};
 use crate::types::{FaultPolicy, ModIdentity, ScriptError};
 
 /// Synchronous listener invoked when a custom event is emitted.
-pub type EventHandler = Arc<dyn Fn(&HookValue) -> Result<Option<HookValue>, ScriptError> + Send + Sync>;
+pub type EventHandler =
+    Arc<dyn Fn(&HookValue) -> Result<Option<HookValue>, ScriptError> + Send + Sync>;
 
 new_key_type! {
     /// Generational token returned by [`EventBus::subscribe`] for owner-checked unsubscription.
@@ -32,9 +33,15 @@ pub struct EventSchema {
 
 impl EventSchema {
     /// Validate non-zero schema version.
-    pub fn new(version: u32, description: impl Into<String>, expects_return: bool) -> Result<Self, ScriptError> {
+    pub fn new(
+        version: u32,
+        description: impl Into<String>,
+        expects_return: bool,
+    ) -> Result<Self, ScriptError> {
         if version == 0 {
-            return Err(ScriptError::EventError("event schema version must be >= 1".into()));
+            return Err(ScriptError::EventError(
+                "event schema version must be >= 1".into(),
+            ));
         }
         Ok(Self {
             version,
@@ -136,7 +143,9 @@ impl EventBus {
         schema: EventSchema,
     ) -> Result<EventKey, ScriptError> {
         if schema.version == 0 {
-            return Err(ScriptError::EventError("event schema version must be >= 1".into()));
+            return Err(ScriptError::EventError(
+                "event schema version must be >= 1".into(),
+            ));
         }
         let key = EventKey::new(owner.mod_id.clone(), event_name)?;
         if let Some(existing) = self.events.get(&key)
@@ -148,7 +157,8 @@ impl EventBus {
                 owner.generation
             )));
         }
-        self.events.insert(key.clone(), RegisteredEvent { owner, schema });
+        self.events
+            .insert(key.clone(), RegisteredEvent { owner, schema });
         Ok(key)
     }
 
@@ -174,7 +184,11 @@ impl EventBus {
         key: &EventKey,
         callback_id: String,
     ) -> Result<EventSubscriptionId, ScriptError> {
-        self.subscribe_target(subscriber, key, EventSubscriberTarget::VmCallback(callback_id))
+        self.subscribe_target(
+            subscriber,
+            key,
+            EventSubscriberTarget::VmCallback(callback_id),
+        )
     }
 
     fn subscribe_target(
@@ -333,11 +347,13 @@ impl EventBus {
             };
             outcome.delivered += 1;
             let delivery = match handler(payload) {
-                Ok(Some(_)) if !entry.schema.expects_return => Err(ScriptError::EventError(format!(
-                    "subscriber '{}' returned a value for void event '{}'",
-                    sub.subscriber.mod_id,
-                    key.canonical_name()
-                ))),
+                Ok(Some(_)) if !entry.schema.expects_return => {
+                    Err(ScriptError::EventError(format!(
+                        "subscriber '{}' returned a value for void event '{}'",
+                        sub.subscriber.mod_id,
+                        key.canonical_name()
+                    )))
+                }
                 Ok(Some(ret)) => ret.estimated_bytes().map(|_| Some(ret)),
                 Ok(None) => Ok(None),
                 Err(err) => Err(err),
@@ -360,7 +376,8 @@ impl EventBus {
     /// Retire all event registrations AND subscriptions owned by `identity`.
     pub fn retire_generation(&mut self, identity: &ModIdentity) {
         self.events.retain(|_, entry| &entry.owner != identity);
-        self.subscribers
-            .retain(|_, sub| &sub.subscriber != identity && self.events.contains_key(&sub.event_key));
+        self.subscribers.retain(|_, sub| {
+            &sub.subscriber != identity && self.events.contains_key(&sub.event_key)
+        });
     }
 }

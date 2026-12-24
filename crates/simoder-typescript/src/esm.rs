@@ -59,38 +59,57 @@ pub(crate) fn lower_to_commonjs<'a>(allocator: &'a Allocator, program: &mut Prog
             Statement::ExportAllDeclaration(decl) => {
                 let src = quote(decl.source.value.as_str().unwrap_or_default());
                 let code = match &decl.exported {
-                    Some(exported) => format!("exports[{}] = require({src});\n", export_name(exported)),
+                    Some(exported) => {
+                        format!("exports[{}] = require({src});\n", export_name(exported))
+                    }
                     None => format!("Object.assign(exports, require({src}));\n"),
                 };
                 statements.append(&mut parse_statements(allocator, &code));
             }
-            Statement::ExportDefaultDeclaration(decl) => {
-                match decl.unbox().declaration {
-                    ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
-                        let name = func.id.as_ref().map(|id| id.name.as_str().to_owned());
-                        if let Some(name) = name {
-                            statements.push(Statement::FunctionDeclaration(func));
-                            statements.append(&mut parse_statements(allocator, &format!("exports.default = {name};\n")));
-                        } else {
-                            statements.push(assign_default_export(allocator, Expression::FunctionExpression(func)));
-                        }
-                    }
-                    ExportDefaultDeclarationKind::ClassDeclaration(cls) => {
-                        let name = cls.id.as_ref().map(|id| id.name.as_str().to_owned());
-                        if let Some(name) = name {
-                            statements.push(Statement::ClassDeclaration(cls));
-                            statements.append(&mut parse_statements(allocator, &format!("exports.default = {name};\n")));
-                        } else {
-                            statements.push(assign_default_export(allocator, Expression::ClassExpression(cls)));
-                        }
-                    }
-                    other => {
-                        if !matches!(other, ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)) {
-                            statements.push(assign_default_export(allocator, other.into_expression()));
+            Statement::ExportDefaultDeclaration(decl) => match decl.unbox().declaration {
+                ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
+                    let name = func.id.as_ref().map(|id| id.name.as_str().to_owned());
+                    if let Some(name) = name {
+                        statements.push(Statement::FunctionDeclaration(func));
+                        statements.append(&mut parse_statements(
+                            allocator,
+                            &format!("exports.default = {name};\n"),
+                        ));
+                    } else {
+                        if let Some(stmt) =
+                            assign_default_export(allocator, Expression::FunctionExpression(func))
+                        {
+                            statements.push(stmt);
                         }
                     }
                 }
-            }
+                ExportDefaultDeclarationKind::ClassDeclaration(cls) => {
+                    let name = cls.id.as_ref().map(|id| id.name.as_str().to_owned());
+                    if let Some(name) = name {
+                        statements.push(Statement::ClassDeclaration(cls));
+                        statements.append(&mut parse_statements(
+                            allocator,
+                            &format!("exports.default = {name};\n"),
+                        ));
+                    } else {
+                        if let Some(stmt) =
+                            assign_default_export(allocator, Expression::ClassExpression(cls))
+                        {
+                            statements.push(stmt);
+                        }
+                    }
+                }
+                other => {
+                    if !matches!(
+                        other,
+                        ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+                    ) && let Some(stmt) =
+                        assign_default_export(allocator, other.into_expression())
+                    {
+                        statements.push(stmt);
+                    }
+                }
+            },
             other => statements.push(other),
         }
     }
@@ -136,20 +155,32 @@ fn lower_import<'a>(
     parse_statements(allocator, &code)
 }
 
-fn assign_default_export<'a>(allocator: &'a Allocator, expr: Expression<'a>) -> Statement<'a> {
+/// Wrap a default-exported expression in the `exports.default = <expr>` assignment statement.
+///
+/// The skeleton statement is parsed from a constant string; if an unexpected parser shape ever
+/// prevented the assignment rewrite, this returns `None` instead of panicking so the compiler
+/// fails through its normal error/reporting path rather than aborting the host process.
+fn assign_default_export<'a>(
+    allocator: &'a Allocator,
+    expr: Expression<'a>,
+) -> Option<Statement<'a>> {
     let mut parsed = parse_statements(allocator, "exports.default = 0;\n");
-    let mut stmt = parsed.pop().expect("valid assignment statement");
+    let mut stmt = parsed.pop()?;
     if let Statement::ExpressionStatement(expr_stmt) = &mut stmt
         && let Expression::AssignmentExpression(assign) = &mut expr_stmt.expression
     {
         assign.right = expr;
+        Some(stmt)
+    } else {
+        None
     }
-    stmt
 }
 
 fn parse_statements<'a>(allocator: &'a Allocator, code: &str) -> ArenaVec<'a, Statement<'a>> {
     let allocated = allocator.alloc_str(code);
-    let mut program = Parser::new(allocator, allocated, SourceType::cjs()).parse().program;
+    let mut program = Parser::new(allocator, allocated, SourceType::cjs())
+        .parse()
+        .program;
     SpanResetter.visit_program(&mut program);
     program.body
 }

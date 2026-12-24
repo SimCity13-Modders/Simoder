@@ -7,9 +7,11 @@ license.workspace = true
 [dependencies]
 simoder-core = { path = "../simoder-core" }
 simoder-formats = { path = "../simoder-formats" }
+flate2 = { workspace = true }
 gltf.workspace = true
 parking_lot.workspace = true
 png.workspace = true
+sc-map.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true

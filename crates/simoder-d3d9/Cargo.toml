@@ -7,19 +7,9 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[features]
-# Native DevTool game-operation table. Disabled in the production build.
-game-automation = ["dep:slotmap", "dep:cc", "dep:png", "windows-sys/Win32_UI_WindowsAndMessaging"]
-# Separate observational qualification build for the verified retail x86 build.
-engine-hook-probe = []
-# Temporary one-line loader diagnostic for the compiled `0x0469A3F7` surface lane; off in every
-# release profile. Enable to record, once per in-memory raw-resource mount, the active profile, the
-# declared resource count, and every declared compiled surface payload with the verdict the builder
-# produced (substituted / retail-copied / rejected with reason), so an inert lane is visible.
-surface-lane-probe = []
-# Temporary live call counters for the five `cZoningGrid` consumers; off in every release profile.
-zoning-grid-probe = []
-
+# There are no diagnostic probe features: the production d3d9.dll is built from the default
+# feature set. Runtime-armed diagnostic seams (`diagnostic_seams`) let a separately installed
+# diagnostic mod arm capture/profiling at runtime; the host is inert until a mod arms them.
 [dependencies]
 base64.workspace = true
 dbpf.workspace = true
@@ -28,11 +18,13 @@ goblin.workspace = true
 iced-x86.workspace = true
 mlua.workspace = true
 parking_lot.workspace = true
-png = { workspace = true, optional = true }
+png.workspace = true
 rquickjs.workspace = true
+sc-properties.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-slotmap = { workspace = true, optional = true }
+smallvec.workspace = true
+slotmap.workspace = true
 simoder-core = { path = "../simoder-core" }
 simoder-crash = { path = "../simoder-crash" }
 simoder-formats = { path = "../simoder-formats" }
@@ -41,13 +33,15 @@ simoder-scripting = { path = "../simoder-scripting" }
 simoder-typescript = { path = "../simoder-typescript" }
 strum.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 walkdir.workspace = true
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [build-dependencies]
-cc = { version = "1.12", optional = true }
+cc = "1.12"
 
 [target.'cfg(all(target_arch = "x86", target_os = "windows"))'.dependencies]
 rquickjs = { workspace = true, features = ["bindgen"] }
@@ -56,4 +50,10 @@ rquickjs = { workspace = true, features = ["bindgen"] }
 tempfile.workspace = true
 tao.workspace = true
 wry.workspace = true
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[features]
+# Developer direct-DOM `[dev_ui]` overlay pipeline (discovery, SHA-256 trust, keybinds, MCP tools,
+# AppWindow overlay bootstrap). Off by default and in the release profile; production host builds
+# expose only generic eval/tool-registration/trust primitives. See ADR-0015.
+dev-ui-overlays = []

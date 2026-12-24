@@ -16,7 +16,7 @@ use goblin::pe::{PE, options::ParseOptions};
 use simoder_core::{Digest, LoadedModuleView, Sha256, hex, resolve_string_xref_getter};
 
 use crate::D3d9Error;
-use crate::config::{SUPPORTED_GAME_FILE_SHA256, SUPPORTED_GAME_TEXT_SHA256};
+use crate::config::{SUPPORTED_GAME_DISK_TEXT_SHA256, SUPPORTED_GAME_FILE_SHA256};
 
 /// Maximum accepted PE32 image size (1 GiB defensive cap against malformed multi-gigabyte images).
 pub const MAX_PE_FILE_BYTES: usize = 1024 * 1024 * 1024;
@@ -59,12 +59,18 @@ pub struct Pe32Image {
     sections: Vec<PeSection>,
 }
 
-/// Compatibility verification snapshot of a PE32 executable file and its `.text` section.
+/// Compatibility verification snapshot of a PE32 executable file and its packed `.text` section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildAssessment {
     /// Lowercase SHA-256 hex digest of the full PE32 file.
     pub file_sha256: String,
-    /// Lowercase SHA-256 hex digest of `.text` raw bytes if a `.text` section exists.
+    /// Lowercase SHA-256 hex digest of the **raw on-disk** `.text` section bytes
+    /// ([`Pe32Image::section_raw_bytes`]) if a `.text` section exists.
+    ///
+    /// Retained on this assessment for diagnostics only (`verifiedText`); it is never used as a
+    /// pack pin. It differs from the loaded `.text` digest
+    /// ([`crate::config::SUPPORTED_GAME_TEXT_SHA256`]) that pack manifests pin; the retail file's
+    /// raw `.text` digest is [`SUPPORTED_GAME_DISK_TEXT_SHA256`].
     pub text_sha256: Option<String>,
     /// COFF machine word from PE header (expected [`COFF_MACHINE_X86`]).
     pub machine: u16,
@@ -74,8 +80,27 @@ pub struct BuildAssessment {
     pub image_size: u32,
     /// `true` when `file_sha256` equals [`SUPPORTED_GAME_FILE_SHA256`].
     pub verified_retail_file: bool,
-    /// `true` when `text_sha256` equals [`SUPPORTED_GAME_TEXT_SHA256`].
+    /// `true` when the raw on-disk `text_sha256` equals [`SUPPORTED_GAME_DISK_TEXT_SHA256`].
+    ///
+    /// The retail executable is packed on disk, so this raw-disk comparison is diagnostics only:
+    /// it is not the build admission gate and must not be used as the pack `game_text_sha256` pin.
+    /// Admission uses [`Self::verified_retail_file`]; pack pins use the build-verified canonical
+    /// loaded `.text` digest [`crate::config::SUPPORTED_GAME_TEXT_SHA256`], and per-seam hooks
+    /// verify loaded `.text` bytes through their own snapshots.
     pub verified_retail_text: bool,
+}
+
+/// Compare full-file and raw on-disk `.text` digests against the retail pins.
+///
+/// `file_sha256` is compared with [`SUPPORTED_GAME_FILE_SHA256`] and `text_sha256` with the raw
+/// on-disk [`SUPPORTED_GAME_DISK_TEXT_SHA256`] — never with the loaded/relocated
+/// [`crate::config::SUPPORTED_GAME_TEXT_SHA256`]. This is the single digest-comparison owner used by
+/// [`Pe32Image::assess`] and is directly testable without a retail executable.
+pub fn verify_retail_build_digests(file_sha256: &str, text_sha256: Option<&str>) -> (bool, bool) {
+    let verified_file = file_sha256.eq_ignore_ascii_case(SUPPORTED_GAME_FILE_SHA256);
+    let verified_text = text_sha256
+        .is_some_and(|digest| digest.eq_ignore_ascii_case(SUPPORTED_GAME_DISK_TEXT_SHA256));
+    (verified_file, verified_text)
 }
 
 impl Pe32Image {
@@ -216,7 +241,8 @@ impl Pe32Image {
     pub fn file_offset_to_rva(&self, file_offset: u32) -> Option<u32> {
         self.sections.iter().find_map(|sec| {
             if file_offset >= sec.raw_offset && (file_offset - sec.raw_offset) < sec.raw_size {
-                sec.virtual_address.checked_add(file_offset - sec.raw_offset)
+                sec.virtual_address
+                    .checked_add(file_offset - sec.raw_offset)
             } else {
                 None
             }
@@ -265,10 +291,8 @@ impl Pe32Image {
             .and_then(|sec| self.section_raw_bytes(sec))
             .map(|raw| hex::encode(Sha256::digest(raw)));
 
-        let verified_retail_file = file_sha256.eq_ignore_ascii_case(SUPPORTED_GAME_FILE_SHA256);
-        let verified_retail_text = text_sha256
-            .as_deref()
-            .is_some_and(|digest| digest.eq_ignore_ascii_case(SUPPORTED_GAME_TEXT_SHA256));
+        let (verified_retail_file, verified_retail_text) =
+            verify_retail_build_digests(&file_sha256, text_sha256.as_deref());
 
         BuildAssessment {
             file_sha256,
@@ -290,12 +314,14 @@ impl Pe32Image {
                 Some((sec.virtual_address, raw))
             })
             .flat_map(move |(base_rva, raw)| {
-                raw.windows(width).enumerate().filter_map(move |(offset, window)| {
-                    u32::try_from(offset)
-                        .ok()
-                        .and_then(|rel| base_rva.checked_add(rel))
-                        .map(|rva| (rva, window))
-                })
+                raw.windows(width)
+                    .enumerate()
+                    .filter_map(move |(offset, window)| {
+                        u32::try_from(offset)
+                            .ok()
+                            .and_then(|rel| base_rva.checked_add(rel))
+                            .map(|rva| (rva, window))
+                    })
             })
     }
 }

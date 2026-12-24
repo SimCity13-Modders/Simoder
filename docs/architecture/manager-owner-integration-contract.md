@@ -240,7 +240,7 @@ network operation, commit, push or PR change is included. U3f-i's 23/23 tests an
 1178 checks remain historical evidence for its narrower candidate. They are not
 executed proof of this proposed integration. Exact current source hashes,
 preservation checks, discovery evidence and independent verdict are retained in
-ignored `.analysis/u3fj-2026-10-16/`. VM, crash trials and PR #7 remain parked.
+ignored ignored investigation evidence. VM, crash trials and pull request 7 remain parked.
 
 Later U3f-k/l1/l2 qualified immutable capture and isolated joint plumbing, not the
 actual manager. Current source/lifetime gates, initializer restrictions and ordered

@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Read-only in-memory `SimCityData/*.package` UI asset, stylesheet, and `.layout` provider
-//! shared across external `AppWindow`s, Launcher `EAWebKit` fallback injection, and `UiKit.GameLayout`.
+//! Bounded read-only `SimCityData/*.package` UI asset index and raw delivery primitive.
+//!
+//! The host owns only package indexing, path containment and raw reads (stylesheet text, font
+//! bytes, image/asset bytes, `.layout` JSON, `window.scrui` runtime). CSS sanitization/URL
+//! rewriting, `@font-face` generation and recursive `.layout` inlining are Simoder-Base UI
+//! semantics (`Simoder-Base/ui/src/applicator/game-assets`).
 
-pub mod css;
-pub mod fonts;
 pub mod layouts;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 #[cfg(not(test))]
@@ -19,26 +21,20 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use walkdir::WalkDir;
 
-pub use css::{
-    COMPATIBILITY_BASE_STYLE_IDS, COMPATIBILITY_HUD_STYLE_IDS,
-    LAUNCHER_ACTIVE_AUTOGEN_CLASSES, active_autogen_styles, compatibility_hud_gradients,
-    detect_stylesheet_name, inline_css_asset_data_urls, rewrite_css_asset_urls,
-    sanitize_stylesheet_text, sanitize_virtual_asset_path,
-};
-pub use fonts::{GameFontDescriptor, format_font_face_css, parse_opentype_descriptor};
 pub use layouts::{
     GROUP_LAYOUT, GameLayoutSummary, TYPE_LAYOUT, extract_layout_comment, fnv1_lower,
-    load_and_inline_layout, resolve_layout_instance,
+    resolve_layout_instance,
 };
 
 const TYPE_CSS: u32 = 0x2C97_8DB6;
-const TYPE_PNG: u32 = 0x2F7D_0004;
+const TYPE_PNG: u32 = simoder_formats::symbol_dictionary::PNG_TYPE_ID;
 const TYPE_JPG: u32 = 0x3F86_62EA;
 const TYPE_GIF: u32 = 0x2F7D_0007;
 const TYPE_FONT: u32 = 0x276C_A4B9;
-const TYPE_JS: u32 = 0x6777_1F5C;
+const TYPE_JS: u32 = simoder_formats::symbol_dictionary::JAVASCRIPT_TYPE_ID;
 const GROUP_JS: u32 = 0x4046_4200;
 const INSTANCE_SCRUI_JS: u32 = 0x7D14_BE70;
+const MAX_VIRTUAL_ASSET_PATH_BYTES: usize = 512;
 
 static SHARED_GAME_ASSETS: OnceLock<Mutex<Option<Arc<GameUiAssetProvider>>>> = OnceLock::new();
 static SHARED_GAME_DATA_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -53,7 +49,7 @@ fn shared_data_dir_slot() -> &'static Mutex<Option<PathBuf>> {
 
 /// Record the `SimCityData` directory for lazy initialization of [`shared_game_assets`]
 /// and pre-warm the index on a background thread so neither `simoder-bootstrap` nor
-/// WebView2's STA thread stalls on first CSS load.
+/// WebView2's STA thread stalls on first asset load.
 pub fn configure_shared_game_data_dir(simcity_data_dir: &Path) {
     *shared_data_dir_slot().lock() = Some(simcity_data_dir.to_path_buf());
     #[cfg(not(test))]
@@ -141,7 +137,7 @@ impl PackageIndex {
     }
 }
 
-/// Read-only index over `<game_root>/SimCityData/*.package` for `AppWindow` & Launcher UI.
+/// Read-only raw index over `<game_root>/SimCityData/*.package` for UI asset consumers.
 #[derive(Default)]
 pub struct GameUiAssetProvider {
     packages: Vec<PackageIndex>,
@@ -151,9 +147,6 @@ pub struct GameUiAssetProvider {
     scrui_js_entry: Option<(usize, ResourceId)>,
     layout_entries: Vec<(u32, usize, ResourceId, u32)>,
     cached_layout_summaries: OnceLock<Vec<GameLayoutSummary>>,
-    cached_layouts: Mutex<HashMap<u32, Arc<Value>>>,
-    cached_bundle_css: Option<String>,
-    cached_launcher_css: OnceLock<String>,
 }
 
 impl GameUiAssetProvider {
@@ -181,12 +174,22 @@ impl GameUiAssetProvider {
                 if path.is_dir() {
                     continue;
                 }
-                let in_ignored_dir = path.components().any(|c| {
-                    let s = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-                    matches!(
-                        s.as_str(),
-                        "mods" | "simoder" | "simcityuserdata" | "saves" | "backup" | "backups" | "cache"
-                    )
+                // Only components below the scanned SimCityData root are ignored; a custom
+                // install path whose ancestor is named e.g. `mods` or `cache` still scans.
+                let in_ignored_dir = path.strip_prefix(simcity_data_dir).is_ok_and(|relative| {
+                    relative.components().any(|component| {
+                        let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+                        matches!(
+                            name.as_str(),
+                            "mods"
+                                | "simoder"
+                                | "simcityuserdata"
+                                | "saves"
+                                | "backup"
+                                | "backups"
+                                | "cache"
+                        )
+                    })
                 });
                 if in_ignored_dir {
                     continue;
@@ -208,7 +211,8 @@ impl GameUiAssetProvider {
                 let pkg_idx = packages.len();
                 let mut entries = HashMap::new();
                 for entry in pkg.entries() {
-                    by_type_instance.insert((entry.id.type_id, entry.id.instance), (pkg_idx, entry.id));
+                    by_type_instance
+                        .insert((entry.id.type_id, entry.id.instance), (pkg_idx, entry.id));
                     by_instance.insert(entry.id.instance, (pkg_idx, entry.id));
                     entries.entry(entry.id).or_insert_with(|| entry.clone());
                     if entry.id.type_id == TYPE_FONT {
@@ -239,7 +243,7 @@ impl GameUiAssetProvider {
             .map(|(inst, (pkg_idx, res_id, size_bytes))| (inst, pkg_idx, res_id, size_bytes))
             .collect();
 
-        let mut provider = Self {
+        Arc::new(Self {
             packages,
             by_type_instance,
             by_instance,
@@ -247,84 +251,23 @@ impl GameUiAssetProvider {
             scrui_js_entry,
             layout_entries: indexed_layouts,
             cached_layout_summaries: OnceLock::new(),
-            cached_layouts: Mutex::default(),
-            cached_bundle_css: None,
-            cached_launcher_css: OnceLock::new(),
-        };
-        provider.cached_bundle_css = Some(provider.build_stylesheet_bundle());
-        Arc::new(provider)
+        })
     }
 
     fn read_resource(&self, pkg_idx: usize, id: ResourceId) -> Option<Vec<u8>> {
         self.packages.get(pkg_idx)?.read(id)
     }
 
-    fn build_stylesheet_bundle(&self) -> String {
-        let mut parts = Vec::new();
-        for &(inst, pkg_idx, res_id) in &self.font_entries {
-            let Some(bytes) = self.read_resource(pkg_idx, res_id) else {
-                continue;
-            };
-            if let Some(desc) = parse_opentype_descriptor(inst, &bytes) {
-                parts.push(format_font_face_css(&desc));
-            }
-        }
-        for inst in COMPATIBILITY_HUD_STYLE_IDS {
-            let Some(&(pkg_idx, res_id)) = self.by_type_instance.get(&(TYPE_CSS, inst)) else {
-                continue;
-            };
-            let Some(bytes) = self.read_resource(pkg_idx, res_id) else {
-                continue;
-            };
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            let cleaned = sanitize_stylesheet_text(text);
-            let grads = compatibility_hud_gradients(&cleaned);
-            parts.push(rewrite_css_asset_urls(&grads));
-        }
-        parts.join("\n")
+    /// Read the raw stylesheet text for one `0x2C978DB6` CSS instance identifier.
+    pub fn read_stylesheet(&self, instance: u32) -> Option<String> {
+        let &(pkg_idx, res_id) = self.by_type_instance.get(&(TYPE_CSS, instance))?;
+        let bytes = self.read_resource(pkg_idx, res_id)?;
+        String::from_utf8(bytes).ok()
     }
 
-    fn build_launcher_stylesheet_bundle(&self) -> String {
-        let active_autogen: HashSet<&str> =
-            LAUNCHER_ACTIVE_AUTOGEN_CLASSES.iter().copied().collect();
-        let mut parts = Vec::new();
-        for inst in COMPATIBILITY_HUD_STYLE_IDS {
-            let Some(&(pkg_idx, res_id)) = self.by_type_instance.get(&(TYPE_CSS, inst)) else {
-                continue;
-            };
-            let Some(bytes) = self.read_resource(pkg_idx, res_id) else {
-                continue;
-            };
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            let display = detect_stylesheet_name(inst, text);
-            let filtered = if display.to_ascii_lowercase().starts_with("autogen") {
-                active_autogen_styles(text, &active_autogen)
-            } else {
-                sanitize_stylesheet_text(text)
-            };
-            if filtered.trim().is_empty() {
-                continue;
-            }
-            let grads = compatibility_hud_gradients(&filtered);
-            parts.push(inline_css_asset_data_urls(&grads, |p| self.read_asset(p)));
-        }
-        parts.join("\n")
-    }
-
-    /// Return the combined sanitized 10-sheet game CSS bundle for `AppWindow` `ShadowRoot` stages.
-    pub fn stylesheet_bundle(&self) -> &str {
-        self.cached_bundle_css.as_deref().unwrap_or("")
-    }
-
-    /// Return the compact Launcher fallback CSS bundle (base sheets + active autogen rules + `data:` URIs).
-    pub fn launcher_stylesheet_bundle(&self) -> &str {
-        self.cached_launcher_css
-            .get_or_init(|| self.build_launcher_stylesheet_bundle())
-            .as_str()
+    /// Return all indexed `0x276CA4B9` OpenType/TrueType font instance identifiers.
+    pub fn font_instances(&self) -> Vec<u32> {
+        self.font_entries.iter().map(|&(inst, _, _)| inst).collect()
     }
 
     /// Resolve an asset by virtual path (e.g. `Graphics/Common/Buttons/Button_Standard_Medium_Normal.png`).
@@ -353,7 +296,7 @@ impl GameUiAssetProvider {
         Some((mime, bytes))
     }
 
-    /// Read an indexed OpenType/TrueType font resource (`0x276CA4B9`) by its hex instance ID.
+    /// Read an indexed OpenType/TrueType font resource (`0x276CA4B9`) as raw bytes.
     pub fn read_font(&self, instance: u32) -> Option<(&'static str, Vec<u8>)> {
         let &(pkg_idx, res_id) = self.by_type_instance.get(&(TYPE_FONT, instance))?;
         let bytes = self.read_resource(pkg_idx, res_id)?;
@@ -371,22 +314,21 @@ impl GameUiAssetProvider {
         self.read_resource(pkg_idx, res_id)
     }
 
-    /// Load and recursively inline a declarative `.layout` JSON resource from `SimCityData`.
+    /// Read one raw declarative `.layout` JSON resource by DBPF instance identifier (no inlining).
+    pub fn read_layout_value(&self, instance: u32) -> Option<Value> {
+        let &(pkg_idx, res_id) = self.by_type_instance.get(&(TYPE_LAYOUT, instance))?;
+        let bytes = self.read_resource(pkg_idx, res_id)?;
+        let payload = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let value: Value = serde_json::from_slice(payload).ok()?;
+        value.is_object().then_some(value)
+    }
+
+    /// Resolve and return the raw declarative `.layout` root for `reference` without inlining.
     pub fn load_layout(&self, reference: &str) -> Result<Value, String> {
-        let instance = resolve_layout_instance(reference)?;
-        if let Some(layout) = self.cached_layouts.lock().get(&instance).cloned() {
-            return Ok((*layout).clone());
-        }
-        let layout = load_and_inline_layout(reference, &|inst| {
-            let &(pkg_idx, res_id) = self.by_type_instance.get(&(TYPE_LAYOUT, inst))?;
-            self.read_resource(pkg_idx, res_id)
-        })?;
-        let mut cached = self.cached_layouts.lock();
-        // Keep the cache bounded when tools enumerate every layout in the installation.
-        if cached.len() < 128 {
-            cached.insert(instance, Arc::new(layout.clone()));
-        }
-        Ok(layout)
+        let base = reference.split('#').next().unwrap_or(reference);
+        let instance = resolve_layout_instance(base)?;
+        self.read_layout_value(instance)
+            .ok_or_else(|| format!("layout 0x{instance:08X} ('{reference}') not found"))
     }
 
     /// Return summaries of all indexed declarative `.layout` resources, extracting comments lazily.
@@ -412,28 +354,93 @@ impl GameUiAssetProvider {
     }
 }
 
+/// Allowlist a virtual game UI asset path, rejecting traversal, URL schemes and non-allowlisted characters.
+pub fn sanitize_virtual_asset_path(reference: &str) -> Option<String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_VIRTUAL_ASSET_PATH_BYTES || !trimmed.is_ascii() {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("/game/asset/")
+        .or_else(|| trimmed.strip_prefix("/game-ui/"))
+        .unwrap_or_else(|| trimmed.trim_start_matches('/'));
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let mut chars = seg.chars();
+        let first = chars.next()?;
+        if first == '.'
+            || !(first.is_ascii_alphanumeric() || first == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-
-
-
-
 
     /// Resources remain readable after the initial package mapping is dropped.
     #[test]
     fn reads_indexed_resources_without_retaining_package_mapping() {
         let dir = tempfile::tempdir().unwrap();
-        let id = ResourceId { type_id: TYPE_PNG, group: 1, instance: fnv1_lower("example") };
+        let id = ResourceId {
+            type_id: TYPE_PNG,
+            group: 1,
+            instance: fnv1_lower("example"),
+        };
         dbpf::write_uncompressed_overlay_to_path(
             dir.path().join("assets.package"),
             &[dbpf::OverlayEntry::new(id, b"asset bytes".to_vec())],
-        ).unwrap();
+        )
+        .unwrap();
         let provider = GameUiAssetProvider::open_data_dir(dir.path());
-        assert_eq!(provider.read_asset("example.png").unwrap().1, b"asset bytes");
+        assert_eq!(
+            provider.read_asset("example.png").unwrap().1,
+            b"asset bytes"
+        );
         std::fs::remove_file(dir.path().join("assets.package")).unwrap();
         assert!(provider.read_asset("example.png").is_none());
+    }
+
+    /// Ignored directory names are relative to the scanned SimCityData root, not its ancestors.
+    #[test]
+    fn ignored_directory_names_apply_only_below_the_scanned_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("mods").join("cache").join("SimCityData");
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+        let found = ResourceId {
+            type_id: TYPE_PNG,
+            group: 1,
+            instance: fnv1_lower("found"),
+        };
+        let skipped = ResourceId {
+            type_id: TYPE_PNG,
+            group: 1,
+            instance: fnv1_lower("skipped"),
+        };
+        dbpf::write_uncompressed_overlay_to_path(
+            root.join("SimCityDataEP1.package"),
+            &[dbpf::OverlayEntry::new(found, b"found".to_vec())],
+        )
+        .unwrap();
+        dbpf::write_uncompressed_overlay_to_path(
+            root.join("cache").join("skipped.package"),
+            &[dbpf::OverlayEntry::new(skipped, b"skipped".to_vec())],
+        )
+        .unwrap();
+        let provider = GameUiAssetProvider::open_data_dir(&root);
+        assert_eq!(provider.read_asset("found.png").unwrap().1, b"found");
+        assert!(provider.read_asset("skipped.png").is_none());
     }
 
     /// Compressed resource reads use the indexed file offset and RefPack decoder.
@@ -441,14 +448,29 @@ mod tests {
     fn reads_compressed_resource_from_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("compressed.package");
-        let id = ResourceId { type_id: TYPE_PNG, group: 1, instance: 42 };
+        let id = ResourceId {
+            type_id: TYPE_PNG,
+            group: 1,
+            instance: 42,
+        };
         let mut bytes = vec![0; 5];
         bytes.extend_from_slice(&[0x10, 0xfb, 0, 0, 8, 0xe1]);
         bytes.extend_from_slice(b"ABCDEFGH");
         bytes.push(0xfc);
         std::fs::write(&path, bytes).unwrap();
-        let entry = IndexEntry { id, unknown: 0, offset: 5, compressed_size: 15, decompressed_size: 8, flags: 0, compressed: true };
-        let package = PackageIndex { path, entries: [(id, entry)].into_iter().collect() };
+        let entry = IndexEntry {
+            id,
+            unknown: 0,
+            offset: 5,
+            compressed_size: 15,
+            decompressed_size: 8,
+            flags: 0,
+            compressed: true,
+        };
+        let package = PackageIndex {
+            path,
+            entries: [(id, entry)].into_iter().collect(),
+        };
         assert_eq!(package.read(id).unwrap(), b"ABCDEFGH");
     }
 
@@ -458,76 +480,54 @@ mod tests {
         assert_eq!(fnv1_lower("PUCK-BASE"), 0x7AF2_0E3C);
     }
 
+    /// Asset type constants resolve through the canonical symbol dictionary rather than raw hex.
     #[test]
-    fn converts_moz_linear_gradient_and_rewrites_urls() {
-        let src = ".x{background-image:-moz-linear-gradient(50% -0% -90deg,\n rgba(1, 2, 3, 1) 0%,\n rgba(4, 5, 6, 1) 100%);background:url('../Graphics/Common/foo.png');}";
-        let conv = rewrite_css_asset_urls(&compatibility_hud_gradients(src));
-        assert!(conv.contains("linear-gradient(-90deg, rgba(1, 2, 3, 1) 0%, rgba(4, 5, 6, 1) 100%)"));
-        assert!(conv.contains("url(\"/game/asset/Graphics/Common/foo.png\")"));
-
-        let kw = compatibility_hud_gradients("a{-moz-linear-gradient(right, red, blue);}");
-        assert_eq!(kw, "a{linear-gradient(180deg, red, blue);}");
+    fn asset_type_constants_project_the_symbol_dictionary() {
+        let lookup = |symbol: &str| {
+            simoder_formats::symbol_dictionary::lookup_type_symbol(symbol)
+                .unwrap_or_else(|_| panic!("dictionary type '{symbol}' exists"))
+                .type_id
+        };
+        assert_eq!(TYPE_PNG, lookup("type.png"));
+        assert_eq!(TYPE_JS, lookup("type.javascript"));
+        assert_eq!(TYPE_LAYOUT, TYPE_JS);
     }
 
     #[test]
-    fn filters_autogen_styles_to_active_classes() {
-        let css = "/* header */\n.btn-genericNormal.pinCenter{color:red;}\n.unusedClass.pinTop{color:blue;}";
-        let active: HashSet<&str> = ["btn-genericNormal"].into_iter().collect();
-        let filtered = active_autogen_styles(css, &active);
-        assert!(filtered.contains("btn-genericNormal"));
-        assert!(!filtered.contains("unusedClass"));
-    }
-
-    #[test]
-    fn resolves_layout_ids_and_inlines_modules_with_cycle_guard() {
-        assert_eq!(
-            resolve_layout_instance("Layouts/Palette/CategoryButtonWithIcon2.js").unwrap(),
-            0x33B3_7BAE
-        );
-        assert_eq!(
-            resolve_layout_instance("Layouts/Palette/BudgetButton.js").unwrap(),
-            0xDE28_6E0E
-        );
-        assert_eq!(resolve_layout_instance("0x154B8B98").unwrap(), 0x154B_8B98);
-        assert!(resolve_layout_instance("../secret.js").is_err());
-
-        let child_id = resolve_layout_instance("Layouts/Child.js").unwrap();
-        let root_json = serde_json::json!({
+    fn delivers_raw_stylesheet_and_layout_without_composition() {
+        let dir = tempfile::tempdir().unwrap();
+        let css_id = ResourceId {
+            type_id: TYPE_CSS,
+            group: 0,
+            instance: 0x9231_9616,
+        };
+        let layout_id = ResourceId {
+            type_id: TYPE_LAYOUT,
+            group: GROUP_LAYOUT,
+            instance: 1,
+        };
+        let raw_css = "/* x */ .a{background:url(../Graphics/Common/a.png);}";
+        let raw_layout = serde_json::json!({
             "instanceID": 1,
-            "children": [{
-                "instanceID": 10,
-                "layoutPath": "Layouts/Child.js",
-                "width": 120
-            }]
+            "children": [{ "instanceID": 2, "layoutPath": "Layouts/Child.js", "width": 10 }]
         });
-        let child_json = serde_json::json!({
-            "instanceID": 99,
-            "width": 50,
-            "children": [{ "instanceID": 2, "text": "Hi" }]
-        });
-        let inlined = load_and_inline_layout("0x00000001", &|id| {
-            if id == 1 {
-                Some(serde_json::to_vec(&root_json).unwrap())
-            } else if id == child_id {
-                Some(serde_json::to_vec(&child_json).unwrap())
-            } else {
-                None
-            }
-        })
-        .expect("module inline should succeed");
-        assert_eq!(inlined["children"][0]["width"], 120);
-        assert!(inlined["children"][0].get("layoutPath").is_none());
-        assert_eq!(inlined["children"][0]["children"][0]["instanceID"], fnv1_lower("10::2"));
-
-        // Cycle must fail cleanly rather than recursing infinitely.
-        let cyclic = serde_json::json!({
-            "instanceID": 1,
-            "children": [{ "instanceID": 2, "layoutPath": "0x00000001" }]
-        });
-        assert!(
-            load_and_inline_layout("0x00000001", &|_| Some(serde_json::to_vec(&cyclic).unwrap()))
-                .is_err()
+        dbpf::write_uncompressed_overlay_to_path(
+            dir.path().join("ui.package"),
+            &[
+                dbpf::OverlayEntry::new(css_id, raw_css.as_bytes().to_vec()),
+                dbpf::OverlayEntry::new(layout_id, serde_json::to_vec(&raw_layout).unwrap()),
+            ],
+        )
+        .unwrap();
+        let provider = GameUiAssetProvider::open_data_dir(dir.path());
+        assert_eq!(
+            provider.read_stylesheet(0x9231_9616).as_deref(),
+            Some(raw_css)
         );
+        let layout = provider.load_layout("0x00000001#42").unwrap();
+        assert_eq!(layout["instanceID"], 1);
+        assert_eq!(layout["children"][0]["layoutPath"], "Layouts/Child.js");
+        assert!(provider.load_layout("Layouts/Child.js").is_err());
     }
 
     #[test]
@@ -535,10 +535,15 @@ mod tests {
         assert!(sanitize_virtual_asset_path("../../secret.png").is_none());
         assert!(sanitize_virtual_asset_path("https://evil.test/x.png").is_none());
         assert!(sanitize_virtual_asset_path("a\\b.png").is_none());
+        assert!(sanitize_virtual_asset_path("a%2e%2e/b.png").is_none());
+        assert!(sanitize_virtual_asset_path("a?x=1").is_none());
         assert_eq!(
             sanitize_virtual_asset_path("/game/asset/Graphics/Common/a.png").as_deref(),
             Some("Graphics/Common/a.png")
         );
+        assert_eq!(
+            sanitize_virtual_asset_path("/game-ui/Graphics/Common/a.png").as_deref(),
+            Some("Graphics/Common/a.png")
+        );
     }
 }
-

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Parsing and validation of a declared region/city manifest (`MiamiCenter/Simoder#50` item 1).
+//! Parsing and validation of a declared region/city manifest.
 //!
 //! A mod ships one declaration: a region `id`, its resource list, and the cities it declares. Each
 //! city names the region `box` it occupies, the host `environment` id that selects it, the city side
@@ -17,9 +17,12 @@
 //! `CityDimensionProfile` constructor in the loader, so a TOON declaration and a Luau/TS/JS one
 //! cannot disagree about what is legal.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use simoder_formats::region_profile::{
-    CityDimensionProfile, RegionProfileError, VANILLA_CITY_SIDE_METERS,
+    CityDimensionProfile, LayerVariant, RasterResolutionError, RasterResolutions,
+    RegionProfileError, VANILLA_CITY_SIDE_METERS,
 };
 use thiserror::Error;
 
@@ -38,6 +41,7 @@ pub struct DeclaredCity {
     box_id: String,
     environment: u64,
     profile: CityDimensionProfile,
+    declared_rasters: BTreeMap<String, u32>,
 }
 
 /// Why a region declaration was rejected.
@@ -73,6 +77,14 @@ pub enum RegionDeclarationError {
         index: usize,
         /// Underlying validation failure.
         source: RegionProfileError,
+    },
+    /// A declared data-raster side does not match the [`RasterResolutions`] policy.
+    #[error("region.city[{index}].rasters: {source}")]
+    DeclaredRaster {
+        /// Position of the offending city entry.
+        index: usize,
+        /// Typed policy rejection naming role, declared size, expected size and policy version.
+        source: RasterResolutionError,
     },
     /// A `resources` entry is empty.
     #[error("region.resources[{index}]: must not be empty")]
@@ -112,12 +124,51 @@ pub enum RegionDeclarationError {
         /// The rejected entry.
         entry: String,
     },
-    /// The declaration lists more resources than the loader accepts.
-    #[error("region.resources: at most {MAX_REGION_RESOURCES} entries are accepted")]
-    TooManyResources,
 }
 
 impl RegionDeclaration {
+    /// Build a validated declaration from programmatic inputs (used by the Schema 4 adapter).
+    ///
+    /// Runs the exact same validation as the deserialized path (`TryFrom<RawRegionDeclaration>`):
+    /// non-empty region id, non-empty city boxes, reserved/duplicate environment checks,
+    /// [`CityDimensionProfile`] validation, `[rasters]` policy checks, and resource path checks
+    /// (relative, no `..`, no retail package copies). Resource and city counts are bounded only
+    /// by the strict `.toon` document byte ceiling ([`simoder_formats::toon::TOON_MAX_FILE_BYTES`])
+    /// for a file declaration, not by a fixed list count.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same typed [`RegionDeclarationError`] as the deserialized declaration.
+    pub fn new(
+        region_id: impl Into<String>,
+        resources: Vec<String>,
+        cities: Vec<DeclaredCitySpec>,
+    ) -> Result<Self, RegionDeclarationError> {
+        let raw = RawRegionDeclaration {
+            id: region_id.into(),
+            resources,
+            city: cities
+                .into_iter()
+                .map(|spec| RawCityDeclaration {
+                    box_id: spec.box_id,
+                    environment: spec.environment,
+                    side_meters: spec.side_meters,
+                    eco_side: spec.eco_side,
+                    f0_side: spec.f0_side,
+                    physics_face: spec.physics_face,
+                    control_rt_side: spec.control_rt_side,
+                    rasters: if spec.rasters.is_empty() {
+                        None
+                    } else {
+                        Some(spec.rasters)
+                    },
+                    layer_variant: spec.layer_variant,
+                })
+                .collect(),
+        };
+        Self::try_from(raw)
+    }
+
     /// Declared region identifier.
     pub fn region_id(&self) -> &str {
         &self.region_id
@@ -149,6 +200,46 @@ impl DeclaredCity {
     pub const fn profile(&self) -> CityDimensionProfile {
         self.profile
     }
+
+    /// Data-raster table the profile's dimension policy expects.
+    pub const fn raster_resolutions(&self) -> RasterResolutions {
+        self.profile.raster_resolutions()
+    }
+
+    /// Declared `role → side px` pairs, in declaration order.
+    ///
+    /// Every entry was already checked against [`Self::raster_resolutions`], so this is the
+    /// author's accepted declaration and not a second size source.
+    pub fn declared_rasters(&self) -> &BTreeMap<String, u32> {
+        &self.declared_rasters
+    }
+}
+
+/// Programmatic city input for [`RegionDeclaration::new`].
+///
+/// Mirrors the raw declaration fields one-to-one; `eco_side`/`f0_side`/`physics_face`/
+/// `control_rt_side` are optional overrides (omitted = derived by [`derive_secondary_sides`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclaredCitySpec {
+    /// Region `box` identifier the city occupies.
+    pub box_id: String,
+    /// Host `environment` id that selects the city (must be non-zero and unique).
+    pub environment: u64,
+    /// City side length in metres.
+    pub side_meters: u32,
+    /// Optional explicit eco (secondary simulation) side.
+    pub eco_side: Option<u32>,
+    /// Optional explicit F0 height-field side.
+    pub f0_side: Option<u32>,
+    /// Optional explicit physics face side.
+    pub physics_face: Option<u32>,
+    /// Optional explicit control-RT side.
+    pub control_rt_side: Option<u32>,
+    /// Optional declared `role → side px` data-raster table.
+    pub rasters: BTreeMap<String, u32>,
+    /// Optional explicit per-city layer-density variant; `None` uses the side-based default
+    /// resolver ([`simoder_formats::region_profile::default_layer_variant_for_side`]).
+    pub layer_variant: Option<LayerVariant>,
 }
 
 /// Largest `physics_face` the derived profile may use (`2 048`).
@@ -187,9 +278,6 @@ pub fn derive_secondary_sides(side_meters: u32) -> (u32, u32, u32, u32) {
 fn scale(base: u32, factor: u32, max: u32) -> u32 {
     base.saturating_mul(factor).min(max)
 }
-
-/// Maximum number of `resources` entries a region declaration may list.
-pub const MAX_REGION_RESOURCES: usize = 64;
 
 /// Characters accepted in a declared asset path (no separators beyond `/`, no spaces).
 fn is_asset_path_character(character: char) -> bool {
@@ -269,6 +357,11 @@ struct RawCityDeclaration {
     physics_face: Option<u32>,
     #[serde(default)]
     control_rt_side: Option<u32>,
+    #[serde(default)]
+    rasters: Option<BTreeMap<String, u32>>,
+    /// Optional per-city layer-density variant; omitted means the side-based default resolver.
+    #[serde(default)]
+    layer_variant: Option<LayerVariant>,
 }
 
 impl TryFrom<RawRegionDeclaration> for RegionDeclaration {
@@ -288,7 +381,10 @@ impl TryFrom<RawRegionDeclaration> for RegionDeclaration {
             if entry.environment == 0 {
                 return Err(RegionDeclarationError::ReservedEnvironment { index });
             }
-            if cities.iter().any(|city| city.environment == entry.environment) {
+            if cities
+                .iter()
+                .any(|city| city.environment == entry.environment)
+            {
                 return Err(RegionDeclarationError::DuplicateEnvironment {
                     index,
                     environment: entry.environment,
@@ -302,15 +398,24 @@ impl TryFrom<RawRegionDeclaration> for RegionDeclaration {
                 entry.physics_face.unwrap_or(physics),
                 entry.control_rt_side.unwrap_or(control),
             )
+            .map(|profile| match entry.layer_variant {
+                Some(variant) => profile.with_layer_variant(variant),
+                None => profile,
+            })
             .map_err(|source| RegionDeclarationError::Profile { index, source })?;
+            let expected = profile.raster_resolutions();
+            let declared_rasters = entry.rasters.unwrap_or_default();
+            for (role, declared_side) in &declared_rasters {
+                expected
+                    .validate_role(role, *declared_side)
+                    .map_err(|source| RegionDeclarationError::DeclaredRaster { index, source })?;
+            }
             cities.push(DeclaredCity {
                 box_id: box_id.to_string(),
                 environment: entry.environment,
                 profile,
+                declared_rasters,
             });
-        }
-        if raw.resources.len() > MAX_REGION_RESOURCES {
-            return Err(RegionDeclarationError::TooManyResources);
         }
         let mut resources = Vec::with_capacity(raw.resources.len());
         for (index, raw_entry) in raw.resources.iter().enumerate() {
@@ -398,6 +503,41 @@ mod tests {
         );
     }
 
+    /// A city may choose a cheaper layer variant; the declaration is validated by the same typed
+    /// enum and reflected in the parsed profile.
+    #[test]
+    fn a_city_layer_variant_is_declared_validated_and_reflected() {
+        let defaulted: RegionDeclaration = serde_json::from_str(REGION).unwrap();
+        assert_eq!(
+            defaulted.cities()[0].profile().layer_variant(),
+            LayerVariant::Quality,
+            "an omitted layerVariant keeps the documented quality default"
+        );
+
+        for (name, variant) in [
+            ("balanced", LayerVariant::Balanced),
+            ("minimal", LayerVariant::Minimal),
+            ("quality", LayerVariant::Quality),
+        ] {
+            let text = format!(
+                r#"{{"id":"r","city":[{{"box":"b","environment":7,"sideMeters":8192,
+                    "layerVariant":"{name}"}}]}}"#
+            );
+            let region: RegionDeclaration = serde_json::from_str(&text).expect(name);
+            let profile = region.cities()[0].profile();
+            assert_eq!(profile.layer_variant(), variant, "{name}");
+            assert_eq!(profile.layer_resolutions().variant(), variant, "{name}");
+        }
+
+        let unknown = r#"{"id":"r","city":[{"box":"b","environment":7,"sideMeters":8192,
+            "layerVariant":"ultra"}]}"#;
+        let error = serde_json::from_str::<RegionDeclaration>(unknown).unwrap_err();
+        let text = error.to_string();
+        for needle in ["layerVariant", "ultra", "quality", "balanced", "minimal"] {
+            assert!(text.contains(needle), "{needle} missing from {text}");
+        }
+    }
+
     #[test]
     fn unbundable_dimensions_fail_at_parse_with_their_path() {
         let bad_side = r#"{"id":"r","city":[{"box":"b","environment":7,"sideMeters":3000}]}"#;
@@ -417,17 +557,38 @@ mod tests {
         let region: RegionDeclaration = serde_json::from_str(ok).unwrap();
         assert_eq!(
             region.resources(),
-            ["assets/terrain.package".to_string(), "assets/roads.bin".to_string()]
+            [
+                "assets/terrain.package".to_string(),
+                "assets/roads.bin".to_string()
+            ]
         );
 
         for (text, needle) in [
             (r#"{"id":"r","resources":[""]}"#, "must not be empty"),
-            (r#"{"id":"r","resources":["/etc/passwd"]}"#, "must be relative"),
-            (r#"{"id":"r","resources":["C:/game/x.package"]}"#, "must be relative"),
-            (r#"{"id":"r","resources":["assets\\x.package"]}"#, "must be relative"),
-            (r#"{"id":"r","resources":["../outside/x.bin"]}"#, "must not contain"),
-            (r#"{"id":"r","resources":["assets/x y.bin"]}"#, "disallowed character"),
-            (r#"{"id":"r","resources":["assets/x;rm.bin"]}"#, "disallowed character"),
+            (
+                r#"{"id":"r","resources":["/etc/passwd"]}"#,
+                "must be relative",
+            ),
+            (
+                r#"{"id":"r","resources":["C:/game/x.package"]}"#,
+                "must be relative",
+            ),
+            (
+                r#"{"id":"r","resources":["assets\\x.package"]}"#,
+                "must be relative",
+            ),
+            (
+                r#"{"id":"r","resources":["../outside/x.bin"]}"#,
+                "must not contain",
+            ),
+            (
+                r#"{"id":"r","resources":["assets/x y.bin"]}"#,
+                "disallowed character",
+            ),
+            (
+                r#"{"id":"r","resources":["assets/x;rm.bin"]}"#,
+                "disallowed character",
+            ),
         ] {
             let error = serde_json::from_str::<RegionDeclaration>(text).unwrap_err();
             assert!(error.to_string().contains(needle), "{text}: {error}");
@@ -443,7 +604,10 @@ mod tests {
         ] {
             let text = format!(r#"{{"id":"r","resources":["{entry}"]}}"#);
             let error = serde_json::from_str::<RegionDeclaration>(&text).unwrap_err();
-            assert!(error.to_string().contains("cannot be redistributed"), "{entry}: {error}");
+            assert!(
+                error.to_string().contains("cannot be redistributed"),
+                "{entry}: {error}"
+            );
         }
         // A mod-authored package next to a retail one is fine.
         let ok = r#"{"id":"r","resources":["assets/superflat.package"]}"#;
@@ -451,11 +615,25 @@ mod tests {
     }
 
     #[test]
-    fn the_resource_list_is_bounded() {
-        let entries: Vec<String> = (0..=MAX_REGION_RESOURCES).map(|i| format!("\"a/{i}.bin\"")).collect();
-        let text = format!(r#"{{"id":"r","resources":[{}]}}"#, entries.join(","));
-        let error = serde_json::from_str::<RegionDeclaration>(&text).unwrap_err();
-        assert!(error.to_string().contains("at most"), "{error}");
+    fn more_than_sixty_four_resources_and_cities_are_accepted() {
+        // LMT-16: no fixed 64-resource cap; the strict TOON document byte ceiling owns memory.
+        let entries: Vec<String> = (0..96).map(|i| format!("\"a/{i}.bin\"")).collect();
+        let cities: Vec<String> = (0..80)
+            .map(|i| {
+                format!(
+                    "{{\"box\":\"b{i}\",\"environment\":{},\"sideMeters\":4096}}",
+                    4096 + i
+                )
+            })
+            .collect();
+        let text = format!(
+            r#"{{"id":"r","resources":[{}],"city":[{}]}}"#,
+            entries.join(","),
+            cities.join(",")
+        );
+        let region: RegionDeclaration = serde_json::from_str(&text).expect("large lists parse");
+        assert_eq!(region.resources().len(), 96);
+        assert_eq!(region.cities().len(), 80);
     }
 
     #[test]
@@ -474,12 +652,16 @@ mod tests {
     #[test]
     fn the_32_km_derivation_stops_physics_face_at_the_measured_working_limit() {
         let (eco, f0, physics, control) = derive_secondary_sides(MAX_CUSTOM_CITY_SIDE_METERS);
-        assert_eq!(physics, 2048, "measured-working physics_face, not the linear 4096");
+        assert_eq!(
+            physics, 2048,
+            "measured-working physics_face, not the linear 4096"
+        );
         assert_eq!(physics, MAX_DERIVED_PHYSICS_FACE);
         assert_eq!(control, 4096, "control_rt_side keeps its field maximum");
         assert_eq!((eco, f0), (2048, 4096));
         assert!(
-            CityDimensionProfile::new(MAX_CUSTOM_CITY_SIDE_METERS, eco, f0, physics, control).is_ok()
+            CityDimensionProfile::new(MAX_CUSTOM_CITY_SIDE_METERS, eco, f0, physics, control)
+                .is_ok()
         );
     }
 
@@ -491,5 +673,54 @@ mod tests {
         assert_eq!(profile.side_meters(), 32_768);
         assert_eq!(profile.physics_face(), 2048, "no manual override needed");
         assert_eq!(profile.control_rt_side(), 4096);
+    }
+
+    /// A data-raster declaration is accepted only at the size the profile policy derives; the
+    /// expected value in this test comes from [`DeclaredCity::raster_resolutions`] itself, so no
+    /// per-side literal lives here.
+    #[test]
+    fn declared_data_rasters_are_validated_against_the_policy() {
+        let region: RegionDeclaration = serde_json::from_str(
+            r#"{"id":"r","city":[{"box":"b","environment":7,"sideMeters":8192}]}"#,
+        )
+        .unwrap();
+        let city = &region.cities()[0];
+        let expected = city.raster_resolutions();
+        let height = expected.side_px(simoder_formats::region_profile::RasterFamily::TerrainHeight);
+
+        let matching = format!(
+            r#"{{"id":"r","city":[{{"box":"b","environment":7,"sideMeters":8192,
+                "rasters":{{"terrain.height":{height},"deposits.oil":{oil}}}}}]}}"#,
+            oil = expected.side_px(simoder_formats::region_profile::RasterFamily::DepositsOil),
+        );
+        let parsed: RegionDeclaration = serde_json::from_str(&matching).expect("matching sizes");
+        assert_eq!(parsed.cities()[0].declared_rasters().len(), 2);
+
+        let mismatched = format!(
+            r#"{{"id":"r","city":[{{"box":"b","environment":7,"sideMeters":8192,
+                "rasters":{{"terrain.height":{wrong}}}}}]}}"#,
+            wrong = height + 1,
+        );
+        let error = serde_json::from_str::<RegionDeclaration>(&mismatched).unwrap_err();
+        let text = error.to_string();
+        for needle in [
+            "terrain.height",
+            "policy v1",
+            "side_meters=8192",
+            "requires",
+        ] {
+            assert!(text.contains(needle), "{needle} missing from {text}");
+        }
+
+        let unknown = r#"{"id":"r","city":[{"box":"b","environment":7,"sideMeters":8192,
+            "rasters":{"terrain.fog":1024}}]}"#;
+        let error = serde_json::from_str::<RegionDeclaration>(unknown).unwrap_err();
+        assert!(error.to_string().contains("terrain.fog"), "{error}");
+
+        // A side-only declaration still parses: `rasters` is optional and `deny_unknown_fields`
+        // stayed strict for everything else.
+        let side_only = r#"{"id":"r","city":[{"box":"b","environment":7,"sideMeters":8192}]}"#;
+        let parsed: RegionDeclaration = serde_json::from_str(side_only).unwrap();
+        assert!(parsed.cities()[0].declared_rasters().is_empty());
     }
 }

@@ -49,7 +49,7 @@ local ticks = 0
 return {
     onEnable = function(api)
         apiRef = api
-        api.game.setSkipIntro(true)
+        api.uiActions.set("intro.skip", true)
         api.keybinds.register({ id = "enable", title = "Enabled" })
     end,
     onTick = function(deltaSeconds)
@@ -60,7 +60,7 @@ return {
         })
     end,
     onDisable = function()
-        apiRef.game.setSkipIntro(false)
+        apiRef.uiActions.set("intro.skip", false)
     end,
 }
 "#;
@@ -76,7 +76,11 @@ fn a_script_only_mod_enables_once_ticks_and_disables() {
         .expect("onEnable should run for a mod with no UI patches");
 
     // Exactly one enable: the mod registered one keybind and requested the intro skip.
-    assert!(runtime.skip_intro_requested(), "onEnable(api) did not run");
+    assert_eq!(
+        runtime.ui_actions().get("intro.skip"),
+        Some(&true),
+        "onEnable(api) did not run"
+    );
     assert_eq!(runtime.keybinds_revision(), 1, "onEnable must run once");
 
     // Two host ticks deliver two `onTick` callbacks carrying the elapsed delta.
@@ -88,7 +92,7 @@ fn a_script_only_mod_enables_once_ticks_and_disables() {
     // Revoking the generation runs `onDisable()` while the frozen API is still bound.
     host.revoke_mod_in_base(id);
     assert!(
-        !runtime.skip_intro_requested(),
+        !runtime.ui_actions().contains_key("intro.skip"),
         "onDisable() did not run on revoke"
     );
 }
@@ -105,13 +109,27 @@ fn a_failing_enable_is_isolated_and_an_enabled_mod_still_ticks() {
     write_script_mod(healthy.path(), PROBE);
 
     let error = host
-        .run_sandboxed_mod_from_dir("test.broken", "test.broken", 1, broken.path(), "init", "onEnable")
+        .run_sandboxed_mod_from_dir(
+            "test.broken",
+            "test.broken",
+            1,
+            broken.path(),
+            "init",
+            "onEnable",
+        )
         .expect_err("a throwing onEnable must be reported, not swallowed");
     assert!(error.contains("boom"), "unexpected error: {error}");
 
-    host.run_sandboxed_mod_from_dir("test.healthy", "test.healthy", 2, healthy.path(), "init", "onEnable")
-        .expect("a failing mod must not prevent another mod from enabling");
-    assert!(runtime.skip_intro_requested());
+    host.run_sandboxed_mod_from_dir(
+        "test.healthy",
+        "test.healthy",
+        2,
+        healthy.path(),
+        "init",
+        "onEnable",
+    )
+    .expect("a failing mod must not prevent another mod from enabling");
+    assert_eq!(runtime.ui_actions().get("intro.skip"), Some(&true));
 
     host.tick_ui().expect("Base UI tick");
     assert_eq!(
@@ -132,10 +150,24 @@ fn a_failing_tick_is_isolated() {
     let healthy = tempfile::tempdir().unwrap();
     write_script_mod(healthy.path(), PROBE);
 
-    host.run_sandboxed_mod_from_dir("test.noisy", "test.noisy", 1, noisy.path(), "init", "onEnable")
-        .unwrap();
-    host.run_sandboxed_mod_from_dir("test.healthy", "test.healthy", 2, healthy.path(), "init", "onEnable")
-        .unwrap();
+    host.run_sandboxed_mod_from_dir(
+        "test.noisy",
+        "test.noisy",
+        1,
+        noisy.path(),
+        "init",
+        "onEnable",
+    )
+    .unwrap();
+    host.run_sandboxed_mod_from_dir(
+        "test.healthy",
+        "test.healthy",
+        2,
+        healthy.path(),
+        "init",
+        "onEnable",
+    )
+    .unwrap();
 
     host.tick_ui()
         .expect("a throwing onTick must not fail the host tick");

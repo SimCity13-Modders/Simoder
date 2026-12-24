@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `Pre` dispatch stub emission (`MiamiCenter/Simoder#48`).
+//! `Pre` dispatch stub emission.
 //!
 //! A `Pre` hook cannot be expressed as a Rust `extern "thiscall"` fn with a variable signature, so
 //! the installer emits a small machine-code stub at the seam entry instead. The stub saves the
@@ -48,8 +48,11 @@ pub fn emit_pre_stub(
         SeamAbi::ThiscallVoid { stack_args }
         | SeamAbi::ThiscallEax { stack_args }
         | SeamAbi::ThiscallEdxEax { stack_args }
-        | SeamAbi::ThiscallSt0 { stack_args } => stack_args,
-        SeamAbi::Unknown => return Err(StubError::UnverifiedAbi),
+        | SeamAbi::ThiscallSt0 { stack_args }
+        | SeamAbi::StdcallEax { stack_args } => stack_args,
+        SeamAbi::CdeclF64 | SeamAbi::CdeclVoid { .. } | SeamAbi::Unknown => {
+            return Err(StubError::UnverifiedAbi);
+        }
     };
 
     let mut out: Vec<u8> = Vec::with_capacity(40);
@@ -269,7 +272,8 @@ mod tests {
         assert!(
             decoded
                 .iter()
-                .any(|i| i.mnemonic() == Mnemonic::Xor && i.op1_register() == iced_x86::Register::EAX),
+                .any(|i| i.mnemonic() == Mnemonic::Xor
+                    && i.op1_register() == iced_x86::Register::EAX),
             "xor eax,eax sets the refused result"
         );
         let ret = decoded
@@ -328,8 +332,16 @@ mod tests {
             .filter(|i| i.mnemonic() == Mnemonic::Call)
             .collect();
         assert_eq!(calls.len(), 2, "trampoline then dispatcher");
-        assert_eq!(near_target(calls[0]), 0x3000_0100, "first call runs the stock body");
-        assert_eq!(near_target(calls[1]), 0x2000_0000, "second call runs the Post handler");
+        assert_eq!(
+            near_target(calls[0]),
+            0x3000_0100,
+            "first call runs the stock body"
+        );
+        assert_eq!(
+            near_target(calls[1]),
+            0x2000_0000,
+            "second call runs the Post handler"
+        );
         // The replacement is written into the saved-EAX slot and returned with `ret` (no args).
         assert!(
             stub.windows(4).any(|w| w == [0x89, 0x44, 0x24, 0x1C]),
@@ -339,7 +351,11 @@ mod tests {
             .iter()
             .find(|i| i.mnemonic() == Mnemonic::Ret)
             .expect("ret");
-        assert_eq!(ret.immediate16(), 0, "the stock body already popped the arguments");
+        assert_eq!(
+            ret.immediate16(),
+            0,
+            "the stock body already popped the arguments"
+        );
     }
 
     #[test]
@@ -415,6 +431,10 @@ mod tests {
             .collect();
         assert_eq!(jmps.len(), 2);
         assert_eq!(jmps[0].near_branch_target(), 0x3000_0200, "relocated body");
-        assert_eq!(jmps[1].near_branch_target(), 0x3000_0300, "stock trampoline");
+        assert_eq!(
+            jmps[1].near_branch_target(),
+            0x3000_0300,
+            "stock trampoline"
+        );
     }
 }

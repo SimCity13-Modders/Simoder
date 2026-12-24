@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use simoder_core::fnv1_name_hash;
-use simoder_formats::LocaleItem;
+use simoder_formats::{LocaleItem, PropScope, PropValue, Value};
 use simoder_scripting::config::{
     MAX_AGGREGATE_SCRIPT_MEMORY_BYTES, MAX_DELAYED_CALLS_PER_TURN, MAX_PROP_OVERRIDES_PER_SCRIPT,
     VANILLA_LOCALE_TABLE_IDS,
@@ -33,7 +33,8 @@ fn patch_reducer_merges_clears_and_enforces_256_override_cap() {
     let initial = vec![ScriptOverrideEntry {
         target,
         property_id: 1,
-        value: 10.0,
+        value: PropValue::Scalar(Value::Float(10.0)),
+        scope: PropScope::Definition,
         source: "Prior".into(),
         symbol_origin: None,
     }];
@@ -41,14 +42,14 @@ fn patch_reducer_merges_clears_and_enforces_256_override_cap() {
         ScriptPatchCommand {
             target,
             property_id: 1,
-            action: PropCommandAction::ClearFloat,
+            action: PropCommandAction::clear_definition(),
             symbol_origin: None,
             default_source: "Luau host API",
         },
         ScriptPatchCommand {
             target,
             property_id: 2,
-            action: PropCommandAction::SetFloat(42.5),
+            action: PropCommandAction::set_float(42.5),
             symbol_origin: None,
             default_source: "JS host API",
         },
@@ -56,14 +57,14 @@ fn patch_reducer_merges_clears_and_enforces_256_override_cap() {
     let reduced = reduce_script_patches(&initial, &commands).unwrap();
     assert_eq!(reduced.len(), 1);
     assert_eq!(reduced[0].property_id, 2);
-    assert_eq!(reduced[0].value, 42.5);
+    assert_eq!(reduced[0].value, PropValue::Scalar(Value::Float(42.5)));
     assert_eq!(reduced[0].source, "JS host API");
 
     let overflow_cmds: Vec<ScriptPatchCommand> = (0..=MAX_PROP_OVERRIDES_PER_SCRIPT)
         .map(|i| ScriptPatchCommand {
             target,
             property_id: i as u32 + 10,
-            action: PropCommandAction::SetFloat(1.0),
+            action: PropCommandAction::set_float(1.0),
             symbol_origin: None,
             default_source: "Luau host API",
         })
@@ -82,35 +83,52 @@ fn patch_reducer_merges_clears_and_enforces_256_override_cap() {
 #[test]
 fn replaces_live_javascript_only_after_successful_initialization() {
     let scheduler = ScriptScheduler::new(FaultPolicy::Regular);
-    let stage = |code| scheduler.stage_script(
-        &js_def("author.reload-js", code, vec![]),
-        PropHostAccess::Detached,
-    );
-    let original = stage(r#"module.exports = {
+    let stage = |code| {
+        scheduler.stage_script(
+            &js_def("author.reload-js", code, vec![]),
+            PropHostAccess::Detached,
+        )
+    };
+    let original = stage(
+        r#"module.exports = {
         onTick() { simoder.log("original"); }
-    };"#).unwrap();
+    };"#,
+    )
+    .unwrap();
     scheduler.commit_staged(&original).unwrap();
 
-    let failed = stage(r#"module.exports = {
+    let failed = stage(
+        r#"module.exports = {
         onEnable() { throw new Error("broken edit"); }
-    };"#);
+    };"#,
+    );
     assert!(failed.unwrap_err().to_string().contains("broken edit"));
     let mut sink = RecordingTickSink::new();
     assert_eq!(
-        scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink).ticked_mods,
+        scheduler
+            .tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink)
+            .ticked_mods,
         std::slice::from_ref(&original)
     );
 
-    let replacement = stage(r#"module.exports = {
+    let replacement = stage(
+        r#"module.exports = {
         onTick() { simoder.log("replacement"); }
-    };"#).unwrap();
+    };"#,
+    )
+    .unwrap();
     let commit = scheduler.commit_staged(&replacement).unwrap();
     assert_eq!(commit.retired_generation, Some(original));
     assert_eq!(
-        scheduler.tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink).ticked_mods,
+        scheduler
+            .tick_cycle(Instant::now(), SimulationClockSample::NoCity, &mut sink)
+            .ticked_mods,
         std::slice::from_ref(&replacement)
     );
-    assert_eq!(scheduler.remove_mod(&replacement.mod_id).unwrap().identity, replacement);
+    assert_eq!(
+        scheduler.remove_mod(&replacement.mod_id).unwrap().identity,
+        replacement
+    );
 }
 
 /// Exercise both script engines and isolate failures in the scheduler.
@@ -157,10 +175,10 @@ fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() 
     js_bad.limits.budget_ms = 10;
 
     let luau_id = scheduler
-        .stage_script(&luau_ok, PropHostAccess::Attached(host.clone()))
+        .stage_script(&luau_ok, PropHostAccess::attached(host.clone()))
         .unwrap();
     let js_id = scheduler
-        .stage_script(&js_bad, PropHostAccess::Attached(host.clone()))
+        .stage_script(&js_bad, PropHostAccess::attached(host.clone()))
         .unwrap();
 
     let staged_discard = luau_def(
@@ -177,11 +195,13 @@ fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() 
     assert_eq!(luau_commit.startup_logs, vec!["luau-start"]);
     // Reject buffered startup commands without losing the live generation.
     let replacement = scheduler
-        .stage_script(&luau_ok, PropHostAccess::Attached(host.clone()))
+        .stage_script(&luau_ok, PropHostAccess::attached(host.clone()))
         .unwrap();
     assert!(matches!(
         scheduler.commit_staged_checked(&replacement, |_| {
-            Err(ScriptError::PermissionDenied("startup command rejected".into()))
+            Err(ScriptError::PermissionDenied(
+                "startup command rejected".into(),
+            ))
         }),
         Err(ScriptError::PermissionDenied(_))
     ));
@@ -206,10 +226,14 @@ fn scheduler_runs_mixed_luau_and_js_vms_with_fault_isolation_and_128_mib_pool() 
 
     let mut big_def = luau_def("author.big-a", "return {}", vec![]);
     big_def.limits.memory_bytes = 64 * 1024 * 1024;
-    let big_id = scheduler.stage_script(&big_def, PropHostAccess::Detached).unwrap();
+    let big_id = scheduler
+        .stage_script(&big_def, PropHostAccess::Detached)
+        .unwrap();
     let mut too_big = js_def("author.big-b", "module.exports = {}", vec![]);
     too_big.limits.memory_bytes = 64 * 1024 * 1024;
-    let pool_err = scheduler.stage_script(&too_big, PropHostAccess::Detached).unwrap_err();
+    let pool_err = scheduler
+        .stage_script(&too_big, PropHostAccess::Detached)
+        .unwrap_err();
     assert!(
         matches!(pool_err, ScriptError::MemoryLimitExceeded(_)),
         "expected aggregate >128 MiB rejection, got {pool_err:?}"
@@ -304,7 +328,13 @@ fn events_bus_enforces_namespaces_impersonation_ordering_fault_policy_and_retire
 
     bus.retire_generation(&sub_a);
     let outcome2 = bus
-        .emit(&emitter, &key, &HookValue::nil(), &load_order, FaultPolicy::Dev)
+        .emit(
+            &emitter,
+            &key,
+            &HookValue::nil(),
+            &load_order,
+            FaultPolicy::Dev,
+        )
         .unwrap();
     assert_eq!(outcome2.delivered, 1);
 
@@ -337,13 +367,25 @@ fn events_bus_enforces_namespaces_impersonation_ordering_fault_policy_and_retire
     )
     .unwrap();
     let void_regular = bus
-        .emit(&emitter, &void_key, &HookValue::nil(), &load_order, FaultPolicy::Regular)
+        .emit(
+            &emitter,
+            &void_key,
+            &HookValue::nil(),
+            &load_order,
+            FaultPolicy::Regular,
+        )
         .unwrap();
     assert_eq!(void_regular.delivered, 2);
     assert_eq!(void_regular.diagnostics.len(), 1);
     assert!(*second_called.lock().unwrap());
     let void_dev = bus
-        .emit(&emitter, &void_key, &HookValue::nil(), &load_order, FaultPolicy::Dev)
+        .emit(
+            &emitter,
+            &void_key,
+            &HookValue::nil(),
+            &load_order,
+            FaultPolicy::Dev,
+        )
         .unwrap_err();
     assert!(matches!(void_dev, ScriptError::EventError(_)));
 }
@@ -378,7 +420,9 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
     queue
         .schedule(
             t0,
-            SimulationClockSample::Running { sim_elapsed_ms: 100 },
+            SimulationClockSample::Running {
+                sim_elapsed_ms: 100,
+            },
             DelayedCallScheduleRequest {
                 owner: mod_a.clone(),
                 call_id: "sim-call".into(),
@@ -392,7 +436,9 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
     queue
         .schedule(
             t0,
-            SimulationClockSample::Running { sim_elapsed_ms: 100 },
+            SimulationClockSample::Running {
+                sim_elapsed_ms: 100,
+            },
             DelayedCallScheduleRequest {
                 owner: mod_a.clone(),
                 call_id: "sim-call".into(),
@@ -408,14 +454,18 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
         queue
             .poll_due(
                 t0 + Duration::from_secs(10),
-                SimulationClockSample::Paused { sim_elapsed_ms: 100 },
+                SimulationClockSample::Paused {
+                    sim_elapsed_ms: 100
+                },
                 &active
             )
             .is_empty()
     );
     let due = queue.poll_due(
         t0 + Duration::from_secs(10),
-        SimulationClockSample::Running { sim_elapsed_ms: 300 },
+        SimulationClockSample::Running {
+            sim_elapsed_ms: 300,
+        },
         &active,
     );
     assert_eq!(due.len(), 1);
@@ -427,7 +477,11 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
                 t0,
                 SimulationClockSample::NoCity,
                 DelayedCallScheduleRequest {
-                    owner: if i % 2 == 0 { mod_a.clone() } else { mod_b.clone() },
+                    owner: if i % 2 == 0 {
+                        mod_a.clone()
+                    } else {
+                        mod_b.clone()
+                    },
                     call_id: format!("burst-{i}"),
                     delay_seconds: 0.01,
                     clock: DelayClock::Real,
@@ -453,7 +507,9 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
     queue
         .schedule(
             t0,
-            SimulationClockSample::Running { sim_elapsed_ms: 300 },
+            SimulationClockSample::Running {
+                sim_elapsed_ms: 300,
+            },
             DelayedCallScheduleRequest {
                 owner: mod_b.clone(),
                 call_id: "city-only".into(),
@@ -471,7 +527,9 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
     queue
         .schedule(
             t0,
-            SimulationClockSample::Running { sim_elapsed_ms: 100 },
+            SimulationClockSample::Running {
+                sim_elapsed_ms: 100,
+            },
             DelayedCallScheduleRequest {
                 owner: mod_a.clone(),
                 call_id: "early".into(),
@@ -485,7 +543,9 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
     queue
         .schedule(
             t0,
-            SimulationClockSample::Running { sim_elapsed_ms: 400 },
+            SimulationClockSample::Running {
+                sim_elapsed_ms: 400,
+            },
             DelayedCallScheduleRequest {
                 owner: mod_a,
                 call_id: "late".into(),
@@ -498,7 +558,9 @@ fn delayed_calls_support_real_and_simulation_pause_fairness_and_retirement() {
         .unwrap();
     let due_adv = queue.poll_due(
         t0,
-        SimulationClockSample::Running { sim_elapsed_ms: 600 },
+        SimulationClockSample::Running {
+            sim_elapsed_ms: 600,
+        },
         &active,
     );
     assert_eq!(due_adv.len(), 1);
@@ -689,4 +751,27 @@ fn localization_validates_tags_atomic_reload_and_0x0a98eaf0_export() {
     assert!(!VANILLA_LOCALE_TABLE_IDS.contains(&exported.table_id));
     let decoded = decode_mod_locale_resource(&exported.payload).unwrap();
     assert_eq!(decoded, items);
+}
+
+/// The pinned git `sc-properties` rev accepts raw TAB bytes inside JSON string values;
+/// the published 0.12.0 crate rejected them. Keep the shipped
+/// localization decoder on the permissive behaviour so the workspace unification cannot
+/// silently regress raw-TAB locale payloads.
+#[test]
+fn locale_resource_decode_accepts_raw_tab_inside_json_strings() {
+    let mut payload = vec![0, 0, 0];
+    payload.extend_from_slice(b"{\"0x00000001\":\"A\tB\"}");
+    assert!(
+        payload.contains(&b'\t'),
+        "fixture must carry a raw TAB byte"
+    );
+    let decoded = decode_mod_locale_resource(&payload).unwrap();
+    assert_eq!(
+        decoded,
+        vec![LocaleItem {
+            key: "0x00000001".into(),
+            id: Some(1),
+            text: "A\tB".into(),
+        }]
+    );
 }

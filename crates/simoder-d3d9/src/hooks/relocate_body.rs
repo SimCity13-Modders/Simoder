@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Method-body relocation with `iced-x86` (`MiamiCenter/Simoder#48`, audit R-05 escalation).
+//! Method-body relocation with `iced-x86`.
 //!
 //! The prologue decoder in [`crate::hooks::x86_length`] deliberately stops at prologues. Moving a
 //! whole method body (`Override`) needs an audited disassembler, so this module decodes with

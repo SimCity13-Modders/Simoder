@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Persistent slot allocation for declared regions (`MiamiCenter/Simoder#50` item 3,
-//! `MiamiCenter/Simoder#75`).
+//! Persistent slot allocation for declared regions.
 //!
 //! A slot names a position in the game's region list, and the installed game already owns the
 //! positions its own regions occupy. Two disjoint retail ranges are held out of reach:
@@ -68,7 +67,7 @@ pub const VANILLA_REGION_SLOT_COUNT: u32 = 15;
 ///
 /// This is the range a `preferredSlot` most often hits by mistake: `preferredSlot: 9` names a
 /// retail region's list position, not a free one. Honouring it would put the mod's region where an
-/// installed retail region already is, which is exactly what `MiamiCenter/Simoder#75` reported.
+/// installed retail region already is.
 pub const fn is_vanilla_region_slot(slot: u32) -> bool {
     slot < VANILLA_REGION_SLOT_COUNT
 }
@@ -132,7 +131,10 @@ impl std::fmt::Display for Reassignment {
                 write!(formatter, "slot {preferred} is a retail city slot")
             }
             Self::SlotTaken { preferred } => {
-                write!(formatter, "slot {preferred} is already held by another region")
+                write!(
+                    formatter,
+                    "slot {preferred} is already held by another region"
+                )
             }
             Self::ReservedVanillaRegionSlot { preferred } => {
                 write!(

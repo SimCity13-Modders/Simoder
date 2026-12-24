@@ -151,6 +151,109 @@
             return null;
         };
 
+        /** @summary Read launcher preload progress from observed launcher fields only.
+         * @return Object or null when `game.cLauncher3D` is absent.
+         */
+        var readLauncherPreload = function () {
+            var launcher = game.cLauncher3D;
+            if (!launcher) {
+                return null;
+            }
+            var preloadDone = launcher.mPreloadDone === true;
+            var preloadFinished = typeof launcher.mIsPreloadFinished === "boolean" ? launcher.mIsPreloadFinished : null;
+            var completed = null;
+            var total = null;
+            var stage = null;
+            var loader = launcher.mLoader;
+            if (loader && typeof loader.mPreloadId === "number" && loader.mPreloadId > 0) {
+                var entries = loader.mPreloadEntries;
+                var pending = loader.mToPreload;
+                if (
+                    Object.prototype.toString.call(entries) === "[object Array]" &&
+                    Object.prototype.toString.call(pending) === "[object Array]" &&
+                    entries.length === pending.length &&
+                    entries.length >= 1 &&
+                    entries.length <= 64
+                ) {
+                    var count = 0;
+                    var valid = true;
+                    for (var i = 0; i < entries.length; i++) {
+                        var entry = entries[i];
+                        var slot = pending[i];
+                        if (entry === null || typeof entry !== "object") {
+                            valid = false;
+                            break;
+                        }
+                        if (slot === null) {
+                            count++;
+                        } else if (slot !== entry) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (valid) {
+                        completed = count;
+                        total = entries.length;
+                        stage = "launcher-data";
+                    }
+                }
+            }
+            if (stage === null) {
+                var panels = launcher.mPanels;
+                var timers = launcher.mPreloadTimers;
+                if (panels && timers && timers.preload !== null && timers.preload !== undefined) {
+                    var names = [panels.MY_GAMES_PANEL, panels.PROFILE_PANEL, panels.SIMCITYWORLD_MENU];
+                    var panelCount = 0;
+                    for (var p = 0; p < names.length; p++) {
+                        if (names[p] && names[p].controller) {
+                            panelCount++;
+                        }
+                    }
+                    if (panelCount < 3) {
+                        completed = panelCount;
+                        total = 3;
+                        stage = "launcher-panels";
+                    }
+                }
+            }
+            var out = {
+                preloadDone: preloadDone,
+                preloadFinished: preloadFinished,
+                completed: completed,
+                total: total
+            };
+            if (stage !== null) {
+                out.stage = stage;
+            }
+            return out;
+        };
+
+        /** @summary Read network state strictly from observed game fields, never inferred from sockets.
+         * @return Object or null when neither `gNetworkStateManager` nor `gUpdater` is present.
+         */
+        var readNetworkState = function () {
+            var net = game.gNetworkStateManager || null;
+            var upd = game.gUpdater || null;
+            if (!net && !upd) {
+                return null;
+            }
+            var connected = null;
+            if (net && typeof net.IsConnected === "function") {
+                try {
+                    connected = !!net.IsConnected();
+                } catch (_e) {
+                    connected = null;
+                }
+            }
+            return {
+                networkOnline: net && typeof net.mIsNetworkOnline === "boolean" ? net.mIsNetworkOnline : null,
+                serverOnline: net && typeof net.mIsServerOnline === "boolean" ? net.mIsServerOnline : null,
+                connected: connected,
+                hasInternetConnection: upd && typeof upd.mHasInternetConnection === "boolean" ? upd.mHasInternetConnection : null,
+                servicesOnline: upd && typeof upd.mNetworkServicesOnline === "boolean" ? upd.mNetworkServicesOnline : null
+            };
+        };
+
         /** @summary Read current readiness and authoritative loaded-city identities independently. */
         var observe = function () {
             if (game.gUpdater && typeof client.RequestUpdaterData === "function") {
@@ -165,20 +268,45 @@
                         game.gUpdater.mBlockUpdate ||
                         game.gUpdater.mBetaBlocked ||
                         game.gUpdater.mWaitForConfiguration
-                    )
+                    ),
+                    network: readNetworkState()
                 };
             }
             if (game.gCurtainUIHandler && game.gCurtainUIHandler.mMoviePlaying === true) {
-                return { phase: "intro", loadingFinalized: false, introPlaying: true, offlineMode: offlineMode(), nativeMode: null };
+                return {
+                    phase: "intro",
+                    loadingFinalized: false,
+                    introPlaying: true,
+                    offlineMode: offlineMode(),
+                    nativeMode: null,
+                    network: readNetworkState()
+                };
             }
             var finalized = data("isLoadingFinalized");
             if (!finalized) {
-                var preloaded = game.cLauncher3D && game.cLauncher3D.mPreloadDone === true;
+                var preloaded = !!(game.cLauncher3D && game.cLauncher3D.mPreloadDone === true);
+                var loadingScreenVisible = !!(game.gLoadingScreenUIHandler && game.gLoadingScreenUIHandler.mRunning === true);
+                var rawBoxId = tryData("activeBoxId");
+                var activeBoxId = rawBoxId !== null && rawBoxId !== undefined ? String(rawBoxId) : null;
+                var phase;
+                if (game.cLauncher3D && !preloaded) {
+                    phase = "frontend_loading";
+                } else if (loadingScreenVisible) {
+                    phase = "loading";
+                } else if (preloaded) {
+                    phase = "main_menu";
+                } else {
+                    phase = "frontend_loading";
+                }
                 return {
-                    phase: preloaded ? "main_menu" : "loading",
+                    phase: phase,
                     loadingFinalized: false,
                     offlineMode: offlineMode(),
-                    nativeMode: preloaded ? nativeMode() : null
+                    nativeMode: preloaded ? nativeMode() : null,
+                    loadingScreenVisible: loadingScreenVisible,
+                    activeBoxId: activeBoxId,
+                    launcherPreload: readLauncherPreload(),
+                    network: readNetworkState()
                 };
             }
             var cityId = String(data("activeBoxId"));
@@ -189,7 +317,8 @@
                 nativeMode: nativeMode(),
                 cityId: cityId,
                 cityUid: String(data("ActiveCityUID")),
-                regionId: String(data("RegionID"))
+                regionId: String(data("RegionID")),
+                network: readNetworkState()
             };
         };
 
@@ -210,12 +339,47 @@
             }
         };
 
+        /** @summary Read native region details, naming the mod-declared-region boundary when absent.
+         *
+         * The game resolves `GetRegionDetails` through its own session catalog. A region that a mod
+         * declares exists only in Simoder's region engine, so the game has no record for it and the
+         * query returns no result. Report that boundary instead of the generic "no result" text.
+         */
+        var regionDetails = function (regionId) {
+            try {
+                return data("GetRegionDetails/" + regionId);
+            } catch (error) {
+                throw new Error(
+                    "The region is not in the game's native region catalog (GetRegionDetails/" +
+                        regionId +
+                        " returned no result). A mod-declared region is registered in Simoder's " +
+                        "region engine but not in the game's session catalog, so the game cannot " +
+                        "load or address it. Configure the automation Sandbox with a game-created " +
+                        "Sandbox region."
+                );
+            }
+        };
+
+        /** @summary Validate a user-supplied region or city name as safe ASCII for native query paths. */
+        var safeGameName = function (raw) {
+            if (typeof raw !== "string") {
+                throw new Error("Region and city names must be 1..=64 safe ASCII characters.");
+            }
+            var trimmed = raw.replace(/^\s+|\s+$/g, "");
+            if (trimmed.length < 1 || trimmed.length > 64 ||
+                !/^[A-Za-z0-9 _.-]{1,64}$/.test(trimmed) ||
+                !/[A-Za-z0-9]/.test(trimmed)) {
+                throw new Error("Region and city names must be 1..=64 safe ASCII characters.");
+            }
+            return trimmed;
+        };
+
         /** @summary Validate the configured region, claimed box and UID against native region data. */
         var verifySandboxCity = function (target) {
             var regionId = id(target.regionId);
             var cityId = id(target.cityId);
             var cityUid = id(target.cityUid);
-            var region = data("GetRegionDetails/" + regionId);
+            var region = regionDetails(regionId);
             if (String(region.id) !== regionId ||
                 (region.sandbox !== true && region.sandbox !== "true") ||
                 Object.prototype.toString.call(region.boxes) !== "[object Array]") {
@@ -231,14 +395,59 @@
             return { regionId: regionId, cityId: cityId, cityUid: cityUid };
         };
 
+        /** @summary Describe a city identity for scope-error diagnostics. */
+        var describeCity = function (regionId, cityId, cityUid) {
+            return "regionId=" + String(regionId) + ", cityId=" + String(cityId) + ", cityUid=" + String(cityUid);
+        };
+
         /** @summary Confirm the active simulated city is the locally configured SinglePlayer Sandbox. */
         var requireActiveSandbox = function (target) {
             var world = requireActiveCity();
             if (world.nativeMode !== "singlePlayer" || (world.offlineMode !== true && world.offlineMode !== null) ||
                 world.regionId !== id(target.regionId) || world.cityId !== id(target.cityId) ||
                 world.cityUid !== id(target.cityUid)) {
-                throw new Error("The active SinglePlayer city is outside the configured Sandbox.");
+                throw new Error(
+                    "The active SinglePlayer city is outside the configured Sandbox (active " +
+                        describeCity(world.regionId, world.cityId, world.cityUid) + "; configured " +
+                        describeCity(id(target.regionId), id(target.cityId), id(target.cityUid)) +
+                        "). A sandboxClass-only automation scope admits any claimed Sandbox city; " +
+                        "explicit regionId/cityId/cityUid identifiers narrow it to one exact city."
+                );
             }
+        };
+
+        /** @summary Confirm the active city is the exact city the host admitted under consent.
+         *
+         * A consent-allowed out-of-scope load is outside the configured Sandbox, so `save-city`
+         * and the exit operations cannot use `requireActiveSandbox`/`verifySandboxCity` for it.
+         * The host supplies `consentedTarget` only after its consent store matched the active
+         * `(region, cityUid)` to the admitted load; a city the host never admitted has no such
+         * field and keeps the configured-Sandbox rejection.
+         */
+        var requireConsentedTarget = function (target) {
+            var world = requireActiveCity();
+            if (world.nativeMode !== "singlePlayer" || (world.offlineMode !== true && world.offlineMode !== null) ||
+                world.regionId !== id(target.regionId) || world.cityId !== id(target.cityId) ||
+                world.cityUid !== id(target.cityUid)) {
+                throw new Error(
+                    "The active SinglePlayer city is outside the consented Sandbox target (active " +
+                        describeCity(world.regionId, world.cityId, world.cityUid) + "; consented " +
+                        describeCity(id(target.regionId), id(target.cityId), id(target.cityUid)) + ")."
+                );
+            }
+            return { regionId: id(target.regionId), cityId: id(target.cityId), cityUid: id(target.cityUid) };
+        };
+
+        /** @summary Resolve the finalized active city's identity for a sandbox-class operation.
+         *
+         * A sandbox-class scope names no fixed city, so the host marks those packets with
+         * `sandboxClass: true`. The active identity is then validated through the same
+         * `requireActiveSandbox`/`verifySandboxCity` checks as a configured target, which require a
+         * claimed SinglePlayer Sandbox city.
+         */
+        var classTarget = function () {
+            var world = requireActiveCity();
+            return { regionId: world.regionId, cityId: world.cityId, cityUid: world.cityUid };
         };
 
         /** @summary Resolve the engine's box-only load command against the complete playing catalog. */
@@ -347,14 +556,24 @@
             result = { queued: true };
             break;
 
-        case "skip-intro":
-            var curtain = game.gCurtainUIHandler;
-            if (!curtain || curtain.mMoviePlaying !== true || typeof curtain.StopIntroMovie !== "function") {
-                throw new Error("An active, skippable intro was not observed.");
+        case "ui-action":
+            // Generic request transport: the host sends an opaque action id and Base owns every
+            // semantic and game mutation. The router only invokes the Base page hook and reports
+            // the observed state; it never interprets or performs intro-skip behavior itself.
+            if (typeof packet.action !== "string" || packet.action.length === 0) {
+                throw new Error("ui-action requires a non-empty action identifier.");
+            }
+            var baseUiAction = window.__simoderBaseUiAction;
+            if (typeof baseUiAction !== "function") {
+                throw new Error("Simoder-Base UI action handler is not available.");
             }
             dispatched = true;
-            curtain.StopIntroMovie();
-            result = { introPlaying: curtain.mMoviePlaying === true };
+            var applied = baseUiAction(packet.action, packet.enabled !== false) === true;
+            result = {
+                applied: applied,
+                action: packet.action,
+                introPlaying: !!(game.gCurtainUIHandler && game.gCurtainUIHandler.mMoviePlaying === true)
+            };
             break;
 
         case "load-city":
@@ -366,16 +585,51 @@
             verifyUniqueLoadTarget(target.regionId, target.cityId, target.cityUid);
             requireSinglePlayerMenu();
             dispatched = true;
-            client.PostGameCommand("loadGame/" + target.cityId);
+            // Mirror the UI Play flow (`cMyGamesController.PlayClaimedBox`): enter the native LOADING
+            // scene first, wait the UI's `kLoadPause` (500 ms), then post `loadGame`. That transition
+            // is what starts the game's load camera fly-in and restores the save's UI state; a bare
+            // `loadGame` command (the previous path) skips it and leaves the far default camera.
+            var launcher = window.simcity && window.simcity.cLauncher3D;
+            var scruiReady = window.scrui &&
+                typeof window.scrui.PostGameCommand === "function" &&
+                typeof window.scrui.BuildCommand === "function";
+            var loadingScene = false;
+            if (launcher && scruiReady) {
+                try {
+                    if (typeof launcher.ShowLoadingScreen === "function") {
+                        launcher.ShowLoadingScreen();
+                        loadingScene = true;
+                    } else if (typeof launcher.GotoSceneState === "function" &&
+                        launcher.mSceneStates && launcher.mSceneStates.LOADING) {
+                        launcher.GotoSceneState(launcher.mSceneStates.LOADING);
+                        loadingScene = true;
+                    }
+                } catch (_e) {
+                    loadingScene = false;
+                }
+            }
+            if (loadingScene) {
+                setTimeout(function () {
+                    window.scrui.PostGameCommand(window.scrui.BuildCommand(["loadGame", target.cityId]));
+                }, 500);
+            } else {
+                client.PostGameCommand("loadGame/" + target.cityId);
+            }
             target.queued = true;
             result = target;
             break;
 
         case "save-city":
         case "save-before-exit":
-            requireActiveSandbox(packet.target);
-            var saving = verifySandboxCity(packet.target);
-            requireActiveSandbox(saving);
+            var saving;
+            if (packet.consentedTarget) {
+                saving = requireConsentedTarget(packet.consentedTarget);
+            } else {
+                var saveTarget = packet.sandboxClass === true ? classTarget() : packet.target;
+                requireActiveSandbox(saveTarget);
+                saving = verifySandboxCity(saveTarget);
+                requireActiveSandbox(saving);
+            }
             dispatched = true;
             // Both retail save-and-quit paths set the native save-and-exit flag.
             if (data(packet.op === "save-before-exit" ? "SaveLocalGame/true" : "SaveLocalGame").result !== true) {
@@ -387,7 +641,16 @@
 
         case "return-to-menu":
         case "close-game":
-            requireActiveSandbox(packet.target);
+            if (packet.consentedTarget) {
+                requireConsentedTarget(packet.consentedTarget);
+            } else {
+                var exitTarget = packet.sandboxClass === true ? classTarget() : packet.target;
+                requireActiveSandbox(exitTarget);
+                if (packet.sandboxClass === true) {
+                    // A class scope authorizes only Sandbox cities, so confirm the active city is one.
+                    verifySandboxCity(exitTarget);
+                }
+            }
             var ui = game.gGlobalUIHandler;
             var exitMethod = packet.op === "close-game" ? "QuitApp" : "QuitToMainMenu";
             if (!ui || typeof ui[exitMethod] !== "function") {
@@ -399,8 +662,9 @@
             break;
 
         case "select-tool":
-            requireActiveSandbox(packet.target);
-            var toolTarget = verifySandboxCity(packet.target);
+            var selectTarget = packet.sandboxClass === true ? classTarget() : packet.target;
+            requireActiveSandbox(selectTarget);
+            var toolTarget = verifySandboxCity(selectTarget);
             var chosenTool = packet.deselect ? null : id(packet.toolId);
             if (packet.roadDrawType !== null &&
                 (chosenTool === null || [0, 1, 2, 3, 4].indexOf(packet.roadDrawType) < 0)) {
@@ -436,8 +700,9 @@
             break;
 
         case "move-camera":
-            requireActiveSandbox(packet.target);
-            var cameraTarget = verifySandboxCity(packet.target);
+            var moveTarget = packet.sandboxClass === true ? classTarget() : packet.target;
+            requireActiveSandbox(moveTarget);
+            var cameraTarget = verifySandboxCity(moveTarget);
             var position = [packet.x, packet.y, packet.z];
             var rotation = packet.rotate;
             if (position.some(function (value) { return typeof value !== "number" || !isFinite(value); }) ||
@@ -465,7 +730,7 @@
             if (world.regionId !== id(packet.regionId) || world.cityId !== id(packet.cityId)) {
                 throw new Error("The requested Sandbox city is not the finalized active city.");
             }
-            var region = data("GetRegionDetails/" + id(packet.regionId));
+            var region = regionDetails(id(packet.regionId));
             if (region.sandbox !== true && region.sandbox !== "true") {
                 throw new Error("World inspection requires Sandbox.");
             }
@@ -507,6 +772,35 @@
             }
             break;
 
+        case "zone-lots":
+            var zoneCity = requireActiveCity();
+            /** @summary Report a zoning tool's lot count, or null when the tool is not observable. */
+            var zoneLots = function (toolName) {
+                var observed = tryData("tools/" + String(fnv1Lower(toolName)) + "/toolZoneLots");
+                return observed === undefined ? null : observed;
+            };
+            result = {
+                regionId: zoneCity.regionId,
+                cityId: zoneCity.cityId,
+                cityUid: zoneCity.cityUid,
+                residential: zoneLots("LotZoneResidential"),
+                commercial: zoneLots("LotZoneCommercial"),
+                industrial: zoneLots("LotZoneIndustrial")
+            };
+            break;
+
+        case "unit-snapshot":
+            var snapshotCity = requireActiveCity();
+            var snapshotRefs = listUnitRefs();
+            result = {
+                regionId: snapshotCity.regionId,
+                cityId: snapshotCity.cityId,
+                cityUid: snapshotCity.cityUid,
+                total: snapshotRefs.length,
+                unitRefs: snapshotRefs
+            };
+            break;
+
         case "observe":
             result = observe();
             break;
@@ -520,7 +814,108 @@
             break;
 
         case "region-details":
-            result = data("GetRegionDetails/" + id(packet.regionId));
+            result = regionDetails(id(packet.regionId));
+            break;
+
+        case "create-sandbox-region":
+            requireSinglePlayerMenu();
+            var templateId = id(packet.templateId);
+            var regionName = safeGameName(packet.regionName);
+            var templatesReply = data("RegionTemplates");
+            var templates = templatesReply && templatesReply.regionTemplates;
+            var templateActive = false;
+            if (templates && typeof templates === "object") {
+                if (Object.prototype.toString.call(templates) === "[object Array]") {
+                    for (var t = 0; t < templates.length; t++) {
+                        var tEntry = templates[t];
+                        if (tEntry && String(tEntry.key) === templateId && tEntry.status === "ACTIVE") {
+                            templateActive = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for (var tKey in templates) {
+                        if (Object.prototype.hasOwnProperty.call(templates, tKey)) {
+                            var tMapEntry = templates[tKey];
+                            if (tMapEntry && String(tMapEntry.key) === templateId && tMapEntry.status === "ACTIVE") {
+                                templateActive = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!templateActive) {
+                throw new Error("The requested region template is not active.");
+            }
+            dispatched = true;
+            var created = data("CreateRegion/" + regionName + "/" + templateId + "/true");
+            if (!created || !created.id) {
+                throw new Error("The native region result lacks an identity; do not retry creation implicitly.");
+            }
+            var createdId = id(created.id);
+            var createdDetails = data("GetRegionDetails/" + createdId);
+            if (!createdDetails || (createdDetails.sandbox !== true && createdDetails.sandbox !== "true")) {
+                throw new Error("The created region did not confirm Sandbox; inspect its identity before retrying.");
+            }
+            result = {
+                regionId: createdId,
+                regionName: regionName,
+                templateId: templateId,
+                sandbox: true,
+                details: createdDetails
+            };
+            break;
+
+        case "claim-city":
+            requireSinglePlayerMenu();
+            var claimRegionId = id(packet.regionId);
+            var claimCityId = id(packet.cityId);
+            var claimCityName = safeGameName(packet.cityName);
+            var claimRegion = regionDetails(claimRegionId);
+            if (String(claimRegion.id) !== claimRegionId ||
+                (claimRegion.sandbox !== true && claimRegion.sandbox !== "true") ||
+                Object.prototype.toString.call(claimRegion.boxes) !== "[object Array]") {
+                throw new Error("Claiming a city requires an existing Sandbox region.");
+            }
+            var claimMatches = [];
+            for (var cb = 0; cb < claimRegion.boxes.length; cb++) {
+                var candidateBox = claimRegion.boxes[cb];
+                if (candidateBox && String(candidateBox.id) === claimCityId) {
+                    claimMatches.push(candidateBox);
+                }
+            }
+            if (claimMatches.length !== 1) {
+                throw new Error("The requested city box was not uniquely identified in the region.");
+            }
+            var claimBox = claimMatches[0];
+            if (claimBox.isClaimed === true || claimBox.isClaimed === "true") {
+                throw new Error("The city is already claimed.");
+            }
+            dispatched = true;
+            data("CreateBox/" + claimRegionId + "/" + claimCityId + "/" + claimCityName);
+            var afterRegion = regionDetails(claimRegionId);
+            var afterBox = null;
+            if (afterRegion && Object.prototype.toString.call(afterRegion.boxes) === "[object Array]") {
+                for (var ab = 0; ab < afterRegion.boxes.length; ab++) {
+                    var afterCandidate = afterRegion.boxes[ab];
+                    if (afterCandidate && String(afterCandidate.id) === claimCityId) {
+                        afterBox = afterCandidate;
+                        break;
+                    }
+                }
+            }
+            if (!afterBox || (afterBox.isClaimed !== true && afterBox.isClaimed !== "true")) {
+                throw new Error("Native claim did not confirm ownership; do not retry implicitly.");
+            }
+            result = {
+                regionId: claimRegionId,
+                cityId: claimCityId,
+                cityUid: afterBox.uid !== undefined && afterBox.uid !== null ? String(afterBox.uid) : null,
+                cityName: claimCityName,
+                claimed: true,
+                box: afterBox
+            };
             break;
 
         case "get-build-tools":
@@ -677,7 +1072,7 @@
         case "inspect-ui-tree":
             // Bounded DOM traversal. The scrui gUIManager control walk called native getters for
             // every control and blocked the game thread past its eval window, so the response never
-            // left the process (`MiamiCenter/Simoder-DevTools-MCP#9`). document traversal stays
+            // left the process. document traversal stays
             // bounded and exposes the same tree as the UI Inspector's `get_dom_tree`.
             if (!window.document || typeof window.document.querySelector !== "function") {
                 throw new Error("DOM querySelector is unavailable.");

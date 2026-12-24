@@ -15,17 +15,24 @@
 //! filter over the exact `1024² L16` strata height target (instead of the `minHeight`-polluted
 //! `controlMap` mips), keeping the retail 1-pixel `min` skirt that makes neighbouring `TileCache`
 //! edges match, and rewrites the four contour data-view programs to the
-//! `texel = world / 16 + textureSize / 2 − 0.5`, clip `±textureSize * 8` mapping.
+//! `texel = world / 16 + textureSize / 2 − 0.5` mapping with the clip taken from the active city
+//! half-extent `-c222.z` (`±side / 2`). The UV-projection
+//! half follows [`ContourUvMode`]: when Simoder's `REGION_UV` vertex transform is mounted
+//! (`RegionUvScaled`), the vertex stage already emits `world / side + 0.5`, so the retail
+//! `mad r0.xy, v0.zw, c10.xy, c0.yy` instruction is preserved verbatim and only the clip is widened;
+//! otherwise (`RetailVertexUv`) the r7 [`R7_CONTOUR_UV`] re-projection is emitted to compensate for
+//! the retail `world / 2048 + 0.5` vertex UV. Both rewritten contour variants are recognized as
+//! [`TerrainLodProgramRevision::R7`] so an already-patched payload never receives a second transform.
 //!
 //! # Provenance
 //!
-//! Ported byte-for-byte from the merged `Simoder-OpenSCP` commit `844461a6` (PR #27, branch commit
+//! Ported byte-for-byte from the merged `Simoder-OpenSCP` commit `844461a6` (branch commit
 //! `63c4f989`, contract `openscp.native-8k/2026-12-11-r7`): the payload tables and the rewrite
 //! algorithm are `crates/sc-map/src/native_8k/dataview.rs` (`STAMP_BODY`, `DEF`, `UV`, `CLIP`,
 //! `patch`) mirrored by `probes/runtime/native_map_runtime/contour_shader.h` (`STAMP_PS`,
 //! `rewrite`). The fixture values were not recompiled here; the retail instruction fingerprints
 //! below were re-verified against the local install's `SimCity_App.package` (four quality
-//! instances, see `.analysis/surface-digest-verification.md`).
+//! instances).
 //!
 //! # Contract
 //!
@@ -80,8 +87,7 @@ pub const CONTOUR_PROGRAMS_PER_QUALITY: usize = 4;
 ///
 /// Returned by [`patch_terrain_lod_programs`] and [`super::surface_targets::substitute_surface_resource`]
 /// so an r7-patched package is detected instead of being transformed twice.
-pub(crate) const ALREADY_PATCHED_DIAGNOSTIC: &str =
-    "already carries the r7 terrain-LOD programs (OpenSCP native-8k 2026-12-11-r7); declare the \
+pub(crate) const ALREADY_PATCHED_DIAGNOSTIC: &str = "already carries the r7 terrain-LOD programs (OpenSCP native-8k 2026-12-11-r7); declare the \
      retail pixel cache instead, Simoder's digest-pinned lane owns that transform";
 
 /// Revision of the terrain-LOD programs inside one compiled pixel cache.
@@ -91,6 +97,39 @@ pub enum TerrainLodProgramRevision {
     Retail,
     /// Already rewritten r7 streams: the region stamp samples the `1024² L16` strata target.
     R7,
+}
+
+/// How the contour data-view programs compute their texture UV from the vertex UV.
+///
+/// The four `terrainDataView*` programs consume `contourInfo.mTextureSize` (`c10.xy`) and map the
+/// world-space vertex UV into the contour map. The retail vertex stream emits
+/// `v0.zw = world / 2048 + 0.5`; Simoder's `REGION_UV` retarget rewrites that vertex multiply to
+/// `world / side + 0.5` (`[0, 1]` over `[-side/2, +side/2]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContourUvMode {
+    /// `REGION_UV` is mounted: the vertex UV is already `world / side + 0.5`.
+    ///
+    /// The retail UV instruction `mad r0.xy, v0.zw, c10.xy, c0.yy` (`c0.yy = -0.5`) evaluates to
+    /// `(world / side + 0.5) * (side / 16) - 0.5 = world / 16 + mTextureSize / 2 - 0.5`, the exact
+    /// retail `16 m/cell` density across the full city, so it is preserved verbatim. Only the
+    /// [`R7_CONTOUR_CLIP`] replacement is needed to lift the retail `±1024` clip to
+    /// `±mTextureSize * 8`. Applying [`R7_CONTOUR_UV`] on top of the already-scaled vertex UV would
+    /// double-scale to `world / 64 + 255.5` and sample only the central `128 × 128` texels.
+    RegionUvScaled,
+    /// `REGION_UV` upload is not ready: the vertex stage still emits retail `world / 2048 + 0.5`.
+    ///
+    /// The r7 [`R7_CONTOUR_UV`] instruction re-projects that retail UV to the same
+    /// `world / 16 + mTextureSize / 2 - 0.5` mapping and [`R7_CONTOUR_CLIP`] widens the clip.
+    RetailVertexUv,
+}
+
+/// Which UV/clip contract an existing contour instruction stream implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContourProgramRevision {
+    /// Unmodified retail contour stream.
+    Retail,
+    /// r7 contour stream with the registered [`ContourUvMode`].
+    R7(ContourUvMode),
 }
 
 /// Pinned r7 `regionStampHeightFromControlPS` instruction body (363 `DWORD`s, no version token).
@@ -153,31 +192,90 @@ pub const R7_STAMP_BODY: [u32; 363] = [
 /// r7 contour constant `c223 = (128.0, 0.5, -64.5, 8.0)` prepended to every rewritten contour body.
 ///
 /// `c10.xy` is the runtime `mTextureSize` (`128`/`512` cells per quality), so
-/// `texel = world / 16 + textureSize / 2 − 0.5` and the clip half-extent is `textureSize * 8`.
+/// `texel = world / 16 + textureSize / 2 − 0.5`. The clip half-extent comes from the chunk
+/// renderer's reserved PS bank `c222.z` (`side / 2`), so an overlay cannot bleed past the active
+/// city border even when another session profile sized the contour target.
 /// Ported from `dataview.rs::DEF`; `c223`/`r31` must be unused by the retail stream.
 pub const R7_CONTOUR_DEF: [u32; 6] = [
-    0x0500_0051, 0xA00F_00DF, 0x4300_0000, 0x3F00_0000, 0xC281_0000, 0x4100_0000,
+    0x0500_0051,
+    0xA00F_00DF,
+    0x4300_0000,
+    0x3F00_0000,
+    0xC281_0000,
+    0x4100_0000,
 ];
 
 /// r7 contour UV-projection replacement for the retail `mad r0.xy, v0, c10, c0` instruction.
 ///
 /// Ported from `dataview.rs::UV`; reads the runtime `c10.xy` grid size and biases by `c223`.
 pub const R7_CONTOUR_UV: [u32; 13] = [
-    0x0200_0001, 0x8003_001F, 0xA0E4_000A, 0x0400_0004, 0x8003_001F, 0x80E4_001F, 0xA055_00DF,
-    0xA0AA_00DF, 0x0400_0004, 0x8023_0000, 0x90EE_0000, 0xA000_00DF, 0x80E4_001F,
+    0x0200_0001,
+    0x8003_001F,
+    0xA0E4_000A,
+    0x0400_0004,
+    0x8003_001F,
+    0x80E4_001F,
+    0xA055_00DF,
+    0xA0AA_00DF,
+    0x0400_0004,
+    0x8023_0000,
+    0x90EE_0000,
+    0xA000_00DF,
+    0x80E4_001F,
+];
+
+/// Retail contour UV-projection instruction (`mad r0.xy, v0.zw, c10.xy, c0.yy`).
+///
+/// [`ContourUvMode::RetailVertexUv`] replaces this with [`R7_CONTOUR_UV`];
+/// [`ContourUvMode::RegionUvScaled`] preserves it verbatim. Exposed so the offline and retail
+/// tests can assert the exact preserved instruction.
+pub const RETAIL_CONTOUR_UV: [u32; 5] = [
+    0x0400_0004,
+    0x8023_0000,
+    0x90EE_0000,
+    0xA0E4_000A,
+    0x8055_0000,
 ];
 
 /// r7 contour clip replacement for the retail `add r0.xy, -c0, v1` (retail `-1024.0f`) instruction.
 ///
-/// Ported from `dataview.rs::CLIP`; the `c223.w = 8.0` factor turns the retail `±1024` clip into
-/// `±textureSize * 8` (`128 → 2048 m`, `512 → 8192 m`).
-pub const R7_CONTOUR_CLIP: [u32; 8] = [
-    0x0200_0001, 0x8003_001F, 0xA0E4_000A, 0x0400_0004, 0x8023_0000, 0x80E4_001F, 0xA1FF_00DF,
+/// `add r0.xy, -c222.zzzz, v1.xyzw` clips every `terrainDataView*` overlay to the active city's
+/// half-extent (`c222.z = side_meters / 2`, uploaded by the chunk renderer for `2 km`, `4 km` and
+/// `8 km` cities). The contour target size `c10.xy` (`combinedContourMapRT`) no longer decides the
+/// clip, so a stale mounted RenderScript cannot widen an overlay past the active city border.
+pub const R7_CONTOUR_CLIP: [u32; 4] = [0x0300_0002, 0x8023_0000, 0xA1AA_00DE, 0x9BE4_0001];
+
+/// Legacy r7 contour clip emitted by the earlier transform (`±c10.xy * 8`), recognized only so
+/// an already-converted payload is still rejected before a second transform.
+const R7_CONTOUR_CLIP_LEGACY: [u32; 8] = [
+    0x0200_0001,
+    0x8003_001F,
+    0xA0E4_000A,
+    0x0400_0004,
+    0x8023_0000,
+    0x80E4_001F,
+    0xA1FF_00DF,
     0x9BE4_0001,
 ];
 
-/// FNV-1a 64 of the emitted r7 region stamp body, used as the "already patched" fingerprint.
+/// FNV-1a 64 of the emitted r7 region stamp body (`f0_side = 1024`), used as the "already patched" fingerprint.
 pub const R7_STAMP_FNV1A64: u64 = fnv1a64_words(&R7_STAMP_BODY);
+
+/// Const-evaluate the FNV-1a 64 of [`R7_STAMP_BODY`] with `c0.z` (`word[4]`) set to `f0_side`.
+const fn r7_stamp_fnv1a64_for_f0(f0_side: u32) -> u64 {
+    let mut body = R7_STAMP_BODY;
+    body[4] = (f0_side as f32).to_bits();
+    fnv1a64_words(&body)
+}
+
+/// FNV-1a 64 fingerprints of every profile-sized r7 stamp body (`f0_side` in `256..=4096`).
+const R7_STAMP_FNV1A64_VARIANTS: [u64; 5] = [
+    r7_stamp_fnv1a64_for_f0(256),
+    r7_stamp_fnv1a64_for_f0(512),
+    r7_stamp_fnv1a64_for_f0(1024),
+    r7_stamp_fnv1a64_for_f0(2048),
+    r7_stamp_fnv1a64_for_f0(4096),
+];
 
 /// FNV-1a 64 of `bytes` (the fingerprint the r7 contract pins).
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -204,34 +302,61 @@ const fn fnv1a64_words(words: &[u32]) -> u64 {
     hash
 }
 
-/// Classify one compiled `0x40212004` pixel cache by its unique region stamp program.
+/// Classify one compiled `0x40212004` pixel cache by its unique region stamp and contour programs.
 ///
 /// # Errors
 ///
 /// Returns a diagnostic when no region stamp program is present (not a retail surface pixel cache),
 /// when more than one carries the stamp `CTAB` bindings, or when its instruction fingerprint is
-/// neither the verified retail stream nor the emitted r7 stream.
+/// neither the verified retail stream nor the emitted r7 stream, and when a region-stamp-r7 cache
+/// does not expose the four r7 contour programs (either [`ContourUvMode::RegionUvScaled`] or
+/// [`ContourUvMode::RetailVertexUv`]). Both r7 contour UV modes therefore classify as
+/// [`TerrainLodProgramRevision::R7`] and are rejected before a second transform.
 pub fn terrain_lod_program_revision(
     pixel_cache: &[u8],
 ) -> Result<TerrainLodProgramRevision, String> {
     let mut cursor = 0usize;
     let mut stamp_fingerprint = None;
+    let mut contour_programs = 0usize;
+    let mut r7_contour_programs = 0usize;
     while let Some(relative) = find_version_marker(&pixel_cache[cursor..]) {
         let start = cursor + relative;
         cursor = start + 4;
         let frame = program_frame(pixel_cache, start)?;
-        if !is_stamp_program(pixel_cache, &frame) {
+        if is_stamp_program(pixel_cache, &frame) {
+            let end = end_of_instructions(pixel_cache, frame.instructions)?;
+            let fingerprint = fnv1a64(&pixel_cache[frame.instructions..end]);
+            if stamp_fingerprint.replace(fingerprint).is_some() {
+                return Err("ambiguous region stamp programs in the pixel cache".into());
+            }
             continue;
         }
-        let end = end_of_instructions(pixel_cache, frame.instructions)?;
-        let fingerprint = fnv1a64(&pixel_cache[frame.instructions..end]);
-        if stamp_fingerprint.replace(fingerprint).is_some() {
-            return Err("ambiguous region stamp programs in the pixel cache".into());
+        if !is_contour_program(pixel_cache, &frame) {
+            continue;
+        }
+        contour_programs += 1;
+        if matches!(
+            classify_contour_program(pixel_cache, &frame)?,
+            ContourProgramRevision::R7(_)
+        ) {
+            r7_contour_programs += 1;
         }
     }
     match stamp_fingerprint {
         Some(RETAIL_STAMP_FNV1A64) => Ok(TerrainLodProgramRevision::Retail),
-        Some(R7_STAMP_FNV1A64) => Ok(TerrainLodProgramRevision::R7),
+        Some(fp) if R7_STAMP_FNV1A64_VARIANTS.contains(&fp) => {
+            if contour_programs == CONTOUR_PROGRAMS_PER_QUALITY
+                && r7_contour_programs == CONTOUR_PROGRAMS_PER_QUALITY
+            {
+                Ok(TerrainLodProgramRevision::R7)
+            } else {
+                Err(format!(
+                    "region stamp is r7 but the pixel cache carries {r7_contour_programs} r7 \
+                     contour program(s) out of {contour_programs} (expected \
+                     {CONTOUR_PROGRAMS_PER_QUALITY})"
+                ))
+            }
+        }
         Some(fingerprint) => Err(format!(
             "unverified region stamp instruction stream (fnv-1a64 {fingerprint:#018X}); expected \
              the retail {RETAIL_STAMP_FNV1A64:#018X} stream"
@@ -259,6 +384,53 @@ pub fn terrain_lod_program_revision(
 /// and four structurally verified contour programs, and for a program whose comment padding cannot
 /// hold the replacement code.
 pub fn patch_terrain_lod_programs(pixel_cache: &mut [u8]) -> Result<(), String> {
+    patch_terrain_lod_programs_for_f0_with_contour_mode(
+        pixel_cache,
+        1024,
+        ContourUvMode::RetailVertexUv,
+    )
+}
+
+/// Rewrite the four contour programs and the single region stamp program for a city whose
+/// authored F0 original-height strata field (`0x03E421F0`, `profile.f0_side()`) is
+/// `f0_side × f0_side`; the near `cTerrainHeightMap::Init` height RTT follows
+/// `profile.height_rt_side()` instead and does not size this program.
+///
+/// For `f0_side == 1024` (`8 km` cities), the emitted stamp stream is byte-identical to
+/// [`R7_STAMP_BODY`]. For other city sizes (`4 km → 512`, `16 km → 2048`, `32 km → 4096`), `c0.z`
+/// (`R7_STAMP_BODY[4]`) is set to `f0_side as f32` so the footprint threshold matches the F0
+/// strata resolution.
+pub fn patch_terrain_lod_programs_for_f0(
+    pixel_cache: &mut [u8],
+    f0_side: u32,
+) -> Result<(), String> {
+    patch_terrain_lod_programs_for_f0_with_contour_mode(
+        pixel_cache,
+        f0_side,
+        ContourUvMode::RetailVertexUv,
+    )
+}
+
+/// Rewrite the four contour programs and the single region stamp program for `f0_side` and
+/// `uv_mode`.
+///
+/// This is the shared implementation of [`patch_terrain_lod_programs`] and
+/// [`patch_terrain_lod_programs_for_f0`]. The live surface gateway selects
+/// [`ContourUvMode::RegionUvScaled`] when the `REGION_UV` vertex retarget was mounted and
+/// [`ContourUvMode::RetailVertexUv`] when the upload was skipped, so the contour UV projection
+/// always matches the vertex UV the device holds.
+///
+/// # Errors
+///
+/// Fails closed with the already-patched diagnostic for an already-r7 payload (either contour UV
+/// mode), for a region stamp fingerprint other than the verified retail stream, for a pixel cache
+/// without exactly one stamp and four structurally verified contour programs, and for a program
+/// whose comment padding cannot hold the replacement code.
+pub fn patch_terrain_lod_programs_for_f0_with_contour_mode(
+    pixel_cache: &mut [u8],
+    f0_side: u32,
+    uv_mode: ContourUvMode,
+) -> Result<(), String> {
     // Detect an already-converted payload before any program is inspected: the rewritten contour
     // programs own the reserved `c223` slot, so a second pass would otherwise fail with the
     // contour-layout diagnostic instead of naming the r7 conversion.
@@ -283,10 +455,8 @@ pub fn patch_terrain_lod_programs(pixel_cache: &mut [u8]) -> Result<(), String> 
                 .ok_or("region stamp program without a CTAB binding table")?;
             let end = end_of_instructions(pixel_cache, frame.instructions)?;
             let fingerprint = fnv1a64(&pixel_cache[frame.instructions..end]);
-            if fingerprint == R7_STAMP_FNV1A64 {
-                return Err(format!(
-                    "compiled pixel cache {ALREADY_PATCHED_DIAGNOSTIC}"
-                ));
+            if R7_STAMP_FNV1A64_VARIANTS.contains(&fingerprint) {
+                return Err(format!("compiled pixel cache {ALREADY_PATCHED_DIAGNOSTIC}"));
             }
             if fingerprint != RETAIL_STAMP_FNV1A64 {
                 return Err(format!(
@@ -294,16 +464,15 @@ pub fn patch_terrain_lod_programs(pixel_cache: &mut [u8]) -> Result<(), String> 
                      expected the retail {RETAIL_STAMP_FNV1A64:#018X} stream"
                 ));
             }
-            let record = rebuild_record(start, end, &pixel_cache[ctab], &R7_STAMP_BODY)?;
+            let mut stamp_body = R7_STAMP_BODY;
+            stamp_body[4] = (f0_side.max(256) as f32).to_bits();
+            let record = rebuild_record(start, end, &pixel_cache[ctab], &stamp_body)?;
             edits.push((start..end, record));
             stamp_count += 1;
             cursor = end;
             continue;
         }
-        if !contains(
-            &pixel_cache[start..frame.instructions],
-            b"contourMap\0",
-        ) {
+        if !contains(&pixel_cache[start..frame.instructions], b"contourMap\0") {
             continue;
         }
         let ctab = frame
@@ -314,7 +483,7 @@ pub fn patch_terrain_lod_programs(pixel_cache: &mut [u8]) -> Result<(), String> 
         if !contains(&ctab, b"contourInfo\0") || !contains(&ctab, b"mTextureSize\0") {
             return Err("unsupported contour program bindings in the pixel cache".into());
         }
-        let (end, body) = rewrite_contour(pixel_cache, frame.instructions)?;
+        let (end, body) = rewrite_contour(pixel_cache, frame.instructions, uv_mode)?;
         let record = rebuild_record(start, end, &ctab, &body)?;
         edits.push((start..end, record));
         contour_count += 1;
@@ -392,6 +561,18 @@ fn is_stamp_program(data: &[u8], frame: &ProgramFrame) -> bool {
         && contains(ctab, b"renderTargetInfo0\0")
 }
 
+/// Whether the program's `CTAB` marks it as a contour data-view program.
+///
+/// The rewritten r7 record strips the `DBUG` comment chain (including its `contourMap` marker)
+/// and keeps only the `CTAB` block, so revision classification keys on the two contour binding
+/// names (`contourInfo`, `mTextureSize`) that survive the rewrite.
+fn is_contour_program(data: &[u8], frame: &ProgramFrame) -> bool {
+    let Some(ctab) = frame.ctab.as_ref().map(|range| &data[range.clone()]) else {
+        return false;
+    };
+    contains(ctab, b"contourInfo\0") && contains(ctab, b"mTextureSize\0")
+}
+
 /// End offset (exclusive) of one instruction stream, including its `0x0000FFFF` terminator.
 ///
 /// Mirrors the stamp walk upstream uses: opcodes 0, `0x1c`, `0x1d`, `0x27`, `0x2a`, `0x2b`, `0x2c`
@@ -417,12 +598,7 @@ fn end_of_instructions(data: &[u8], instructions: usize) -> Result<usize, String
 }
 
 /// Rebuild one program in place: version token, original `CTAB`, a zero padding comment, and `body`.
-fn rebuild_record(
-    start: usize,
-    end: usize,
-    ctab: &[u8],
-    body: &[u32],
-) -> Result<Vec<u8>, String> {
+fn rebuild_record(start: usize, end: usize, ctab: &[u8], body: &[u32]) -> Result<Vec<u8>, String> {
     let mut record = Vec::with_capacity(end - start);
     record.extend_from_slice(&0xFFFF_0300_u32.to_le_bytes());
     record.extend_from_slice(ctab);
@@ -443,16 +619,16 @@ fn rebuild_record(
     Ok(record)
 }
 
-/// Rewrite one retail contour instruction stream to the r7 body.
+/// Parse one contour instruction stream into its individual instruction words.
 ///
-/// Returns the end offset of the retail instruction stream and the replacement body words
-/// (`DEF` + rewritten instructions + terminator). Mirrors `dataview.rs::patch`'s contour branch:
-/// exactly one UV-projection and one clip instruction are replaced, and any use of the reserved
-/// `r31`/`c223` registers or an occupied `c223` constant slot is rejected.
-fn rewrite_contour(data: &[u8], instructions: usize) -> Result<(usize, Vec<u32>), String> {
+/// Returns the end offset of the stream (terminator included) and the parsed instructions. A
+/// truncated stream or a non-control instruction with a zero length fails closed.
+fn parse_contour_instructions(
+    data: &[u8],
+    instructions: usize,
+) -> Result<(usize, Vec<Vec<u32>>), String> {
     let mut cursor = instructions;
     let mut parsed: Vec<Vec<u32>> = Vec::new();
-    let mut negative_extent: Vec<u32> = Vec::new();
     loop {
         let op = read_u32_le(data, cursor).ok_or("truncated contour instruction stream")?;
         if op == 0xFFFF {
@@ -473,30 +649,101 @@ fn rewrite_contour(data: &[u8], instructions: usize) -> Result<(usize, Vec<u32>)
                 read_u32_le(data, at).ok_or("truncated contour instruction in the pixel cache")?,
             );
         }
-        if op == 0x0500_0051 {
-            if instruction[1] & 2047 == 223 {
-                return Err("reserved contour constant c223 is occupied".into());
+        parsed.push(instruction);
+        cursor = end;
+    }
+    Ok((cursor, parsed))
+}
+
+/// Classify one parsed contour instruction stream as retail or rewritten r7 with its UV mode.
+///
+/// A rewritten stream starts with [`R7_CONTOUR_DEF`], carries exactly one clip (the current
+/// [`R7_CONTOUR_CLIP`] or the legacy `±c10.xy * 8` form) and
+/// exactly one UV projection: either the preserved [`RETAIL_CONTOUR_UV`]
+/// ([`ContourUvMode::RegionUvScaled`]) or the r7 [`R7_CONTOUR_UV`] replacement
+/// ([`ContourUvMode::RetailVertexUv`]). Anything else fails closed.
+fn classify_contour_program(
+    data: &[u8],
+    frame: &ProgramFrame,
+) -> Result<ContourProgramRevision, String> {
+    let (_, instructions) = parse_contour_instructions(data, frame.instructions)?;
+    if instructions
+        .first()
+        .is_none_or(|first| first.as_slice() != R7_CONTOUR_DEF)
+    {
+        return Ok(ContourProgramRevision::Retail);
+    }
+    let current_clips = instructions
+        .iter()
+        .filter(|instruction| instruction.as_slice() == R7_CONTOUR_CLIP)
+        .count();
+    let legacy_clips = instructions
+        .windows(2)
+        .filter(|pair| {
+            pair[0].as_slice() == &R7_CONTOUR_CLIP_LEGACY[..3]
+                && pair[1].as_slice() == &R7_CONTOUR_CLIP_LEGACY[3..]
+        })
+        .count();
+    let clips = current_clips + legacy_clips;
+    let region_uv = instructions
+        .iter()
+        .filter(|instruction| instruction.as_slice() == RETAIL_CONTOUR_UV)
+        .count();
+    let retail_uv = instructions
+        .windows(3)
+        .filter(|triple| {
+            triple[0].as_slice() == &R7_CONTOUR_UV[..3]
+                && triple[1].as_slice() == &R7_CONTOUR_UV[3..8]
+                && triple[2].as_slice() == &R7_CONTOUR_UV[8..]
+        })
+        .count();
+    match (clips, region_uv, retail_uv) {
+        (1, 1, 0) => Ok(ContourProgramRevision::R7(ContourUvMode::RegionUvScaled)),
+        (1, 0, 1) => Ok(ContourProgramRevision::R7(ContourUvMode::RetailVertexUv)),
+        _ => Err(format!(
+            "unsupported r7 contour instruction contract (clip={clips}, retail_uv={region_uv}, \
+             r7_uv={retail_uv})"
+        )),
+    }
+}
+
+/// Rewrite one retail contour instruction stream to the r7 body.
+///
+/// Returns the end offset of the retail instruction stream and the replacement body words
+/// (`DEF` + rewritten instructions + terminator). Mirrors `dataview.rs::patch`'s contour branch:
+/// exactly one UV-projection and one clip instruction are replaced, and any use of the reserved
+/// `r31` register or the `c218..=c223` constant bank is rejected. Under
+/// [`ContourUvMode::RegionUvScaled`] the retail UV-projection instruction is preserved verbatim
+/// (still requiring exactly one projection) and only [`R7_CONTOUR_DEF`]/[`R7_CONTOUR_CLIP`] are
+/// emitted; under [`ContourUvMode::RetailVertexUv`] it is replaced with [`R7_CONTOUR_UV`].
+fn rewrite_contour(
+    data: &[u8],
+    instructions: usize,
+    uv_mode: ContourUvMode,
+) -> Result<(usize, Vec<u32>), String> {
+    let (cursor, parsed) = parse_contour_instructions(data, instructions)?;
+    let mut negative_extent: Vec<u32> = Vec::new();
+    for instruction in &parsed {
+        if instruction[0] == 0x0500_0051 {
+            if (218..=223).contains(&(instruction[1] & 2047)) {
+                return Err("reserved contour constant bank c218..=c223 is occupied".into());
             }
             for (component, value) in instruction[2..].iter().enumerate() {
                 if *value == (-1024.0_f32).to_bits() {
                     let swizzle = (component as u32) * 0x55;
-                    negative_extent.push(
-                        0xA000_0000 | (swizzle << 16) | (instruction[1] & 2047),
-                    );
+                    negative_extent.push(0xA000_0000 | (swizzle << 16) | (instruction[1] & 2047));
                 }
             }
         } else {
             for token in &instruction[1..] {
                 let register_type = ((token >> 28) & 7) | ((token >> 8) & 24);
                 if (register_type == 0 && token & 2047 == 31)
-                    || (register_type == 2 && token & 2047 == 223)
+                    || (register_type == 2 && (218..=223).contains(&(token & 2047)))
                 {
                     return Err("reserved contour register is occupied".into());
                 }
             }
         }
-        parsed.push(instruction);
-        cursor = end;
     }
 
     let mut body = Vec::with_capacity(R7_CONTOUR_DEF.len() + parsed.len() + 19);
@@ -504,10 +751,11 @@ fn rewrite_contour(data: &[u8], instructions: usize) -> Result<(usize, Vec<u32>)
     let mut projected = 0usize;
     let mut clipped = 0usize;
     for instruction in parsed {
-        if instruction
-            == [0x0400_0004, 0x8023_0000, 0x90EE_0000, 0xA0E4_000A, 0x8055_0000]
-        {
-            body.extend_from_slice(&R7_CONTOUR_UV);
+        if instruction.as_slice() == RETAIL_CONTOUR_UV {
+            match uv_mode {
+                ContourUvMode::RegionUvScaled => body.extend_from_slice(&instruction),
+                ContourUvMode::RetailVertexUv => body.extend_from_slice(&R7_CONTOUR_UV),
+            }
             projected += 1;
         } else if instruction.len() == 4
             && instruction[0] == 0x0300_0002

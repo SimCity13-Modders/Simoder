@@ -8,8 +8,8 @@ pub mod chord;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub use chord::{KeyChord, KeybindContext, VANILLA_RESERVED_KEYBINDS, VanillaReservedKeybind};
 use chord::MAX_CONTEXT_LEN;
+pub use chord::{KeyChord, KeybindContext, VANILLA_RESERVED_KEYBINDS, VanillaReservedKeybind};
 use serde::{Deserialize, Serialize};
 use simoder_formats::{load_strict_toon, toon_to_string, write_atomic};
 
@@ -52,7 +52,9 @@ impl KeybindDescriptor {
     /// Compute the short action ID stripped of any `"<owner_mod_id>."` prefix.
     pub fn short_action_id(&self) -> &str {
         let prefix = format!("{}.", self.owner_mod_id);
-        self.action_id.strip_prefix(&prefix).unwrap_or(&self.action_id)
+        self.action_id
+            .strip_prefix(&prefix)
+            .unwrap_or(&self.action_id)
     }
 }
 
@@ -114,23 +116,54 @@ struct KeybindsFile {
     bindings: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeybindSource {
+    Script,
+    DevUi,
+}
+
+#[derive(Debug, Clone)]
+struct RegisteredKeybind {
+    descriptor: KeybindDescriptor,
+    source: KeybindSource,
+}
+
 /// Central registry managing mod keybind descriptors, user overrides, conflict detection, and TOON persistence.
 #[derive(Debug, Clone, Default)]
 pub struct KeybindRegistry {
-    descriptors: BTreeMap<String, KeybindDescriptor>,
+    descriptors: BTreeMap<String, RegisteredKeybind>,
     overrides: BTreeMap<String, Option<KeyChord>>,
     revision: u64,
 }
 
 impl KeybindRegistry {
-    /// Prepare one owner's new bindings while preserving user overrides and other owners.
+    /// Prepare one owner's script bindings while preserving Dev UI bindings and user overrides.
     pub fn prepare_mod_replacement(
         &self,
         mod_id: &str,
         descriptors: impl IntoIterator<Item = KeybindDescriptor>,
     ) -> Result<Self, String> {
+        self.prepare_replacement(mod_id, KeybindSource::Script, descriptors)
+    }
+
+    /// Replace one owner's Dev UI bindings atomically, retaining script bindings and user overrides.
+    pub fn replace_dev_ui(
+        &mut self,
+        mod_id: &str,
+        descriptors: impl IntoIterator<Item = KeybindDescriptor>,
+    ) -> Result<(), String> {
+        *self = self.prepare_replacement(mod_id, KeybindSource::DevUi, descriptors)?;
+        Ok(())
+    }
+
+    fn prepare_replacement(
+        &self,
+        mod_id: &str,
+        source: KeybindSource,
+        descriptors: impl IntoIterator<Item = KeybindDescriptor>,
+    ) -> Result<Self, String> {
         let mut candidate = self.clone();
-        candidate.revoke_mod(mod_id);
+        candidate.revoke(mod_id, Some(source));
         for descriptor in descriptors {
             if descriptor.owner_mod_id != mod_id {
                 return Err("keybind owner does not match the reloading mod".into());
@@ -139,7 +172,7 @@ impl KeybindRegistry {
             if candidate.descriptors.contains_key(&id) {
                 return Err(format!("duplicate or conflicting keybind '{id}'"));
             }
-            candidate.register(descriptor)?;
+            candidate.register_from(descriptor, source)?;
         }
         Ok(candidate)
     }
@@ -156,15 +189,23 @@ impl KeybindRegistry {
 
     /// Register or replace a mod's keybind descriptor and return its canonical ID.
     pub fn register(&mut self, desc: KeybindDescriptor) -> Result<String, String> {
+        self.register_from(desc, KeybindSource::Script)
+    }
+
+    fn register_from(
+        &mut self,
+        desc: KeybindDescriptor,
+        source: KeybindSource,
+    ) -> Result<String, String> {
         if !is_valid_mod_id(&desc.owner_mod_id) {
             return Err(format!("Invalid mod ID '{}'", desc.owner_mod_id));
         }
         let action_trimmed = desc.action_id.trim();
         if action_trimmed.is_empty()
             || action_trimmed.len() > MAX_CONTEXT_LEN
-            || !action_trimmed
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
+            || !action_trimmed.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-')
+            })
         {
             return Err(format!("Invalid keybind action ID '{}'", desc.action_id));
         }
@@ -176,15 +217,40 @@ impl KeybindRegistry {
         }
 
         let canonical = desc.canonical_id();
-        self.descriptors.insert(canonical.clone(), desc);
+        if self
+            .descriptors
+            .get(&canonical)
+            .is_some_and(|binding| binding.source != source)
+        {
+            return Err(format!("conflicting keybind '{canonical}'"));
+        }
+        self.descriptors.insert(
+            canonical.clone(),
+            RegisteredKeybind {
+                descriptor: desc,
+                source,
+            },
+        );
         self.revision = self.revision.saturating_add(1);
         Ok(canonical)
     }
 
     /// Remove all keybind descriptors owned by `mod_id` (preserving user overrides on disk).
     pub fn revoke_mod(&mut self, mod_id: &str) -> usize {
+        self.revoke(mod_id, None)
+    }
+
+    /// Remove only one owner's Dev UI descriptors, preserving its script bindings.
+    pub fn revoke_dev_ui(&mut self, mod_id: &str) -> usize {
+        self.revoke(mod_id, Some(KeybindSource::DevUi))
+    }
+
+    fn revoke(&mut self, mod_id: &str, source: Option<KeybindSource>) -> usize {
         let before = self.descriptors.len();
-        self.descriptors.retain(|_, d| d.owner_mod_id != mod_id);
+        self.descriptors.retain(|_, binding| {
+            binding.descriptor.owner_mod_id != mod_id
+                || source.is_some_and(|source| source != binding.source)
+        });
         let removed = before.saturating_sub(self.descriptors.len());
         if removed > 0 {
             self.revision = self.revision.saturating_add(1);
@@ -194,7 +260,7 @@ impl KeybindRegistry {
 
     /// Rebind `id` to `chord_opt` (`None` or empty string unbinds), returning the normalized chord string.
     pub fn rebind(&mut self, id: &str, chord_opt: Option<&str>) -> Result<Option<String>, String> {
-        let Some(desc) = self.descriptors.get(id) else {
+        let Some(binding) = self.descriptors.get(id) else {
             return Err(format!("Unknown keybind '{id}'"));
         };
         let parsed = match chord_opt.map(str::trim).filter(|s| !s.is_empty()) {
@@ -202,7 +268,7 @@ impl KeybindRegistry {
             None => None,
         };
         let formatted = parsed.as_ref().map(KeyChord::canonical);
-        if parsed == desc.default_chord {
+        if parsed == binding.descriptor.default_chord {
             self.overrides.remove(id);
         } else {
             self.overrides.insert(id.to_string(), parsed);
@@ -232,7 +298,7 @@ impl KeybindRegistry {
 
     /// Resolve the effective [`KeyChord`] for `id`, taking user overrides into account.
     pub fn effective_chord(&self, id: &str) -> Option<&KeyChord> {
-        let desc = self.descriptors.get(id)?;
+        let desc = &self.descriptors.get(id)?.descriptor;
         match self.overrides.get(id) {
             Some(overridden) => overridden.as_ref(),
             None => desc.default_chord.as_ref(),
@@ -242,7 +308,8 @@ impl KeybindRegistry {
     /// Return a map of `short_action_id -> canonical_chord` for all bound actions owned by `mod_id`.
     pub fn effective_map_for_mod(&self, mod_id: &str) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        for (id, desc) in &self.descriptors {
+        for (id, binding) in &self.descriptors {
+            let desc = &binding.descriptor;
             if desc.owner_mod_id != mod_id {
                 continue;
             }
@@ -258,7 +325,7 @@ impl KeybindRegistry {
         let resolved: Vec<(&String, &KeybindDescriptor, Option<&KeyChord>)> = self
             .descriptors
             .iter()
-            .map(|(id, desc)| (id, desc, self.effective_chord(id)))
+            .map(|(id, binding)| (id, &binding.descriptor, self.effective_chord(id)))
             .collect();
 
         resolved
@@ -352,7 +419,9 @@ impl KeybindRegistry {
         for (id, chord_opt) in &self.overrides {
             bindings.insert(
                 id.clone(),
-                chord_opt.as_ref().map_or_else(String::new, KeyChord::canonical),
+                chord_opt
+                    .as_ref()
+                    .map_or_else(String::new, KeyChord::canonical),
             );
         }
         let mut text = toon_to_string(&KeybindsFile { bindings })

@@ -31,7 +31,10 @@ The loader validates schema, identities, capabilities, paths, sizes and payload
 hashes, rejects junctions and links, and displays imported metadata. Each entry's
 operation must be covered by a declared capability (`add` requires
 `resource.register`, `replace` requires `resource.replace`); the declared set is
-validated audit metadata, not an operating-system privilege gate. Active Schema 3
+validated audit metadata, not an operating-system privilege gate, with one
+runtime-consent capability: `renderer.shader` (accepted in Schema 2 and Schema 3)
+authorizes mod-owned shader-pack discovery and override; see the
+[renderer bridge](architecture/renderer-bridge.md). Active Schema 3
 payloads are loaded into memory and registered through the in-memory
 `IResourceManager` database (`resource_bridge`); no `.package` file is written or
 modified. The runtime installs no PROP deserializer hook, so a raw resource
@@ -40,9 +43,9 @@ property table.
 
 The compiled `0x0469A3F7` surface family is the only family the runtime
 additionally transforms at mount (digest-pinned substitution for the active custom
-city profile). The activation contract, failure modes, probe log line and local
-`write_surface_mod` generator are documented in
+city profile). The activation contract, failure modes and probe log line are documented in
 [the region-engine compiled-surface lane](architecture/region-engine.md#activation-contract-what-a-schema-3-mod-must-declare).
+Authoring tooling that prepares the retail payload directory lives outside the Simoder release.
 
 Extracted assets and private local acceptance fixtures remain ignored by Git and
 excluded from public CI. Public tests use synthetic redistributable resources.

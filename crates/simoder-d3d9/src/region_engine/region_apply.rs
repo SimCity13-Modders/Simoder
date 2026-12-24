@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Apply a declared region to the loader in one step (`MiamiCenter/Simoder#50` items 3-4).
+//! Apply a declared region to the loader in one step.
 //!
 //! Parsing and dimension validation live in `simoder-mods`, so a [`RegionDeclaration`] already
 //! carries buildable profiles. This is the loader entry point that turns that declaration into live
@@ -15,7 +15,7 @@
 use simoder_mods::region_manifest::RegionDeclaration;
 use thiserror::Error;
 
-use super::profile::{CityDimensionProfile, RegionEnvironmentRegistry};
+use super::profile::{CityDimensionProfile, RasterResolutions, RegionEnvironmentRegistry};
 use super::region_slots::{RegionSlotError, RegionSlotMap, SlotOutcome};
 
 /// Region declaration that is now registered and holds its persistent slot.
@@ -33,6 +33,7 @@ pub struct AppliedCity {
     box_id: String,
     environment: u64,
     profile: CityDimensionProfile,
+    rasters: RasterResolutions,
 }
 
 /// Why a declaration could not be applied to the loader.
@@ -88,6 +89,11 @@ impl AppliedCity {
     pub const fn profile(&self) -> CityDimensionProfile {
         self.profile
     }
+
+    /// Data-raster table the policy requires of this city's authored package.
+    pub const fn raster_resolutions(&self) -> RasterResolutions {
+        self.rasters
+    }
 }
 
 /// Reserve the region's slot for and register every city of `declaration` under `owner`.
@@ -112,8 +118,21 @@ pub fn apply_region(
     let mut cities: Vec<AppliedCity> = Vec::with_capacity(declaration.cities().len());
     for (index, city) in declaration.cities().iter().enumerate() {
         let existed = registry.get_profile(city.environment()).is_some();
-        if let Err(reason) = registry.register_profile(owner, city.environment(), city.profile()) {
-            rollback(registry, slots, owner, &registered, declaration.region_id(), newly_assigned);
+        // Every city a region declaration names is a **declared custom** city, including the
+        // Schema 4 `2 km` class whose derived dimensions equal retail: the instance gate must
+        // accept its environment and the city scope must publish it, or the authored state is read
+        // under the retail replay path and the load fails (`SC_CITY_LOAD_FAILED_ERROR 102`).
+        if let Err(reason) =
+            registry.register_declared_city_profile(owner, city.environment(), city.profile())
+        {
+            rollback(
+                registry,
+                slots,
+                owner,
+                &registered,
+                declaration.region_id(),
+                newly_assigned,
+            );
             return Err(RegionApplyError::Register { index, reason });
         }
         if !existed {
@@ -123,6 +142,7 @@ pub fn apply_region(
             box_id: city.box_id().to_string(),
             environment: city.environment(),
             profile: city.profile(),
+            rasters: city.raster_resolutions(),
         });
     }
     Ok(AppliedRegion {
@@ -152,7 +172,9 @@ fn rollback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::region_engine::{RegionEnvironmentRegistry, RegionSlotMap, VANILLA_REGION_SLOT_COUNT};
+    use crate::region_engine::{
+        RegionEnvironmentRegistry, RegionSlotMap, VANILLA_REGION_SLOT_COUNT,
+    };
 
     const OWNER: &str = "mod::superflat";
     /// First region-list position a custom region may take.
@@ -205,12 +227,17 @@ mod tests {
             .unwrap();
         let mut slots = RegionSlotMap::new();
 
-        let error = apply_region(&registry, &mut slots, OWNER, &declaration(TWO_CITIES)).unwrap_err();
+        let error =
+            apply_region(&registry, &mut slots, OWNER, &declaration(TWO_CITIES)).unwrap_err();
         assert!(
             matches!(error, RegionApplyError::Register { index: 1, .. }),
             "the second city is the one the registry refuses: {error}"
         );
-        assert_eq!(slots.assignments().count(), 0, "the region slot was released");
+        assert_eq!(
+            slots.assignments().count(),
+            0,
+            "the region slot was released"
+        );
         assert!(
             registry.get_profile(4096).is_none(),
             "the first city's profile registration is rolled back"
@@ -228,7 +255,11 @@ mod tests {
         let mut slots = RegionSlotMap::new();
         let first = apply_region(&registry, &mut slots, OWNER, &declaration(TWO_CITIES)).unwrap();
         let second = apply_region(&registry, &mut slots, OWNER, &declaration(TWO_CITIES)).unwrap();
-        assert_eq!(second.slot(), first.slot(), "a reload keeps the reserved slot");
+        assert_eq!(
+            second.slot(),
+            first.slot(),
+            "a reload keeps the reserved slot"
+        );
         assert_eq!(slots.assignments().count(), 1, "one region, one slot");
     }
 

@@ -6,11 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use slotmap::SlotMap;
 
 use super::{EngineEventId, EngineEventPayload, EngineEventSubscriptionId};
-use crate::config::MAX_EVENT_SUBSCRIBERS;
+use crate::config::{MAX_EVENT_SUBSCRIBERS, max_pending_engine_events};
 use crate::types::ScriptError;
-
-/// Bound the number of admitted observations when the script lane cannot keep up.
-const MAX_PENDING_ENGINE_EVENTS: usize = 64;
 
 /// Largest integer that both Lua numbers and JavaScript numbers can carry exactly.
 const MAX_SCRIPT_TOKEN: u64 = (1 << 53) - 1;
@@ -178,7 +175,7 @@ impl<O: PartialEq, C> DeferredEngineEvents<O, C> {
         if entries.is_empty() {
             return true;
         }
-        if self.pending.len() >= MAX_PENDING_ENGINE_EVENTS {
+        if self.pending.len() >= max_pending_engine_events() {
             return false;
         }
         entries.sort_by_key(|(_, entry)| entry.sequence);

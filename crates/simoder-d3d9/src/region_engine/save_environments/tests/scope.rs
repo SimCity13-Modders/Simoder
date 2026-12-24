@@ -39,7 +39,10 @@ fn only_a_region_falls_back_to_the_region_scan() {
 
     assert_eq!(adoption_scope(None, Some("8"), None), expected);
     assert_eq!(adoption_scope(None, Some("8"), Some("0")), expected);
-    assert_eq!(adoption_scope(None, Some("8"), Some("not-a-slot")), expected);
+    assert_eq!(
+        adoption_scope(None, Some("8"), Some("not-a-slot")),
+        expected
+    );
 }
 
 #[test]

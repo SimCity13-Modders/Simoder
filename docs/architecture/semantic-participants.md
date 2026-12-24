@@ -41,10 +41,10 @@ burned identities and cannot replay a consumed review.
 
 The `simoder-semantic-participant-tests` target named in the original design is not
 part of this workspace. The coverage that does exist for the live engine-event and
-cross-VM boundary is `crates/simoder-scripting/tests/{engine_events,cross_vm_hooks}.rs`
+cross-VM boundary is `crates/simoder-scripting/tests/engine_events.rs`
 and the `simoder-scripting` unit tests; none of it exercises the participant design
 above.
 
 The same private test source contains separately compiled native scenarios using a successfully prepared synthetic DLL and the original TESTHOST loader. Their isolated qualification covers original and successor identity, wrong owner/session/lifecycle substitution, unchanged closed-path counters and original stop sources. That fixture graph is distinct from production. Its private observation helpers must be absent from the production objects, archives and DLL.
 
-Tests and synthetic loading do not establish actual game context, native-code isolation, authenticated MCP interoperability or installed-game acceptance. Exact builds, run manifests, remaining coverage limits and independent audits belong in ignored `.analysis/` evidence.
+Tests and synthetic loading do not establish actual game context, native-code isolation, authenticated MCP interoperability or installed-game acceptance. Exact builds, run manifests, remaining coverage limits and independent audits belong in ignored ignored investigation evidence evidence.

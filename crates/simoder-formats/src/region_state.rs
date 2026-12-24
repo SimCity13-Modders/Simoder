@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Read the `environment` group out of a region state resource (`MiamiCenter/Simoder#52`).
+//! Read the `environment` group out of a region state resource.
 //!
 //! A region state resource is a gzip stream whose decompressed prefix is a 16-byte header and whose
 //! tail carries the group identity: the header's first big-endian word is the state version, its
@@ -123,9 +123,18 @@ mod tests {
 
     #[test]
     fn reads_the_environment_word_after_the_addon_tail() {
-        assert_eq!(environment_from_state_bytes(&packed(17, 0, 0x81CE_D36F, 0)), Ok(0x81CE_D36F));
-        assert_eq!(environment_from_state_bytes(&packed(18, 3, 0xC2A9_C48F, 0)), Ok(0xC2A9_C48F));
-        assert_eq!(environment_from_state_bytes(&packed(20, 0, 0xB12D_E348, 0)), Ok(0xB12D_E348));
+        assert_eq!(
+            environment_from_state_bytes(&packed(17, 0, 0x81CE_D36F, 0)),
+            Ok(0x81CE_D36F)
+        );
+        assert_eq!(
+            environment_from_state_bytes(&packed(18, 3, 0xC2A9_C48F, 0)),
+            Ok(0xC2A9_C48F)
+        );
+        assert_eq!(
+            environment_from_state_bytes(&packed(20, 0, 0xB12D_E348, 0)),
+            Ok(0xB12D_E348)
+        );
     }
 
     #[test]

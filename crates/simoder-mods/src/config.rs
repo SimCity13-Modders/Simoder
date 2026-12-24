@@ -19,8 +19,37 @@ pub const NATIVE_TRUST_FILE_NAME: &str = "native_trust.toon";
 /// loader as [`STATE_FILE_NAME`] and [`NATIVE_TRUST_FILE_NAME`], never from the TOML manifest.
 pub const REGION_DECLARATION_FILE_NAME: &str = "region.toon";
 
+/// Schema version of the Schema 4 editable region mod format (ADR-0004).
+pub const REGION_FORMAT_SCHEMA_VERSION: i64 = 4;
+
+/// Canonical `contract` identifier for Schema 4 region mod manifests.
+pub const REGION_FORMAT_CONTRACT: &str = "simoder.region";
+
+/// Directory holding one subdirectory per declared Schema 4 region.
+pub const REGION_FORMAT_REGIONS_DIR_NAME: &str = "regions";
+
+/// Directory holding one subdirectory per city inside a Schema 4 region directory.
+pub const REGION_FORMAT_CITIES_DIR_NAME: &str = "cities";
+
+/// Schema 4 per-region manifest filename (`regions/<name>/region.toml`).
+pub const REGION_FORMAT_REGION_FILE_NAME: &str = "region.toml";
+
+/// Schema 4 per-city manifest filename (`regions/<name>/cities/<city>/city.toml`).
+pub const REGION_FORMAT_CITY_FILE_NAME: &str = "city.toml";
+
+/// Schema 4 optional per-region transport manifest (`regions/<name>/routes.toml`): road network,
+/// portals, edge markers and the `08068AEE` trade routing table (ADR-0004 directory layout).
+pub const REGION_FORMAT_ROUTES_FILE_NAME: &str = "routes.toml";
+/// Schema 4 optional shared-plot region-unit declaration (`regions/<name>/shared-plot.toml`):
+/// city anchors, road markers, Great Work, ordered pairs and road-aux tail
+/// that synthesize the shared-plot region unit table without an authored `region.egb`.
+pub const REGION_FORMAT_SHARED_PLOT_FILE_NAME: &str = "shared-plot.toml";
+
 /// Reserved internal mod identifier blocked from third-party authoring and raw manifests.
 pub const RESERVED_BASE_MOD_ID: &str = "simoder.base";
+/// Host-owned renderer tool namespace; no third-party mod may claim this ID while it registers
+/// host tools under the same owner string.
+pub const RESERVED_RENDERER_TOOL_OWNER: &str = "simoder.renderer";
 
 /// Reserved directory name under the mods folder skipped case-insensitively during discovery.
 pub const SHARED_CACHE_DIR_NAME: &str = "cache";
@@ -86,11 +115,11 @@ pub use simoder_formats::PROPERTY_RESOURCE_TYPE as PROP_TYPE_ID;
 /// one entry triggers `allowNoSignature = false`; more than one entry causes package rejection.
 pub const PACKAGE_INFO_GROUP_ID: u32 = 0x4040_4000;
 
-/// SimCity DBPF resource type ID for RenderWare 4 meshes/textures (`RW4`).
-pub const RW4_TYPE_ID: u32 = 0x2F4E_681B;
+/// SimCity DBPF resource type ID for RenderWare 4 meshes/textures (`type.rw4`).
+pub const RW4_TYPE_ID: u32 = simoder_formats::symbol_dictionary::RW4_TYPE_ID;
 
-/// SimCity DBPF resource type ID for PNG image resources.
-pub const PNG_TYPE_ID: u32 = 0x2F7D_0004;
+/// SimCity DBPF resource type ID for PNG image resources (`type.png`).
+pub const PNG_TYPE_ID: u32 = simoder_formats::symbol_dictionary::PNG_TYPE_ID;
 
 /// Custom Simoder DBPF overlay resource type ID for validated glTF 2.0 `.glb` payloads (`"SMGB"`).
 pub const GLB_TYPE_ID: u32 = 0x534D_4742;

@@ -1,9 +1,6 @@
 #![allow(unsafe_code)]
-// The `Post` stub and the region-engine migration consume the remaining API in the next
-// `MiamiCenter/Simoder#48` increment.
-#![allow(dead_code)]
 
-//! Generic entry-detour writer and the `Pre` hook pipeline (`MiamiCenter/Simoder#48`).
+//! Generic entry-detour writer and the `Pre` hook pipeline.
 //!
 //! The writing half of a `Pre` install: read the live seam window, re-verify it against the
 //! qualified prefix, plan the trampoline (pure [`crate::hooks::relocate`]), emit the dispatch stub
@@ -21,7 +18,7 @@ use parking_lot::Mutex;
 use simoder_scripting::RETAIL_SIMCITY_EXE_SHA256;
 use strum::VariantArray;
 
-use crate::hooks::detour::{emit_entry_jump, verify_stolen_window};
+use crate::hooks::detour::{emit_entry_jump, verify_entry_jump, verify_stolen_window};
 use crate::hooks::handlers::{NativeReturn, PostVerdict, PreVerdict, SeamAbi, SeamHandlerRegistry};
 use crate::hooks::relocate::relocate_prologue;
 use crate::hooks::relocate_body::relocate_body;
@@ -46,28 +43,13 @@ pub(crate) struct InstalledDetour {
     stolen_len: usize,
     original: Vec<u8>,
     trampoline_va: u32,
-}
-
-impl InstalledDetour {
-    /// Virtual address of the patched seam entry.
-    pub(crate) fn site_va(&self) -> u32 {
-        self.site_va
-    }
-
-    /// Bytes the patched site overwrote (restored by [`uninstall_entry_detour`]).
-    pub(crate) fn stolen_len(&self) -> usize {
-        self.stolen_len
-    }
-
-    /// Address of the trampoline that resumes the stock body.
-    pub(crate) fn trampoline_va(&self) -> u32 {
-        self.trampoline_va
-    }
+    /// Destination written into the site's `E9`; restore verifies the site still targets it.
+    hook_va: u32,
 }
 
 /// The global `Pre` handler registry the emitted stubs dispatch into.
 static HANDLERS: OnceLock<Arc<SeamHandlerRegistry>> = OnceLock::new();
-/// Detours installed through [`install_pre_hook`], kept for `uninstall_entry_detour`.
+/// Detours installed through [`install_pre_hook`], kept for [`uninstall_hook`].
 static INSTALLED: Mutex<Vec<InstalledDetour>> = Mutex::new(Vec::new());
 
 /// What a verified prologue contributes to an install.
@@ -117,6 +99,10 @@ fn prepare_trampoline(
 }
 
 /// Write the `E9 rel32` entry jump to `hook_va` and NOP-pad the rest of the stolen window.
+///
+/// Live hooks-v2 free entries call this only from the loader bootstrap worker (through
+/// [`install_entry_detour_notifying`]); runtime mod install/remove never patches code bytes. The
+/// legacy `Pre`/`Post`/`Override` helpers below remain the only other callers.
 fn patch_entry(site_va: u32, hook_va: u32, stolen_len: usize) -> Result<(), String> {
     let entry = emit_entry_jump(site_va, hook_va)
         .map_err(|err| format!("cannot encode entry jump at 0x{site_va:08X}: {err}"))?;
@@ -136,38 +122,46 @@ fn patch_entry(site_va: u32, hook_va: u32, stolen_len: usize) -> Result<(), Stri
     })
 }
 
-/// Install an `E9 rel32` entry detour at `site_va` targeting `hook_va` directly (no dispatch stub).
-pub(crate) fn install_entry_detour(
+/// Install an `E9 rel32` entry detour, notifying the caller of the stock trampoline address before
+/// the site is patched.
+///
+/// `on_trampoline` runs after the trampoline is sealed executable and before the entry jump is
+/// written, so a dispatcher that can start executing immediately after the jump always observes the
+/// trampoline address. Used by the hooks-v2 free entry adapters for the base/next body; those
+/// detours are installed during loader bootstrap and owned by the caller's [`InstalledDetour`]
+/// (not the legacy `INSTALLED` uninstall table). They stay dormant for process lifetime; runtime
+/// mod install/remove only verifies their `E9` ownership and never restores or re-patches them.
+pub(crate) fn install_entry_detour_notifying(
     site_va: u32,
     hook_va: u32,
     expected_prefix: &[u8],
     min_len: usize,
+    on_trampoline: impl FnOnce(u32),
 ) -> Result<InstalledDetour, String> {
     let mut page = TrampolinePage::allocate(4096)?;
     let prepared = prepare_trampoline(site_va, expected_prefix, min_len, &mut page)?;
     page.seal_executable()?;
+    on_trampoline(prepared.trampoline_va);
     patch_entry(prepared.site_va, hook_va, prepared.stolen_len)?;
-    let installed = InstalledDetour {
+    Ok(InstalledDetour {
         site_va: prepared.site_va,
         stolen_len: prepared.stolen_len,
         original: prepared.original,
         trampoline_va: prepared.trampoline_va,
-    };
-    INSTALLED.lock().push(InstalledDetour {
-        site_va: installed.site_va,
-        stolen_len: installed.stolen_len,
-        original: installed.original.clone(),
-        trampoline_va: installed.trampoline_va,
-    });
-    Ok(installed)
-}
-
-/// Restore the bytes `detour` overwrote, uninstalling it.
-pub(crate) fn uninstall_entry_detour(detour: &InstalledDetour) -> Result<(), String> {
-    restore_site(detour)
+        hook_va,
+    })
 }
 
 fn restore_site(detour: &InstalledDetour) -> Result<(), String> {
+    let mut current = [0u8; 5];
+    if !read_bytes_exact(detour.site_va as usize, &mut current) {
+        return Err(format!(
+            "cannot read detour site at 0x{:08X}; refusing to restore",
+            detour.site_va
+        ));
+    }
+    verify_entry_jump(detour.site_va, &current, detour.hook_va)
+        .map_err(|error| format!("refusing to restore detour: {error}"))?;
     with_slot_protection(|| -> Result<(), String> {
         // SAFETY: `site_va` still covers the saved window written by the installer.
         let _guard = unsafe {
@@ -215,8 +209,14 @@ fn install_stub_hook(
     let prepared = prepare_trampoline(site_va, prefix, 5, &mut page)?;
     let stub = page.alloc_slice(STUB_CAPACITY)?;
     let stub_va = stub as u32;
-    let stub_bytes = build_stub(seam_id(seam), abi, stub_va, dispatcher_va, prepared.trampoline_va)
-        .map_err(|err| format!("cannot emit dispatch stub for '{seam}': {err}"))?;
+    let stub_bytes = build_stub(
+        seam_id(seam),
+        abi,
+        stub_va,
+        dispatcher_va,
+        prepared.trampoline_va,
+    )
+    .map_err(|err| format!("cannot emit dispatch stub for '{seam}': {err}"))?;
     if stub_bytes.len() > STUB_CAPACITY {
         return Err(format!("dispatch stub for '{seam}' is too large"));
     }
@@ -232,6 +232,7 @@ fn install_stub_hook(
         stolen_len: prepared.stolen_len,
         original: prepared.original,
         trampoline_va: prepared.trampoline_va,
+        hook_va: stub_va,
     });
     Ok(())
 }
@@ -345,6 +346,7 @@ pub(crate) fn install_override_hook(
         stolen_len: prepared.stolen_len,
         original: prepared.original,
         trampoline_va: prepared.trampoline_va,
+        hook_va: stub_va,
     });
     Ok(())
 }
@@ -359,7 +361,17 @@ pub(crate) fn uninstall_hook(seam: RegionSeam) -> Result<(), String> {
         };
         installed.remove(index)
     };
-    restore_site(&record)
+    restore_site(&record).inspect_err(|_| {
+        // Keep the install record when the site was re-pointed or reverted so a later attempt can
+        // observe the foreign writer instead of losing ownership information.
+        INSTALLED.lock().push(InstalledDetour {
+            site_va: record.site_va,
+            stolen_len: record.stolen_len,
+            original: record.original.clone(),
+            trampoline_va: record.trampoline_va,
+            hook_va: record.hook_va,
+        });
+    })
 }
 
 fn seam_site(seam: RegionSeam) -> u32 {
@@ -375,11 +387,11 @@ fn seam_site(seam: RegionSeam) -> u32 {
 
 fn deny_for(abi: SeamAbi) -> Option<DenyReturn> {
     match abi {
-        SeamAbi::ThiscallVoid { .. } => Some(DenyReturn::Void),
-        SeamAbi::ThiscallEax { .. } => Some(DenyReturn::Eax(0)),
+        SeamAbi::ThiscallVoid { .. } | SeamAbi::CdeclVoid { .. } => Some(DenyReturn::Void),
+        SeamAbi::ThiscallEax { .. } | SeamAbi::StdcallEax { .. } => Some(DenyReturn::Eax(0)),
         SeamAbi::ThiscallSt0 { .. } => Some(DenyReturn::St0Zero),
         // A 64-bit `EDX:EAX` deny needs both registers set; keep it fail-closed until needed.
-        SeamAbi::ThiscallEdxEax { .. } | SeamAbi::Unknown => None,
+        SeamAbi::ThiscallEdxEax { .. } | SeamAbi::CdeclF64 | SeamAbi::Unknown => None,
     }
 }
 
@@ -406,7 +418,7 @@ extern "C" fn pre_dispatch(seam_id: u32) -> u32 {
     let Some(handler) = handlers.get(seam) else {
         return 0;
     };
-    match handler.pre(seam) {
+    match handler.pre(crate::hooks::EngineSeam::Region(seam)) {
         PreVerdict::Allow => 0,
         PreVerdict::Deny => 1,
     }
@@ -428,7 +440,7 @@ extern "C" fn post_dispatch(seam_id: u32, result: u32) -> u32 {
         low: result,
         high: 0,
     };
-    match handler.post(seam, native) {
+    match handler.post(crate::hooks::EngineSeam::Region(seam), native) {
         PostVerdict::Keep => result,
         PostVerdict::Replace(NativeReturn::ThiscallEdxEax { low, .. }) => low,
         _ => result,

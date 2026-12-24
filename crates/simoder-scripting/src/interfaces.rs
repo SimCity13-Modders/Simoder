@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{ModIdentity, ScriptError};
 
+/// Canonical interface name used by an unnamed legacy `api.interfaces.export(methods)` call.
+///
+/// Base-owned mods historically exported one unnamed interface per mod; the host registry keys
+/// interfaces by `(owner_mod_id, name)`, so the Base bridge mirrors unnamed exports under this
+/// reserved name while retaining the legacy name-agnostic lookup path.
+pub const DEFAULT_INTERFACE_NAME: &str = "default";
+
 /// Verified owner-namespaced interface identifier (`"<owner_mod_id>:<interface_name>"`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct InterfaceKey {
@@ -29,10 +36,7 @@ impl InterfaceKey {
                 "interface owner mod ID and name must not be empty".into(),
             ));
         }
-        if name.contains(':')
-            || name.contains('/')
-            || name.chars().any(char::is_whitespace)
-        {
+        if name.contains(':') || name.contains('/') || name.chars().any(char::is_whitespace) {
             return Err(ScriptError::EventError(format!(
                 "invalid interface name '{name}': must not contain ':', '/', or whitespace"
             )));
@@ -103,6 +107,39 @@ impl InterfaceRegistry {
         Ok(desc)
     }
 
+    /// Register or replace one named interface for `owner`, allowing same-generation replacement.
+    ///
+    /// The Base host bridge mirrors `api.interfaces.export` through this entry: Base permits a
+    /// mod to re-export its method table in the same generation, so the authoritative registry must
+    /// replace the previous descriptor instead of rejecting it.
+    pub fn upsert(
+        &mut self,
+        owner: ModIdentity,
+        name: &str,
+        version: u32,
+        methods: Vec<String>,
+    ) -> Result<InterfaceDescriptor, ScriptError> {
+        if version == 0 {
+            return Err(ScriptError::EventError(
+                "interface version must be >= 1".into(),
+            ));
+        }
+        if methods.is_empty() || methods.iter().any(|m| m.trim().is_empty()) {
+            return Err(ScriptError::EventError(
+                "interface must declare at least one non-empty method".into(),
+            ));
+        }
+        let key = InterfaceKey::new(owner.mod_id.clone(), name)?;
+        let desc = InterfaceDescriptor {
+            owner,
+            name: name.to_owned(),
+            version,
+            methods: methods.into_iter().collect(),
+        };
+        self.entries.insert(key, desc.clone());
+        Ok(desc)
+    }
+
     /// Resolve a live interface by `(target_mod_id, name)` with optional minimum version check.
     pub fn resolve(
         &self,
@@ -135,5 +172,48 @@ impl InterfaceRegistry {
     /// Retire all interfaces registered by `owner` when its generation is unloaded or replaced.
     pub fn retire_generation(&mut self, owner: &ModIdentity) {
         self.entries.retain(|_, desc| &desc.owner != owner);
+    }
+
+    /// Retire every interface owned by `owner_mod_id` across all generations.
+    ///
+    /// Used when a Base-hosted mod is revoked or a reload commits: the host registry must not
+    /// retain an entry from a superseded generation.
+    pub fn retire_owner(&mut self, owner_mod_id: &str) {
+        self.entries
+            .retain(|_, desc| desc.owner.mod_id != owner_mod_id);
+    }
+
+    /// Remove and return every interface owned by `owner_mod_id` so a staged reload can restore
+    /// the previous generation if the candidate is rejected.
+    pub fn take_owner(&mut self, owner_mod_id: &str) -> Vec<InterfaceDescriptor> {
+        let keys: Vec<InterfaceKey> = self
+            .entries
+            .iter()
+            .filter(|(_, desc)| desc.owner.mod_id == owner_mod_id)
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.entries.remove(&key))
+            .collect()
+    }
+
+    /// Re-insert previously taken descriptors, replacing any current entries for their keys.
+    ///
+    /// Restores the exact previous owners and versions after a rejected staged reload.
+    pub fn restore(&mut self, descriptors: Vec<InterfaceDescriptor>) {
+        for desc in descriptors {
+            if let Ok(key) = InterfaceKey::new(desc.owner.mod_id.clone(), desc.name.clone()) {
+                self.entries.insert(key, desc);
+            }
+        }
+    }
+
+    /// Snapshot all descriptors owned by `owner_mod_id` without mutating the registry.
+    pub fn owner_snapshot(&self, owner_mod_id: &str) -> Vec<InterfaceDescriptor> {
+        self.entries
+            .values()
+            .filter(|desc| desc.owner.mod_id == owner_mod_id)
+            .cloned()
+            .collect()
     }
 }

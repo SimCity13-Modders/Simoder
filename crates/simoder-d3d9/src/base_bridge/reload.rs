@@ -115,12 +115,7 @@ impl LuauModLifecycle {
     }
 
     /// Run one lifecycle callback with the shared per-callback budget as an interrupt.
-    fn run_bounded(
-        lua: &Lua,
-        mod_id: &str,
-        hook: &str,
-        call: impl FnOnce() -> mlua::Result<()>,
-    ) {
+    fn run_bounded(lua: &Lua, mod_id: &str, hook: &str, call: impl FnOnce() -> mlua::Result<()>) {
         let budget = u64::from(simoder_scripting::config::DEFAULT_CALLBACK_BUDGET_MS);
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
         let hook_name = hook.to_owned();
@@ -136,7 +131,11 @@ impl LuauModLifecycle {
         let result = call();
         lua.remove_interrupt();
         if let Err(error) = result {
-            log_mod_runtime(mod_id, LogLevel::Warning, &format!("{hook} failed: {error}"));
+            log_mod_runtime(
+                mod_id,
+                LogLevel::Warning,
+                &format!("{hook} failed: {error}"),
+            );
         }
     }
 }
@@ -172,6 +171,41 @@ fn log_mod_runtime(mod_id: &str, level: LogLevel, message: &str) {
 #[cfg(any(not(windows), test))]
 fn log_mod_runtime(_mod_id: &str, _level: LogLevel, _message: &str) {}
 
+/// Remove every hook record owned by a generation older than `keep_generation` after a successful
+/// reload. Adopted records owned by the new generation remain; adopted chains handed back to an
+/// even older generation are retired in descending generation order so no superseded callback
+/// survives the reload. A failed native uninstall keeps its record and is logged, never retried in
+/// a tight loop.
+fn retire_older_generation_hooks(mod_id: &str, keep_generation: u64) {
+    let registry = crate::hooks::global_hook_registry();
+    for _ in 0..64 {
+        let Some(oldest) = registry
+            .list()
+            .iter()
+            .filter(|record| {
+                record.owner.mod_id == mod_id
+                    && record.owner.generation < keep_generation
+                    && record.kind.is_mod_kind()
+                    && !record.owner.is_loader()
+            })
+            .map(|record| record.owner.generation)
+            .max()
+        else {
+            return;
+        };
+        if registry.uninstall_generation(mod_id, oldest) == 0 {
+            log_mod_runtime(
+                mod_id,
+                LogLevel::Warning,
+                &format!(
+                    "hot reload could not retire generation {oldest} hooks; the registry kept their records"
+                ),
+            );
+            return;
+        }
+    }
+}
+
 impl BaseRuntimeHost {
     /// Store or replace the lifecycle callbacks of `mod_id` after a successful enable/reload.
     ///
@@ -188,7 +222,11 @@ impl BaseRuntimeHost {
             lifecycle.clear(lua);
             return;
         }
-        if let Some(previous) = self.mod_lifecycles.lock().insert(mod_id.to_owned(), lifecycle) {
+        if let Some(previous) = self
+            .mod_lifecycles
+            .lock()
+            .insert(mod_id.to_owned(), lifecycle)
+        {
             previous.clear(lua);
         }
     }
@@ -251,6 +289,15 @@ impl BaseRuntimeHost {
     /// Stage every mod registration and replace native effects only after the caller
     /// rechecks the effective package and accepts the complete draft. Rejection retains the
     /// previous resolver, catalog, callbacks, visible UI and keybinds.
+    /// Reload one Luau mod generation, unless the mod declares a region.
+    ///
+    /// A mod whose root declares a region (legacy `region.toon` or schema-4 `mod.toml`) is refused
+    /// **before** any staging work: the live generation, its callbacks and the owner's region
+    /// profiles stay untouched, nothing is executed and the named
+    /// [`REGION_HOT_RELOAD_REFUSED`] reason is returned for the
+    /// caller to log. This is the fail-closed guard until region reload lands; see
+    /// `region_reload`. Non-region mods (including schema-2/3 script, UI and prop mods
+    /// without `region.toon`) keep the normal reload path.
     pub fn reload_luau_mod(
         &self,
         mod_id: &str,
@@ -259,13 +306,27 @@ impl BaseRuntimeHost {
         entry: &Path,
         publish: impl FnOnce(ModReloadDraft) -> Result<(), String>,
     ) -> Result<(), String> {
+        // Fail closed BEFORE reading scripts, staging a draft, executing `onEnable`, swapping
+        // catalogs or publishing a profile replacement: a reload of a region-declaring mod would
+        // exact-replace the owner's profiles and prune the declared region profile.
+        if let Some(reason) =
+            super::region_reload::region_reload_decision(root).refusal_reason(mod_id)
+        {
+            return Err(reason);
+        }
         let scripts_root = root.join("scripts");
         let (scripts, key) = if let Ok(relative) = entry.strip_prefix(&scripts_root) {
             let key = relative.with_extension("");
-            (read_luau_scripts_tree(&scripts_root)?, key.to_str().ok_or("non-UTF-8 script entry")?.replace('\\', "/"))
+            (
+                read_luau_scripts_tree(&scripts_root)?,
+                key.to_str()
+                    .ok_or("non-UTF-8 script entry")?
+                    .replace('\\', "/"),
+            )
         } else {
-            let metadata = fs::symlink_metadata(entry).map_err(|error| error.to_string())?;
-            if !entry.starts_with(root) || !metadata.is_file() || metadata.file_type().is_symlink() {
+            let metadata = simoder_formats::reject_reparse_or_symlink(entry)
+                .map_err(|error| error.to_string())?;
+            if !entry.starts_with(root) || !metadata.is_file() {
                 return Err("invalid standalone mod entry".into());
             }
             let source = fs::read_to_string(entry).map_err(|error| error.to_string())?;
@@ -273,20 +334,35 @@ impl BaseRuntimeHost {
         };
         let locale = self.runtime.get_ui_observation().locale;
         let catalog = load_mod_catalog(mod_id, root, &locale)?;
+        let aliases = crate::prop_host::aliases::load_optional_script_symbol_aliases(root);
         let lua = self.lua.lock();
         for (key, source) in &scripts {
-            lua.load(source).set_name(key).into_function().map_err(|error| error.to_string())?;
+            lua.load(source)
+                .set_name(key)
+                .into_function()
+                .map_err(|error| error.to_string())?;
         }
         let loader = ModuleLoaderState::for_mod(scripts, mod_id);
         loader.lock().assets = crate::script_assets::load(root)?;
-        let services = lua.globals().get::<Table>("__simoder_base_exports")
-            .and_then(|exports| exports.get::<Table>("services")).map_err(|error| error.to_string())?;
-        let stage_ui = services.get::<Table>("ui-manager")
+        let services = lua
+            .globals()
+            .get::<Table>("__simoder_base_exports")
+            .and_then(|exports| exports.get::<Table>("services"))
+            .map_err(|error| error.to_string())?;
+        let stage_ui = services
+            .get::<Table>("ui-manager")
             .and_then(|service| service.get::<Function>("stageReloadPatches"))
             .map_err(|error| format!("missing Base UI reload contract: {error}"))?;
         let mut finishes = Vec::new();
-        for name in ["mod-interfaces", "ui-manager", "window-manager", "dev-tools", "keybind-dispatcher"] {
-            let result = services.get::<Table>(name)
+        for name in [
+            "mod-interfaces",
+            "ui-manager",
+            "window-manager",
+            "dev-tools",
+            "keybind-dispatcher",
+        ] {
+            let result = services
+                .get::<Table>(name)
                 .and_then(|service| service.get::<Function>("beginReload"))
                 .and_then(|begin| begin.call::<Function>(mod_id));
             match result {
@@ -297,11 +373,19 @@ impl BaseRuntimeHost {
                 }
             }
         }
-        let old_catalog = self.catalogs.lock().insert(mod_id.to_owned(), (root.to_owned(), locale, catalog));
+        let old_catalog = self
+            .catalogs
+            .lock()
+            .insert(mod_id.to_owned(), (root.to_owned(), locale, catalog));
+        // Remove the old shared-registry entries while staging so external callers cannot
+        // resolve a generation that is being replaced; restore them if the candidate fails.
+        let interface_snapshot = self.take_owner_interfaces(mod_id);
         *self.reload_draft.lock() = Some(ModReloadDraft::new(mod_id, generation));
         Self::bound_candidate_execution(&lua);
         let mut pending_lifecycle = None;
-        let initialized = self.initialize_mod(&lua, mod_id, mod_id, generation, &loader, &key, "onEnable");
+        let initialized = self.initialize_mod(
+            &lua, mod_id, mod_id, generation, &loader, &key, "onEnable", &aliases,
+        );
         let initialized_engine_owner = initialized.is_ok();
         let prepared = match initialized {
             Ok(lifecycle) => {
@@ -312,9 +396,11 @@ impl BaseRuntimeHost {
         };
         lua.remove_interrupt();
         let draft = self.reload_draft.lock().take();
-        let published = prepared.and_then(|()| publish(draft.ok_or("missing native reload draft")?));
+        let published =
+            prepared.and_then(|()| publish(draft.ok_or("missing native reload draft")?));
         if initialized_engine_owner {
-            self.engine_subscriptions.finish(mod_id, generation, published.is_ok());
+            self.engine_subscriptions
+                .finish(mod_id, generation, published.is_ok());
         }
         if let Err(error) = published {
             if let Some(lifecycle) = pending_lifecycle {
@@ -327,9 +413,18 @@ impl BaseRuntimeHost {
                 catalogs.remove(mod_id);
             }
             drop(catalogs);
+            // Discard any registry entries the rejected candidate registered, then restore the
+            // previous generation's entries.
+            self.retire_owner_interfaces(mod_id);
+            self.restore_owner_interfaces(interface_snapshot);
             finish_services(finishes, false)?;
             return Err(error);
         }
+        // Retire every superseded generation's non-adopted hooks now that the new generation is
+        // published. Records adopted by the new generation stay owned by it; older non-adopted
+        // records (including adopted chains handed back to an older generation) are removed so
+        // stale callbacks can neither run nor linger as unremovable foreign records.
+        retire_older_generation_hooks(mod_id, generation);
         if let Some(lifecycle) = pending_lifecycle {
             self.install_mod_lifecycle(&lua, mod_id, lifecycle);
         }

@@ -144,6 +144,18 @@ fn probe_directory(
     directory: &Path,
     known_vanilla_digests: &HashSet<String>,
 ) -> Result<DiscoveredCandidate, FailedDirectory> {
+    // Schema 4 region mods (`mod.toml` schemaVersion = 4, contract = "simoder.region") do not use
+    // the generic Schema 2/3 manifest parser: their manifest is `schemaVersion`/`contract`/
+    // `[[regions]]` only. Discover them by the shared route detector so `enabled_mod_directories()`
+    // hands the directory to the region declaration loader.
+    if crate::schema4::detect_mod_route(directory).is_schema4() {
+        let (definition, fingerprint) = manifest::load_schema4_candidate(directory)
+            .map_err(|err| FailedDirectory::from_error(directory, err))?;
+        return Ok(DiscoveredCandidate {
+            definition,
+            fingerprint,
+        });
+    }
     let (definition, fingerprint) = manifest::load_stable_candidate(directory)
         .map_err(|err| FailedDirectory::from_error(directory, err))?;
     assets::validate_no_vanilla_copies(definition.new_assets(), known_vanilla_digests)

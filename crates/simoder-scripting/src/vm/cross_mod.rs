@@ -103,6 +103,21 @@ pub trait CrossModHost: Send + Sync {
 
     /// Retire a proxy node allocated by `alloc_proxy` once the caller's sync completes.
     fn retire_proxy(&self, handle: &ProxyHandle);
+
+    /// Re-enter `owner`'s isolated VM for one native seam hook callback.
+    ///
+    /// Implementations must fail closed when the VM is retired or already busy on this
+    /// thread; a hook callback is never queued or run on another VM.
+    fn invoke_native_hook(
+        &self,
+        owner: &ModIdentity,
+        callback_id: &str,
+    ) -> Result<(), ScriptError> {
+        let _ = (owner, callback_id);
+        Err(ScriptError::SchedulerError(
+            "native seam hook callback re-entry is unavailable in this host".into(),
+        ))
+    }
 }
 
 /// Optional external dispatcher allowing [`crate::ScriptScheduler`] to interoperate with

@@ -1,331 +1,631 @@
-//! Lightweight, safe ZIP archive parser and extractor supporting Store (0) and Deflate (8).
+//! Safe ZIP archive extraction for Simoder bootstrap and Base mod updates.
+//!
+//! ZIP parsing, decompression, CRC validation and central-directory handling are delegated to the
+//! `zip` crate (Store and Deflate only). This module keeps only the validation policy specific to
+//! Simoder: bounded entry count and uncompressed size, fail-closed Zip64 refusal, refusal of
+//! encrypted/symlink/special/duplicate/overlapping entries, safe relative extraction paths through
+//! [`simoder_core::RelativePosixPath`], GitHub single-root stripping, and reparse-point-safe
+//! destination creation.
 
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::path::{Component, Path, PathBuf};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
-use flate2::{CrcReader, read::DeflateDecoder};
+use simoder_core::RelativePosixPath;
+use zip::CompressionMethod;
+use zip::read::ZipArchive;
 
-#[derive(Debug)]
-struct CentralDirectoryEntry {
-    compression_method: u16,
-    expected_crc32: u32,
-    compressed_size: u64,
-    uncompressed_size: u64,
-    local_header_offset: u64,
-    file_name: String,
-}
+/// Maximum number of entries accepted in one archive.
+const MAX_ZIP_ENTRIES: usize = 16_384;
+/// Maximum uncompressed size of a single extracted entry (256 MiB).
+const MAX_ENTRY_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum total uncompressed bytes extracted from one archive (512 MiB).
+const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Report a Zip64 marker that makes a field unsupported instead of silently truncated.
-///
-/// The end-of-central-directory and per-entry fields use `0xFFFF`/`0xFFFF_FFFF` as "read the Zip64
-/// record" markers. This extractor does not read Zip64 records, so a marker has to fail loudly: before
-/// this check the archive was read as if it had at most 65 535 entries and 32-bit offsets, which truncated
-/// larger archives without any diagnostic.
-fn zip64_marker(value: u64, marker: u64, field: &'static str) -> Option<String> {
-    (value == marker).then(|| {
-        format!("{field} requires the Zip64 record, which this extractor does not read")
-    })
+/// One validated archive entry ready for extraction.
+struct PlannedEntry {
+    /// Central-directory index passed to [`ZipArchive::by_index`].
+    index: usize,
+    /// Safe relative path inside `target_dir`.
+    path: RelativePosixPath,
+    /// Whether the entry creates a directory instead of a file.
+    is_dir: bool,
+    /// Declared uncompressed size (files only).
+    size: u64,
 }
 
 /// Extract all entries from a ZIP archive at `zip_path` into `target_dir`.
-/// Validates against directory traversal (Zip Slip vulnerability).
 ///
-/// Supports Store (0) and Deflate (8) entries. Zip64 archives are refused with a diagnostic rather than
-/// read as a truncated 32-bit archive.
-pub fn extract_zip_archive(zip_path: &Path, target_dir: &Path) -> Result<usize, String> {    let mut file = File::open(zip_path)
+/// Supports Store and Deflate entries. Refuses Zip64 archives, encrypted entries, symbolic links
+/// and other special files, duplicate or overlapping entries, archives over the entry/size bounds,
+/// and any entry whose path is not a safe relative POSIX path (Zip Slip). A single common root
+/// folder (as produced by GitHub zipballs) is stripped. The returned count is the number of regular
+/// files extracted.
+///
+/// # Errors
+///
+/// Returns a human-readable diagnostic when the archive is malformed, unsupported, unsafe, or the
+/// destination cannot be created or written safely.
+pub fn extract_zip_archive(zip_path: &Path, target_dir: &Path) -> Result<usize, String> {
+    let mut file = File::open(zip_path)
         .map_err(|e| format!("Failed opening zip file '{}': {e}", zip_path.display()))?;
+    refuse_zip64(&mut file, zip_path)?;
 
-    let file_len = file
-        .seek(SeekFrom::End(0))
-        .map_err(|e| format!("Failed seeking zip file: {e}"))?;
+    let archive_label = zip_path.display();
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive '{archive_label}': {e}"))?;
 
-    if file_len < 22 {
-        return Err("File is too small to be a valid ZIP archive".into());
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!(
+            "Unsupported ZIP archive: {} entries exceeds limit of {MAX_ZIP_ENTRIES}",
+            archive.len()
+        ));
     }
-
-    // Locate End of Central Directory Record (EOCD).
-    // The EOCD record is 22 bytes, plus up to 65535 bytes of optional comment.
-    let max_search = (file_len as usize).min(65535 + 22);
-    let search_start = file_len - max_search as u64;
-    file.seek(SeekFrom::Start(search_start))
-        .map_err(|e| format!("Failed seeking for EOCD: {e}"))?;
-
-    let mut search_buf = vec![0u8; max_search];
-    file.read_exact(&mut search_buf)
-        .map_err(|e| format!("Failed reading search buffer for EOCD: {e}"))?;
-
-    let eocd_signature = [0x50, 0x4b, 0x05, 0x06];
-    let mut eocd_pos_in_buf = None;
-    for i in (0..=search_buf.len() - 22).rev() {
-        if search_buf[i..i + 4] == eocd_signature {
-            eocd_pos_in_buf = Some(i);
-            break;
-        }
+    if archive.has_duplicate_names() {
+        return Err("Unsupported ZIP archive: duplicate entry names".into());
     }
-
-    let eocd_offset = eocd_pos_in_buf
-        .ok_or_else(|| "Could not locate ZIP End of Central Directory (EOCD) signature".to_string())?;
-
-    let mut cursor = Cursor::new(&search_buf[eocd_offset..]);
-    let mut sig = [0u8; 4];
-    cursor.read_exact(&mut sig).map_err(|e| e.to_string())?;
-    let mut disk_num = [0u8; 2];
-    cursor.read_exact(&mut disk_num).map_err(|e| e.to_string())?;
-    let mut cd_disk = [0u8; 2];
-    cursor.read_exact(&mut cd_disk).map_err(|e| e.to_string())?;
-    let mut disk_entries = [0u8; 2];
-    cursor.read_exact(&mut disk_entries).map_err(|e| e.to_string())?;
-    let mut total_entries_bytes = [0u8; 2];
-    cursor.read_exact(&mut total_entries_bytes).map_err(|e| e.to_string())?;
-    let total_entries = u16::from_le_bytes(total_entries_bytes) as usize;
-
-    let mut cd_size_bytes = [0u8; 4];
-    cursor.read_exact(&mut cd_size_bytes).map_err(|e| e.to_string())?;
-    let cd_size = u32::from_le_bytes(cd_size_bytes) as u64;
-
-    let mut cd_offset_bytes = [0u8; 4];
-    cursor.read_exact(&mut cd_offset_bytes).map_err(|e| e.to_string())?;
-    let cd_offset = u32::from_le_bytes(cd_offset_bytes) as u64;
-
-    if let Some(reason) = zip64_marker(total_entries as u64, u16::MAX as u64, "entry count")
-        .or_else(|| zip64_marker(cd_size, u32::MAX as u64, "central directory size"))
-        .or_else(|| zip64_marker(cd_offset, u32::MAX as u64, "central directory offset"))
+    if archive
+        .has_overlapping_entries()
+        .map_err(|e| format!("Invalid ZIP archive '{archive_label}': {e}"))?
     {
-        return Err(format!("Unsupported ZIP archive: {reason}"));
+        return Err("Unsupported ZIP archive: overlapping entry data".into());
     }
 
-    // Read Central Directory entries.
-    file.seek(SeekFrom::Start(cd_offset))
-        .map_err(|e| format!("Failed seeking to Central Directory at {cd_offset}: {e}"))?;
-
-    let mut entries = Vec::with_capacity(total_entries);
-    for _ in 0..total_entries {
-        let mut header = [0u8; 46];
-        file.read_exact(&mut header)
-            .map_err(|e| format!("Failed reading Central Directory header: {e}"))?;
-
-        if header[0..4] != [0x50, 0x4b, 0x01, 0x02] {
-            return Err("Invalid Central Directory header signature".into());
+    // First pass: validate every entry's metadata and collect names for root detection.
+    let mut raw_entries: Vec<(String, bool, u64)> = Vec::with_capacity(archive.len());
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|e| format!("Invalid ZIP entry #{index} in '{archive_label}': {e}"))?;
+        let raw_name = entry
+            .name()
+            .map_err(|e| format!("Invalid ZIP entry #{index} name: {e}"))?
+            .into_owned();
+        if entry.encrypted() {
+            return Err(format!(
+                "Unsupported ZIP entry '{raw_name}': encrypted entries are not supported"
+            ));
         }
-
-        let compression = u16::from_le_bytes([header[10], header[11]]);
-        let expected_crc32 = u32::from_le_bytes([header[16], header[17], header[18], header[19]]);
-        let comp_size = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as u64;
-        let uncomp_size = u32::from_le_bytes([header[24], header[25], header[26], header[27]]) as u64;
-        let name_len = u16::from_le_bytes([header[28], header[29]]) as usize;
-        let extra_len = u16::from_le_bytes([header[30], header[31]]) as usize;
-        let comment_len = u16::from_le_bytes([header[32], header[33]]) as usize;
-        let local_hdr_offset = u32::from_le_bytes([header[42], header[43], header[44], header[45]]) as u64;
-
-        let mut name_bytes = vec![0u8; name_len];
-        file.read_exact(&mut name_bytes)
-            .map_err(|e| format!("Failed reading entry name: {e}"))?;
-        let file_name = String::from_utf8_lossy(&name_bytes).replace('\\', "/");
-
-        // Skip extra field + comment.
-        if extra_len + comment_len > 0 {
-            file.seek(SeekFrom::Current((extra_len + comment_len) as i64))
-                .map_err(|e| format!("Failed skipping extra/comment in CD: {e}"))?;
+        if raw_name.contains('\\') {
+            return Err(format!(
+                "Unsafe ZIP entry path '{raw_name}': backslashes are not allowed"
+            ));
         }
+        if entry.is_symlink() || is_special_file_mode(entry.unix_mode()) {
+            return Err(format!(
+                "Unsupported ZIP entry '{raw_name}': links and special files are not allowed"
+            ));
+        }
+        let is_dir = entry.is_dir() || raw_name.ends_with('/');
+        let size = entry.size();
+        if !is_dir {
+            if size > MAX_ENTRY_UNCOMPRESSED_BYTES {
+                return Err(format!(
+                    "Unsupported ZIP entry '{raw_name}': declared size {size} exceeds limit of {MAX_ENTRY_UNCOMPRESSED_BYTES} bytes"
+                ));
+            }
+            match entry.compression() {
+                CompressionMethod::Stored | CompressionMethod::Deflated => {}
+                other => {
+                    return Err(format!(
+                        "Unsupported ZIP entry '{raw_name}': compression method {other:?} is not Store or Deflate"
+                    ));
+                }
+            }
+        }
+        raw_entries.push((raw_name, is_dir, size));
+    }
 
-        entries.push(CentralDirectoryEntry {
-            compression_method: compression,
-            expected_crc32,
-            compressed_size: comp_size,
-            uncompressed_size: uncomp_size,
-            local_header_offset: local_hdr_offset,
-            file_name,
+    let common_root = find_common_root(&raw_entries);
+
+    // Second pass: map entry names to safe relative paths and enforce the total size bound.
+    let mut plans = Vec::with_capacity(raw_entries.len());
+    let mut total_size = 0u64;
+    for (index, (raw_name, is_dir, size)) in raw_entries.iter().enumerate() {
+        let relative = relative_entry_name(raw_name, common_root.as_deref());
+        if relative.is_empty() {
+            continue;
+        }
+        let path_text = if *is_dir {
+            relative.strip_suffix('/').unwrap_or(relative)
+        } else {
+            relative
+        };
+        if path_text.is_empty() {
+            return Err(format!(
+                "Unsafe ZIP entry path '{raw_name}': path resolves to no component"
+            ));
+        }
+        let path = RelativePosixPath::parse(path_text)
+            .map_err(|err| format!("Unsafe ZIP entry path '{raw_name}': {err}"))?;
+        if !is_dir {
+            total_size = total_size
+                .checked_add(*size)
+                .ok_or_else(|| "Unsupported ZIP archive: uncompressed size overflow".to_string())?;
+            if total_size > MAX_TOTAL_UNCOMPRESSED_BYTES {
+                return Err(format!(
+                    "Unsupported ZIP archive: total uncompressed size {total_size} exceeds limit of {MAX_TOTAL_UNCOMPRESSED_BYTES} bytes"
+                ));
+            }
+        }
+        plans.push(PlannedEntry {
+            index,
+            path,
+            is_dir: *is_dir,
+            size: *size,
         });
     }
 
-    for entry in &entries {
-        if let Some(reason) = zip64_marker(
-            entry.compressed_size,
-            u32::MAX as u64,
-            "compressed size",
-        )
-        .or_else(|| {
-            zip64_marker(entry.uncompressed_size, u32::MAX as u64, "uncompressed size")
-        })
-        .or_else(|| {
-            zip64_marker(
-                entry.local_header_offset,
-                u32::MAX as u64,
-                "local header offset",
+    ensure_target_dir(target_dir)?;
+
+    let mut extracted_count = 0usize;
+    for plan in &plans {
+        if plan.is_dir {
+            ensure_directory_chain(target_dir, &plan.path)?;
+            continue;
+        }
+        let dest = prepare_file_destination(target_dir, &plan.path)?;
+        let mut entry = archive.by_index(plan.index).map_err(|e| {
+            format!(
+                "Failed reading ZIP entry '{}' from '{archive_label}': {e}",
+                plan.path.as_str()
             )
-        }) {
+        })?;
+        let mut out = File::create(&dest)
+            .map_err(|e| format!("Failed creating output file '{}': {e}", dest.display()))?;
+        let written = io::copy(&mut entry, &mut out).map_err(|e| {
+            let _ = fs::remove_file(&dest);
+            format!("Failed extracting '{}': {e}", plan.path.as_str())
+        })?;
+        if written != plan.size {
+            let _ = fs::remove_file(&dest);
             return Err(format!(
-                "Unsupported ZIP entry '{}': {reason}",
-                entry.file_name
+                "Integrity check failed for '{}': expected {} bytes, wrote {written}",
+                plan.path.as_str(),
+                plan.size
             ));
         }
-    }
-
-    // Determine if the archive has a single common root folder (e.g. `Simoder-Base-main/` from GitHub ZIP export).
-    let common_root = find_common_root_prefix(&entries);
-
-    fs::create_dir_all(target_dir)
-        .map_err(|e| format!("Failed creating target directory '{}': {e}", target_dir.display()))?;
-
-    let mut extracted_count = 0;
-
-    for entry in entries {
-        let relative_str = if let Some(root) = &common_root {
-            if entry.file_name == *root || entry.file_name == format!("{root}/") {
-                continue;
-            }
-            if let Some(stripped) = entry.file_name.strip_prefix(&format!("{root}/")) {
-                stripped
-            } else {
-                &entry.file_name
-            }
-        } else {
-            &entry.file_name
-        };
-
-        if relative_str.is_empty() {
-            continue;
-        }
-
-        let is_dir = relative_str.ends_with('/');
-        let safe_rel_path = sanitize_relative_path(relative_str)?;
-        let dest_full_path = target_dir.join(&safe_rel_path);
-
-        if is_dir {
-            fs::create_dir_all(&dest_full_path)
-                .map_err(|e| format!("Failed creating dir '{}': {e}", dest_full_path.display()))?;
-            continue;
-        }
-
-        if let Some(parent) = dest_full_path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating parent dir '{}': {e}", parent.display()))?;
-        }
-
-        // Read local file header to find start of compressed data.
-        file.seek(SeekFrom::Start(entry.local_header_offset))
-            .map_err(|e| format!("Failed seeking to local header: {e}"))?;
-
-        let mut loc_hdr = [0u8; 30];
-        file.read_exact(&mut loc_hdr)
-            .map_err(|e| format!("Failed reading local header: {e}"))?;
-
-        if loc_hdr[0..4] != [0x50, 0x4b, 0x03, 0x04] {
-            return Err(format!(
-                "Invalid local file header signature for '{}'",
-                entry.file_name
-            ));
-        }
-
-        let loc_name_len = u16::from_le_bytes([loc_hdr[26], loc_hdr[27]]) as i64;
-        let loc_extra_len = u16::from_le_bytes([loc_hdr[28], loc_hdr[29]]) as i64;
-        file.seek(SeekFrom::Current(loc_name_len + loc_extra_len))
-            .map_err(|e| format!("Failed seeking past local extra: {e}"))?;
-
-        let mut out_file = File::create(&dest_full_path)
-            .map_err(|e| format!("Failed creating output file '{}': {e}", dest_full_path.display()))?;
-
-        let (actual_crc, actual_size) = match entry.compression_method {
-            0 => {
-                let mut reader = CrcReader::new((&mut file).take(entry.compressed_size));
-                let written = std::io::copy(&mut reader, &mut out_file)
-                    .map_err(|e| format!("Failed copying uncompressed data for '{}': {e}", relative_str))?;
-                (reader.crc().sum(), written)
-            }
-            8 => {
-                let reader = (&mut file).take(entry.compressed_size);
-                let mut decoder = CrcReader::new(DeflateDecoder::new(reader));
-                let written = std::io::copy(&mut decoder, &mut out_file)
-                    .map_err(|e| format!("Failed decompressing deflate data for '{}': {e}", relative_str))?;
-                (decoder.crc().sum(), written)
-            }
-            other => {
-                return Err(format!(
-                    "Unsupported compression method {other} in entry '{}'",
-                    entry.file_name
-                ));
-            }
-        };
-
-        if actual_size != entry.uncompressed_size || actual_crc != entry.expected_crc32 {
-            let _ = fs::remove_file(&dest_full_path);
-            return Err(format!(
-                "Integrity check failed for '{}': expected size={} crc={:#010x}, got size={} crc={:#010x}",
-                relative_str, entry.uncompressed_size, entry.expected_crc32, actual_size, actual_crc
-            ));
-        }
-
         extracted_count += 1;
     }
-
     Ok(extracted_count)
 }
 
-fn find_common_root_prefix(entries: &[CentralDirectoryEntry]) -> Option<String> {
-    if entries.is_empty() {
-        return None;
+/// Refuse Zip64 archives before the `zip` crate accepts them.
+///
+/// The previous hand parser only read 32-bit end-of-central-directory fields and refused Zip64
+/// sentinel markers rather than silently truncating. This wrapper keeps that fail-closed policy:
+/// only the EOCD record and the Zip64 locator immediately before it are inspected; full central
+/// directory parsing remains owned by `zip`.
+fn refuse_zip64(file: &mut File, zip_path: &Path) -> Result<(), String> {
+    const EOCD_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const ZIP64_LOCATOR_SIGNATURE: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
+    const EOCD_LEN: usize = 22;
+    const MAX_EOCD_SEARCH: usize = 65_535 + EOCD_LEN;
+
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Failed inspecting zip file '{}': {e}", zip_path.display()))?
+        .len();
+    if file_len < EOCD_LEN as u64 {
+        // Let `zip` report the malformed archive.
+        return Ok(());
     }
-    let first = &entries[0].file_name;
-    let idx = first.find('/')?;
-    let root_cand = &first[..idx];
-    if root_cand.is_empty() {
-        return None;
+    let search_len =
+        usize::try_from(file_len.min(MAX_EOCD_SEARCH as u64)).unwrap_or(MAX_EOCD_SEARCH);
+    let search_start = file_len - search_len as u64;
+    file.seek(SeekFrom::Start(search_start))
+        .map_err(|e| format!("Failed seeking zip file '{}': {e}", zip_path.display()))?;
+    let mut tail = vec![0u8; search_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| format!("Failed reading zip file '{}': {e}", zip_path.display()))?;
+    let Some(eocd_pos) = tail.windows(4).rposition(|window| window == EOCD_SIGNATURE) else {
+        return Ok(());
+    };
+    if tail.len() - eocd_pos < EOCD_LEN {
+        return Ok(());
     }
-    let prefix = format!("{root_cand}/");
-    for e in entries {
-        if !e.file_name.starts_with(&prefix) && e.file_name != root_cand {
-            return None;
-        }
+    let eocd = &tail[eocd_pos..eocd_pos + EOCD_LEN];
+    let total_entries = u16::from_le_bytes([eocd[10], eocd[11]]);
+    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]);
+    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]);
+    if total_entries == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
+        return Err(
+            "Unsupported ZIP archive: entry count, central directory size or offset requires the Zip64 record, which this extractor does not read"
+                .into(),
+        );
     }
-    Some(root_cand.to_string())
+    if eocd_pos >= 20 && tail[eocd_pos - 20..eocd_pos - 16] == ZIP64_LOCATOR_SIGNATURE {
+        return Err(
+            "Unsupported ZIP archive: Zip64 end-of-central-directory locator present, which this extractor does not read"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
-fn sanitize_relative_path(path_str: &str) -> Result<PathBuf, String> {
-    let raw_path = Path::new(path_str);
-    let mut safe_path = PathBuf::new();
-    for comp in raw_path.components() {
-        match comp {
-            Component::Normal(part) => safe_path.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+/// Find a single common root folder shared by every entry, if one exists.
+fn find_common_root(entries: &[(String, bool, u64)]) -> Option<String> {
+    let first = entries.first()?.0.as_str();
+    let (root, _) = first.split_once('/')?;
+    if RelativePosixPath::parse(root).is_err() {
+        return None;
+    }
+    let prefix = format!("{root}/");
+    entries
+        .iter()
+        .all(|(name, _, _)| name.starts_with(&prefix) || name == root)
+        .then(|| root.to_string())
+}
+
+/// Return the entry name relative to the detected common root.
+fn relative_entry_name<'a>(name: &'a str, common_root: Option<&str>) -> &'a str {
+    let Some(root) = common_root else {
+        return name;
+    };
+    if name == root {
+        return "";
+    }
+    match name
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(stripped) => stripped,
+        None => name,
+    }
+}
+
+/// Return `true` for Unix file modes that are neither regular files nor directories.
+fn is_special_file_mode(mode: Option<u32>) -> bool {
+    const S_IFMT: u32 = 0o170000;
+    const S_IFREG: u32 = 0o100000;
+    const S_IFDIR: u32 = 0o040000;
+    match mode {
+        Some(mode) => {
+            let kind = mode & S_IFMT;
+            kind != 0 && kind != S_IFREG && kind != S_IFDIR
+        }
+        None => false,
+    }
+}
+
+/// Create `target_dir` when missing and reject a symlink, reparse point or non-directory target.
+fn ensure_target_dir(target_dir: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target_dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(target_dir).map_err(|e| {
+                format!(
+                    "Failed creating target directory '{}': {e}",
+                    target_dir.display()
+                )
+            })?;
+        }
+        Err(err) => {
+            return Err(format!(
+                "Failed inspecting target directory '{}': {err}",
+                target_dir.display()
+            ));
+        }
+    }
+    let meta = simoder_formats::reject_reparse_or_symlink(target_dir)
+        .map_err(|err| format!("Unsafe target directory '{}': {err}", target_dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "Target '{}' is not a directory",
+            target_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Create and validate every directory component of a validated relative path.
+fn ensure_directory_chain(target_dir: &Path, relative: &RelativePosixPath) -> Result<(), String> {
+    let mut current = target_dir.to_path_buf();
+    for component in relative.as_str().split('/') {
+        current.push(component);
+        ensure_directory_component(&current)?;
+    }
+    Ok(())
+}
+
+/// Create one directory component if missing, rejecting symlinks, reparse points and non-directories.
+fn ensure_directory_component(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let meta = simoder_formats::reject_reparse_or_symlink(path).map_err(|err| {
+                format!("Unsafe extraction directory '{}': {err}", path.display())
+            })?;
+            if !meta.is_dir() {
                 return Err(format!(
-                    "Path traversal attempt detected in archive entry: '{path_str}'"
+                    "Extraction path '{}' exists and is not a directory",
+                    path.display()
                 ));
             }
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(path)
+                .map_err(|e| format!("Failed creating directory '{}': {e}", path.display()))?;
+            let meta = simoder_formats::reject_reparse_or_symlink(path).map_err(|err| {
+                format!("Unsafe extraction directory '{}': {err}", path.display())
+            })?;
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Extraction path '{}' is not a directory",
+                    path.display()
+                ));
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "Failed inspecting extraction directory '{}': {err}",
+                path.display()
+            ));
+        }
     }
-    if safe_path.as_os_str().is_empty() {
-        return Err(format!("Invalid empty path for entry: '{path_str}'"));
+    Ok(())
+}
+
+/// Create and validate parent directories for a file entry, returning its destination path.
+fn prepare_file_destination(
+    target_dir: &Path,
+    relative: &RelativePosixPath,
+) -> Result<PathBuf, String> {
+    let components: Vec<&str> = relative.as_str().split('/').collect();
+    let Some((file_name, parents)) = components.split_last() else {
+        return Err(format!(
+            "Invalid extraction path '{}': no file component",
+            relative.as_str()
+        ));
+    };
+    let mut current = target_dir.to_path_buf();
+    for component in parents {
+        current.push(component);
+        ensure_directory_component(&current)?;
     }
-    Ok(safe_path)
+    let dest = current.join(file_name);
+    match fs::symlink_metadata(&dest) {
+        Ok(_) => {
+            let meta = simoder_formats::reject_reparse_or_symlink(&dest).map_err(|err| {
+                format!("Unsafe extraction destination '{}': {err}", dest.display())
+            })?;
+            if meta.is_dir() {
+                return Err(format!(
+                    "Failed extracting '{}': destination '{}' is a directory",
+                    relative.as_str(),
+                    dest.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!(
+                "Failed inspecting extraction destination '{}': {err}",
+                dest.display()
+            ));
+        }
+    }
+    Ok(dest)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
     use super::*;
 
-    #[test]
-    fn path_sanitizer_rejects_parent_traversal() {
-        assert!(sanitize_relative_path("../escape.exe").is_err());
-        assert!(sanitize_relative_path("foo/../../bar").is_err());
-        assert!(sanitize_relative_path("/etc/passwd").is_err());
-        assert_eq!(
-            sanitize_relative_path("scripts/init.luau").unwrap(),
-            PathBuf::from("scripts/init.luau")
-        );
+    fn stored_options() -> SimpleFileOptions {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
     }
 
-    /// A Zip64 marker used to be read as a plain 16/32-bit value, so a larger archive was silently
-    /// truncated instead of rejected.
+    fn deflated_options() -> SimpleFileOptions {
+        SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)
+    }
+
+    fn zip_with(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (name, data, deflate) in entries {
+            let options = if *deflate {
+                deflated_options()
+            } else {
+                stored_options()
+            };
+            writer.start_file(*name, options).expect("start entry");
+            writer.write_all(data).expect("write entry");
+        }
+        writer.finish().expect("finish zip").into_inner()
+    }
+
+    fn write_zip(dir: &Path, bytes: &[u8]) -> PathBuf {
+        let path = dir.join("archive.zip");
+        fs::write(&path, bytes).expect("write zip");
+        path
+    }
+
+    fn run_extract(zip_bytes: &[u8]) -> Result<(tempfile::TempDir, usize), String> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip_path = write_zip(dir.path(), zip_bytes);
+        let target = dir.path().join("target");
+        let count = extract_zip_archive(&zip_path, &target)?;
+        Ok((dir, count))
+    }
+
+    /// Overwrite the declared uncompressed size of the first central-directory entry and return the
+    /// rewritten archive. Used to exercise declared-size limits without allocating large payloads.
+    fn patch_first_uncompressed_size(mut bytes: Vec<u8>, size: u32) -> Vec<u8> {
+        let eocd = bytes
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("EOCD");
+        let cd_offset = u32::from_le_bytes([
+            bytes[eocd + 16],
+            bytes[eocd + 17],
+            bytes[eocd + 18],
+            bytes[eocd + 19],
+        ]) as usize;
+        assert_eq!(&bytes[cd_offset..cd_offset + 4], &[0x50, 0x4b, 0x01, 0x02]);
+        bytes[cd_offset + 24..cd_offset + 28].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
     #[test]
-    fn zip64_markers_are_refused_instead_of_truncating() {
-        assert!(zip64_marker(u16::MAX as u64, u16::MAX as u64, "entry count").is_some());
-        assert!(zip64_marker(u32::MAX as u64, u32::MAX as u64, "central directory offset").is_some());
-        assert!(zip64_marker(u64::MAX, u32::MAX as u64, "size").is_none());
-        assert!(zip64_marker(65_534, u16::MAX as u64, "entry count").is_none());
-        assert!(
-            zip64_marker(4_294_967_294, u32::MAX as u64, "central directory offset").is_none()
+    fn extracts_rooted_archive_and_strips_the_common_root_folder() {
+        let bytes = zip_with(&[
+            ("Simoder-Base-main/", &[], false),
+            ("Simoder-Base-main/scripts/init.luau", b"print('ok')", true),
+            ("Simoder-Base-main/UI/icon.png", b"\x89PNG", false),
+        ]);
+        let (dir, count) = run_extract(&bytes).expect("rooted archive extracts");
+        assert_eq!(count, 2);
+        let target = dir.path().join("target");
+        assert_eq!(
+            fs::read(target.join("scripts/init.luau")).expect("init.luau"),
+            b"print('ok')"
         );
+        assert_eq!(
+            fs::read(target.join("UI/icon.png")).expect("icon"),
+            b"\x89PNG"
+        );
+        assert!(!target.join("Simoder-Base-main").exists());
+    }
+
+    #[test]
+    fn extracts_flat_archive_without_a_common_root() {
+        let bytes = zip_with(&[
+            ("scripts/main.ts", b"export {}", true),
+            ("ui/panel.txt", b"panel", false),
+        ]);
+        let (dir, count) = run_extract(&bytes).expect("flat archive extracts");
+        assert_eq!(count, 2);
+        let target = dir.path().join("target");
+        assert!(target.join("scripts/main.ts").is_file());
+        assert!(target.join("ui/panel.txt").is_file());
+    }
+
+    #[test]
+    fn rejects_malicious_entry_names_without_writing_outside_the_target() {
+        for name in [
+            "../escape.txt",
+            "root/../../escape.txt",
+            "/abs.txt",
+            "C:/drive.txt",
+            "..\\escape.txt",
+            "dir\\file.txt",
+            "a//b.txt",
+            "a/./b.txt",
+            "trailing./file.txt",
+            "wild*card.txt",
+        ] {
+            let bytes = zip_with(&[(name, b"payload", false)]);
+            let dir = tempfile::tempdir().expect("temp dir");
+            let zip_path = write_zip(dir.path(), &bytes);
+            let target = dir.path().join("target");
+            let err = extract_zip_archive(&zip_path, &target)
+                .expect_err(&format!("entry {name:?} must be rejected"));
+            assert!(
+                err.contains("Unsafe ZIP entry path") || err.contains("Unsupported ZIP"),
+                "unexpected error for {name:?}: {err}"
+            );
+            assert!(!dir.path().join("escape.txt").exists());
+            assert!(
+                !target.join("escape.txt").exists(),
+                "entry {name:?} escaped into the target"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_corrupt_truncated_and_crc_mismatched_archives() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let target = dir.path().join("target");
+
+        let garbage = write_zip(dir.path(), b"this is not a zip archive at all");
+        assert!(extract_zip_archive(&garbage, &target).is_err());
+
+        let valid = zip_with(&[("scripts/main.ts", b"hello world", false)]);
+        let truncated = write_zip(dir.path(), &valid[..valid.len() - 8]);
+        assert!(extract_zip_archive(&truncated, &target).is_err());
+
+        let payload = b"hello world";
+        let mut corrupted = valid.clone();
+        let payload_pos = corrupted
+            .windows(payload.len())
+            .position(|window| window == payload)
+            .expect("payload present in stored archive");
+        corrupted[payload_pos] = b'j';
+        let corrupted = write_zip(dir.path(), &corrupted);
+        let err = extract_zip_archive(&corrupted, &target).expect_err("CRC mismatch must fail");
+        assert!(err.contains("Failed extracting"), "{err}");
+        assert!(!target.join("scripts/main.ts").exists());
+    }
+
+    #[test]
+    fn refuses_zip64_archives_instead_of_truncating_them() {
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        writer
+            .start_file("root/a.txt", stored_options())
+            .expect("start");
+        writer.write_all(b"data").expect("write");
+        writer.set_raw_zip64_extensible_data_sector(Vec::new().into_boxed_slice());
+        let bytes = writer.finish().expect("finish").into_inner();
+        let err = run_extract(&bytes).expect_err("Zip64 must be refused");
+        assert!(err.contains("Zip64"), "{err}");
+
+        // A forged sentinel marker in the 32-bit EOCD must be refused the same way.
+        let mut sentinel = zip_with(&[("a.txt", b"a", false)]);
+        let eocd = sentinel
+            .windows(4)
+            .rposition(|window| window == [0x50, 0x4b, 0x05, 0x06])
+            .expect("EOCD");
+        sentinel[eocd + 10..eocd + 12].copy_from_slice(&u16::MAX.to_le_bytes());
+        let err = run_extract(&sentinel).expect_err("Zip64 EOCD marker must be refused");
+        assert!(err.contains("Zip64"), "{err}");
+    }
+
+    #[test]
+    fn refuses_symlink_entries() {
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        let link = stored_options()
+            .system(zip::System::Unix)
+            .external_attributes(0o120777 << 16);
+        writer.start_file("link", link).expect("start link");
+        writer.write_all(b"/etc/passwd").expect("write link");
+        let bytes = writer.finish().expect("finish").into_inner();
+        let err = run_extract(&bytes).expect_err("symlink entry must be refused");
+        assert!(err.contains("links and special files"), "{err}");
+    }
+
+    #[test]
+    fn refuses_overlapping_entries() {
+        let mut writer = ZipWriter::new(io::Cursor::new(Vec::new()));
+        writer
+            .start_file("a.txt", stored_options())
+            .expect("start a");
+        writer.write_all(b"shared payload").expect("write a");
+        writer.shallow_copy_file("a.txt", "b.txt").expect("copy b");
+        let bytes = writer.finish().expect("finish").into_inner();
+        let err = run_extract(&bytes).expect_err("overlapping entries must be refused");
+        assert!(err.contains("overlapping"), "{err}");
+    }
+
+    #[test]
+    fn refuses_entries_declaring_more_than_the_size_limit() {
+        let bytes = zip_with(&[("large.bin", b"tiny", false)]);
+        let bytes = patch_first_uncompressed_size(bytes, 300 * 1024 * 1024);
+        let err = run_extract(&bytes).expect_err("oversized declared entry must be refused");
+        assert!(err.contains("exceeds limit"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_target_directory_that_is_a_regular_file() {
+        let bytes = zip_with(&[("a.txt", b"a", false)]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let zip_path = write_zip(dir.path(), &bytes);
+        let target = dir.path().join("target");
+        fs::write(&target, b"not a directory").expect("write target file");
+        let err = extract_zip_archive(&zip_path, &target).expect_err("file target must fail");
+        assert!(err.contains("not a directory"), "{err}");
     }
 }
