@@ -15,6 +15,33 @@ plus a separate diagnostic mod ([ADR-0014](architecture/decisions/0014-diagnosti
 command builds the release DLL. Historical feature-build mentions are kept for history and are not
 current build instructions.
 
+## Unreleased — 0.4.1 (fix)
+
+### 3D region-view roads, ramps and rail restored for mixed-size regions (Poznań R8)
+
+**Context.** The native 3D region view draws the authored regional highway/ramp/rail network from
+the regional site-0 EcoPathSet only when the site-0 state keeps the retail **128-side** region
+layout. R3's mixed-size fix bound the site-0 state to the largest city profile and upscaled it to
+512 so `cEcoMap::Read` accepted the 8 km city; region 89 (128-side, 14 units, 772 paths) rendered
+roads and rail, while regions 91/93/94/95/114 (512-side) showed terrain and plot markers without
+any transport. The PO reported the missing ramps after loading the region.
+
+**Fix.** For a mixed-size region that contains a `2 km` (`128`-side) city profile,
+`region_site0_side` now keeps the retail 128-side regional layout instead of upscaling to the
+largest city profile. The region environment alias is provisioned on every city profile of that
+region, and `prepare_shared_alias_site_state` previews the matching `2 km` profile for the
+site-0 read when a larger city profile is active; the next accepted city environment restores the
+active profile. Regions without a 2 km profile keep the existing largest-profile binding and
+upscale. A fresh region (for example `Poznan R8`) is required because already-saved 512-side
+site-0 states keep their layout.
+
+**Verification.** `schema4_region_loader` mixed-size fixture: 128-side site-0 kept, no
+`side=128->512` bootstrap overlay, nine unit-table records (three anchors + six plot auxiliaries)
+and the EcoPathSet tail preserved, alias shared by all three profiles. New
+`shared_alias_site_state_tests` cover an 8 km active city opening a 128-side mixed region through
+the 2 km profile and the fail-closed no-2 km case. Live region-view acceptance of the fresh region
+is required from the Product Owner (no MCP session available in this pass).
+
 ## Unreleased — 0.4.0 (alpha)
 
 ### Host-owned mod updates with Base update UI (Alpha 0.4 release blocker)

@@ -754,12 +754,12 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
 }
 
 /// Regression for the boot-order race and the multi-region
-/// Mixed-size multi-city region regression (Poznań shape): the declaration pass must bind the
-/// regional site-0 state to the largest city profile (8 km -> 512) and provision the region alias
-/// only on that profile, so the instance gate opens on the alias with the site-0 dimensions and
-/// the engine keeps the synthesized region state instead of rebuilding an empty one.
+/// Mixed-size multi-city region regression (Poznań shape): with a 2 km city present the regional
+/// site-0 state keeps the retail 128-side layout (so the native 3D region view renders the
+/// authored roads/ramps/rail from the EcoPathSet) and the region alias is shared across every city
+/// profile so the shared-alias read can open the 128 state for any active city size.
 #[test]
-fn a_mixed_size_region_binds_its_site0_state_to_the_largest_city_profile() {
+fn a_mixed_size_region_with_a_two_km_city_keeps_the_retail_site0_layout() {
     let root = tempfile::tempdir().expect("temp dir");
     let state_dir = root.path().join("simoder");
     let mod_root = write_schema4_mixed_mod(root.path(), "mod.schema4", "poznan-shape");
@@ -797,27 +797,26 @@ fn a_mixed_size_region_binds_its_site0_state_to_the_largest_city_profile() {
         "alphabetical city order: first city is the 2 km one, last is the 8 km one"
     );
     let region_group = RetailTemplate::for_region("poznan-shape").region_group();
-    // The region alias belongs to the 8 km site-0 profile only (not shared across the three
-    // profiles), so a 128-side site-0 state cannot be misread against a 2 km profile.
+    // The region alias is shared across every city profile so the shared-alias site-0 read can
+    // open the retail 128 layout through the 2 km profile for a larger active city.
     assert_eq!(
         registry.state_environment_alias_profile_count(region_group),
-        1,
-        "exactly one profile owns the region alias"
+        3,
+        "all three city profiles share the region alias"
     );
     assert_eq!(
-        registry
-            .state_environment_owner(region_group)
-            .map(|(environment, profile)| (environment, profile.eco_side())),
-        Some((0x534D_0002, 512)),
-        "region alias resolves to the 8 km site-0 profile"
+        registry.state_environment_owner(region_group),
+        None,
+        "the shared region alias does not resolve to a single owning profile"
     );
-    for environment in [0x534D_0000_u32, 0x534D_0001] {
+    assert!(registry.state_environment_is_shared_alias(region_group));
+    for environment in [0x534D_0000_u32, 0x534D_0001, 0x534D_0002] {
         assert_eq!(
             registry
                 .state_environment_owner(environment)
                 .map(|(owner, _)| owner),
             Some(u64::from(environment)),
-            "smaller city environment {environment:#X} stays its own profile without the alias"
+            "city environment {environment:#X} keeps its own profile; the alias is additive"
         );
     }
     let templates = report.declared_templates();
@@ -849,16 +848,16 @@ fn a_mixed_size_region_binds_its_site0_state_to_the_largest_city_profile() {
             region_state.source_side,
             region_state.target_side
         ),
-        (region_group, Some(128), 512),
-        "the site-0 state is resized from 128 to the 8 km profile side 512"
+        (region_group, Some(128), 128),
+        "the site-0 state keeps the retail 128 region layout instead of upscaling to 512"
     );
     let region_raw = gunzip_state(&overlay_state(overlay, retail.region_state()))
         .expect("gunzip regional site-0 state");
     let (header, maps, tail) = decode_state_prefix(&region_raw).expect("region state header");
     assert_eq!(header.environment, region_group);
     assert!(
-        maps.iter().all(|map| map.side == 512),
-        "every resized region map is at the 8 km profile side"
+        maps.iter().all(|map| map.side == 128),
+        "every region map stays at the retail 128 region layout side"
     );
     // The authored route network makes the synthesized site-0 state carry its region unit table
     // (three plot anchors + six plot auxiliaries, no Great Works) and EcoPathSet; the 128 -> 512
@@ -897,10 +896,10 @@ fn a_mixed_size_region_binds_its_site0_state_to_the_largest_city_profile() {
     );
     let lines = log_lines(&logs);
     assert!(
-        lines
+        !lines
             .iter()
             .any(|line| line.contains("region-bootstrap") && line.contains("side=128->512")),
-        "the loader line records the site-0 upscale: {lines:?}"
+        "the 128-side site-0 state is not upscaled to the 8 km profile: {lines:?}"
     );
 }
 

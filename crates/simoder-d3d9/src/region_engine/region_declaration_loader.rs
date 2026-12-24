@@ -1488,16 +1488,21 @@ fn bootstrap_intent(mounted: &MountedRegion, source: &RegionSource) -> Bootstrap
 ///
 /// The region alias resolves the regional site-0 state for the region's cities; the region's
 /// owning profile is the city profile whose extent equals the region extent (single-city or
-/// same-size region), else the common profile when every city shares one profile, else the
-/// **largest** declared city profile. That last case is a mixed-size region such as the 32 km
-/// Poznań region (2/4/8 km cities): binding the site-0 state to the largest profile keeps the
-/// synthesized region unit table and EcoPathSet at that side (resized to the profile side, not
-/// rebuilt empty by the engine). Fresh region 91 showed a 2 km activation opening the region alias
-/// at 512: the 512-side site-0 state was read as-is and not rewritten (14 units and 64 paths
-/// preserved across 8 km -> 2 km -> 8 km), and the 3D region view still rendered all 5 city boxes
-/// and 3 Great Work icons; the active city's own profile gate reports its expected 128×128. No
-/// per-load site-0 resize is performed. A mixed region whose largest profile is too large to resize
-/// (see [`prepare_region_bootstrap_overlay`]) is refused there.
+/// same-size region), else the common profile when every city shares one profile. For a
+/// **mixed-size** region (for example the 32 km Poznań region with 2/4/8 km cities):
+///
+/// - when a 2 km (128-side) city profile is present, the regional site-0 state keeps the retail
+///   **128-side** layout and the region alias is provisioned on every city profile. The native 3D
+///   region view renders the authored roads, ramps, rail and bridges from the EcoPathSet only for
+///   this retail region layout; upscaling the site-0 state to a city profile side (512) made the
+///   region view show terrain and plots but no transport. The shared-alias site-0 read
+///   ([`RegionEnvironmentRegistry::prepare_shared_alias_site_state`]) opens the 128 layout through
+///   a matching 2 km profile even while a larger city profile is active; the next accepted city
+///   environment restores the city profile.
+/// - without a 2 km profile, the site-0 state binds to the **largest** declared city profile so
+///   the synthesized region unit table and EcoPathSet survive the required profile-side resize
+///   (not rebuilt empty by the engine). A mixed region whose largest profile is too large to
+///   resize (see [`prepare_region_bootstrap_overlay`]) is refused there.
 fn region_site0_side(source: &RegionSource) -> u32 {
     if let Some(city) = source.cities.iter().find(|city| {
         city.width_meters == source.width_meters && city.height_meters == source.height_meters
@@ -1514,7 +1519,21 @@ fn region_site0_side(source: &RegionSource) -> u32 {
         uniform &= side == first;
         largest = largest.max(side);
     }
-    if uniform { first } else { largest }
+    if uniform {
+        return first;
+    }
+    // Mixed sizes: keep the retail 128 region layout when a 2 km city supplies the matching
+    // profile; the shared-alias read opens it without upscaling and keeps 3D region-view
+    // transport rendering intact. Regions without a 2 km city still need the largest profile.
+    if source
+        .cities
+        .iter()
+        .any(|city| city.profile().eco_side() == 128)
+    {
+        128
+    } else {
+        largest
+    }
 }
 
 /// Record the raw custom-template claim data for one applied Schema 4 region for Base UI.
@@ -1644,14 +1663,15 @@ fn declare_schema4_template(
         Ok(()) => {
             let mut aliased = 0usize;
             for city in &mounted.cities {
-                // Only the profile that owns the regional site-0 state may hold the region alias:
-                // a mixed-size region's smaller-city profiles stay without an alias, so
-                // `state_environment_owner(region_environment)` resolves uniquely to the site-0
-                // profile and the instance gate opens on it with the site-0 dimensions.
+                // A mixed-size region whose site-0 state keeps the retail 128 layout (because a
+                // 2 km city profile exists) provisions the alias on every city profile so the
+                // shared-alias read can open the 128 state for any active city size. Other
+                // regions keep the alias on the profile that owns the site-0 state only, so
+                // `state_environment_owner(region_environment)` resolves uniquely to it.
                 let profile_side = registry
                     .get_profile(u64::from(city.environment))
                     .map(|profile| profile.eco_side());
-                if profile_side != Some(region_side) {
+                if region_side != 128 && profile_side != Some(region_side) {
                     continue;
                 }
                 aliased += 1;

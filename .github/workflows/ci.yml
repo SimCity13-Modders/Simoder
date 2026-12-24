@@ -1,7 +1,7 @@
 name: Build and test Simoder Rust runtime
 on:
   push:
-    branches: [main, master, alpha-v0.3.0, alpha-v0.4.0, u4-u5-development]
+    branches: [main, master, alpha-v0.3.0, alpha-v0.4.0, alpha-v0.4.1, u4-u5-development]
   pull_request:
   workflow_dispatch:
   workflow_call:

@@ -1498,19 +1498,18 @@ byte streams are unchanged.
 
 **Mixed-size regions.** A region whose extent matches no city and whose cities declare different
 sizes (for example the 32 km Poznan region with 2/4/8 km cities) has no single city profile that
-equals the region extent. `region_site0_side` binds the synthesized site-0 state to the **largest**
-city profile (512 for an 8 km largest city; a uniform-profile region keeps its one profile), and
-`declare_schema4_template` provisions the region environment alias only on that profile's city
-environments, so the alias resolves uniquely (`state_environment_owner`) and the instance gate
-opens on it with the site-0 dimensions instead of falling back to the active city's profile. A
-mixed-size region whose largest profile cannot be resized (16/32 km cities) still keeps the
-authored layout and the instance gate's retail fallback. Activating a smaller-size city in a mixed
-region opens on the region alias at the region's site-0 side: the region gate matches the alias
-(512×512 in fresh region 91) while the active city's own profile gate reports its expected
-128×128, and the 512-side site-0 state is read as-is and not rewritten. In fresh region 91 the
-8 km -> 2 km -> 8 km sequence kept the 512-side site-0 state intact (14 units, 64 paths), and the
-3D region view still showed all 5 city boxes and 3 Great Work icons for the 2 km city. No per-load
-site-0 resize is performed for the smaller city; the saved region state is preserved.
+equals the region extent. `region_site0_side` keeps the retail **128-side** regional layout when
+any declared city profile is `2 km` (`128`-side): the authored roads, ramps, rail and bridges in
+the site-0 EcoPathSet are rendered by the native 3D region view only for that retail region
+layout, so upscaling the site-0 state to the largest city profile (512) showed terrain and plot
+pins but no transport in the region view. The region environment alias is in that case provisioned
+on every city profile, and the shared-alias site-0 read previews the `2 km` profile for the
+region read even while a larger city profile is active (for example the 8 km Poznan city); the
+next accepted city environment restores the active city profile. The regional site-0 state stays
+128-side and no per-load resize is performed. A mixed-size region **without** a `2 km` profile
+still binds its site-0 state to the largest city profile so the unit table and EcoPathSet survive
+the profile-side upscale; a largest profile too large to resize keeps the fail-closed retail
+fallback.
 
 The instance-gate adopter (`adopt_state_environment_from_state_header`) still resolves the layout
 of the site-0 state the game is about to read, because a region created by an **earlier build**

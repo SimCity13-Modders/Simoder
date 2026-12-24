@@ -1141,15 +1141,37 @@ impl RegionEnvironmentRegistry {
             let Some(entry) = state.profiles.get(&active) else {
                 return SharedAliasSiteLayout::Retail;
             };
-            if !entry.is_custom() || entry.profile.eco_side() != saved_side {
-                return SharedAliasSiteLayout::Retail;
+            if entry.is_custom() && entry.profile.eco_side() == saved_side {
+                // Arm only the alternate environment: the active profile, its scope and its
+                // scalar side stay exactly as they are so an active city is never clobbered.
+                self.scalars
+                    .alternate_environment_id
+                    .store(alias, Ordering::Release);
+                return SharedAliasSiteLayout::ActiveProfile;
             }
-            // Arm only the alternate environment: the active profile, its scope and its scalar
-            // side stay exactly as they are so an active city is never clobbered.
-            self.scalars
-                .alternate_environment_id
-                .store(alias, Ordering::Release);
-            return SharedAliasSiteLayout::ActiveProfile;
+            // A mixed-size region keeps the retail 128-side regional site-0 state so the native
+            // region view renders its roads, ramps, rail and bridges. When a larger city profile
+            // is active (for example the 8 km city), preview the 2 km profile sharing this alias
+            // for the site-0 read only; the next accepted city environment restores the active
+            // city profile through `refresh_active`. Without a 128 profile the state cannot be
+            // read at this side, so keep the fail-closed retail layout.
+            if saved_side == RETAIL_CITY_STATE_MAP_SIDE {
+                let Some((environment_id, _)) = state.profiles.iter().find(|(_, candidate)| {
+                    candidate.region_environment == Some(alias)
+                        && candidate.is_custom()
+                        && candidate.profile.eco_side() == saved_side
+                }) else {
+                    return SharedAliasSiteLayout::Retail;
+                };
+                let target = *environment_id;
+                state.active_env = Some(target);
+                self.refresh_active(&mut state);
+                self.scalars
+                    .alternate_environment_id
+                    .store(alias, Ordering::Release);
+                return SharedAliasSiteLayout::ProvisionedProfile;
+            }
+            return SharedAliasSiteLayout::Retail;
         }
         let target = match self.city_scope() {
             Some(scope) => match state_environment_profile(&state, u64::from(scope)) {
@@ -1158,7 +1180,18 @@ impl RegionEnvironmentRegistry {
                 {
                     environment_id
                 }
-                // A published scope names a different-size city: never clobber it.
+                // A published scope names a different-size city. A retail 128-side mixed region
+                // still opens through its 2 km profile; the scope id itself is not rewritten.
+                _ if saved_side == RETAIL_CITY_STATE_MAP_SIDE => {
+                    let Some((environment_id, _)) = state.profiles.iter().find(|(_, candidate)| {
+                        candidate.region_environment == Some(alias)
+                            && candidate.is_custom()
+                            && candidate.profile.eco_side() == saved_side
+                    }) else {
+                        return SharedAliasSiteLayout::Retail;
+                    };
+                    *environment_id
+                }
                 _ => return SharedAliasSiteLayout::Retail,
             },
             None => {
@@ -2382,5 +2415,126 @@ mod copy_control_profile_tests {
         let (body, _) = copy_control_map_float32_ps30_bytes(4096).expect("4096 body bytes");
         assert_eq!(&body[4..], &copy_control_map_instruction_bytes(4096)[..]);
         assert_eq!(copy_control_map_control_side_for_runtime(1024, true), None);
+    }
+}
+
+#[cfg(test)]
+mod shared_alias_site_state_tests {
+    use super::*;
+
+    const REGION_ALIAS: u32 = 0xD6DF_3270;
+    const ENV_2KM: u32 = 0x534D_0000;
+    const ENV_4KM: u32 = 0x534D_0001;
+    const ENV_8KM: u32 = 0x534D_0002;
+
+    fn registry_with_mixed_region(include_two_km: bool) -> RegionEnvironmentRegistry {
+        let registry = RegionEnvironmentRegistry::new();
+        if include_two_km {
+            registry
+                .register_declared_city_profile(
+                    "mod.poznan",
+                    u64::from(ENV_2KM),
+                    CityDimensionProfile::vanilla(),
+                )
+                .expect("2 km profile registers");
+        }
+        registry
+            .register_declared_city_profile(
+                "mod.poznan",
+                u64::from(ENV_4KM),
+                CityDimensionProfile::new(4096, 256, 512, 512, 2048).expect("4 km profile"),
+            )
+            .expect("4 km profile registers");
+        registry
+            .register_declared_city_profile(
+                "mod.poznan",
+                u64::from(ENV_8KM),
+                CityDimensionProfile::new(8192, 512, 1024, 512, 2048).expect("8 km profile"),
+            )
+            .expect("8 km profile registers");
+        for environment in [ENV_2KM, ENV_4KM, ENV_8KM] {
+            if registry.get_profile(u64::from(environment)).is_some() {
+                registry
+                    .provision_environment_alias(
+                        "mod.poznan",
+                        u64::from(environment),
+                        u64::from(REGION_ALIAS),
+                    )
+                    .expect("region alias provisions");
+            }
+        }
+        registry
+    }
+
+    /// A mixed-size region keeps the retail 128-side site-0 state so the 3D region view renders
+    /// roads/ramps/rail. With the 8 km city active, the shared-alias read previews the 2 km
+    /// profile for the site-0 read only; the next city environment restores the 8 km profile.
+    #[test]
+    fn eight_km_active_opens_a_128_side_mixed_region_through_the_two_km_profile() {
+        let registry = registry_with_mixed_region(true);
+        assert_eq!(
+            registry.state_environment_alias_profile_count(REGION_ALIAS),
+            3
+        );
+        assert_eq!(
+            registry
+                .activate_environment(u64::from(ENV_8KM))
+                .map(|profile| profile.eco_side()),
+            Some(512)
+        );
+        let layout = registry.prepare_shared_alias_site_state(
+            REGION_ALIAS,
+            Some(128),
+            AliasStateSource::ActiveRegionState,
+        );
+        assert_eq!(layout, SharedAliasSiteLayout::ProvisionedProfile);
+        assert_eq!(registry.active_environment_id(), Some(u64::from(ENV_2KM)));
+        assert_eq!(
+            registry.active_profile().map(|profile| profile.eco_side()),
+            Some(128)
+        );
+        assert_eq!(
+            registry
+                .active_scalars()
+                .alternate_environment_id
+                .load(Ordering::Acquire),
+            u64::from(REGION_ALIAS)
+        );
+        // The next accepted city environment restores the city profile and clears the preview.
+        assert_eq!(
+            registry
+                .activate_environment(u64::from(ENV_8KM))
+                .map(|profile| profile.eco_side()),
+            Some(512)
+        );
+        assert_eq!(registry.active_environment_id(), Some(u64::from(ENV_8KM)));
+    }
+
+    /// Without a 2 km profile the region has no 128-side profile to open the retail region state
+    /// through; the read keeps the fail-closed retail layout and does not disturb the active city.
+    #[test]
+    fn mixed_region_without_a_two_km_profile_stays_fail_closed() {
+        let registry = registry_with_mixed_region(false);
+        assert_eq!(
+            registry.state_environment_alias_profile_count(REGION_ALIAS),
+            2
+        );
+        assert_eq!(
+            registry
+                .activate_environment(u64::from(ENV_8KM))
+                .map(|profile| profile.eco_side()),
+            Some(512)
+        );
+        let layout = registry.prepare_shared_alias_site_state(
+            REGION_ALIAS,
+            Some(128),
+            AliasStateSource::ActiveRegionState,
+        );
+        assert_eq!(layout, SharedAliasSiteLayout::Retail);
+        assert_eq!(registry.active_environment_id(), Some(u64::from(ENV_8KM)));
+        assert_eq!(
+            registry.active_profile().map(|profile| profile.eco_side()),
+            Some(512)
+        );
     }
 }
