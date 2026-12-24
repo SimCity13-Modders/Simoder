@@ -6,12 +6,20 @@ license.workspace = true
 
 [dependencies]
 dbpf.workspace = true
+flate2.workspace = true
 rw4.workspace = true
 sc-format.workspace = true
 sc-properties.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 serde_toon.workspace = true
+serde_with.workspace = true
 simoder-core = { path = "../simoder-core" }
+strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,13 +1,14 @@
-//! QuickJS-NG (`rquickjs`) proof-of-concept and runtime safety qualification tests (issue `#2`).
+//! QuickJS-NG (`rquickjs`) proof-of-concept and runtime safety qualification tests.
 
 mod common;
 
+use simoder_formats::{PropApplyStatus, PropScope, PropValue, Value};
 use simoder_scripting::{
-    AggregateMemoryPool, FloatObservation, PropCommandAction, PropHostAccess, ScriptError,
+    AggregateMemoryPool, PropCommandAction, PropHostAccess, PropObservation, ScriptError,
     ScriptModuleSource, ScriptVm,
 };
 
-use common::{MockPropHost, js_def, mod_id, sample_tgi};
+use common::{MockPropHost, RecordingTickSink, js_def, mod_id, sample_tgi};
 
 #[test]
 fn js_vm_lifecycle_isolation_and_frozen_host_api() {
@@ -72,8 +73,20 @@ fn js_vm_lifecycle_isolation_and_frozen_host_api() {
         vec![],
     );
 
-    let mut vm_a = ScriptVm::spawn(mod_id("author.js-a", 1), &def_a, PropHostAccess::Detached, &pool).unwrap();
-    let vm_b = ScriptVm::spawn(mod_id("author.js-b", 2), &def_b, PropHostAccess::Detached, &pool).unwrap();
+    let mut vm_a = ScriptVm::spawn(
+        mod_id("author.js-a", 1),
+        &def_a,
+        PropHostAccess::Detached,
+        &pool,
+    )
+    .unwrap();
+    let vm_b = ScriptVm::spawn(
+        mod_id("author.js-b", 2),
+        &def_b,
+        PropHostAccess::Detached,
+        &pool,
+    )
+    .unwrap();
     vm_a.commit().unwrap();
     vm_b.commit().unwrap();
     assert_eq!(vm_a.drain_logs(), vec!["js-enabled:cjs-42"]);
@@ -98,7 +111,12 @@ fn js_vm_lifecycle_isolation_and_frozen_host_api() {
             },
         ],
     );
-    let err = match ScriptVm::spawn(mod_id("author.js-cycle", 3), &cyclic, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.js-cycle", 3),
+        &cyclic,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("cyclic JS require must fail"),
         Err(err) => err,
     };
@@ -112,13 +130,15 @@ fn js_vm_props_observations_rollback_and_on_disable_guard() {
     host.insert(
         sample_tgi(),
         0x09AE_19D7,
-        FloatObservation {
-            value: 512.0,
-            vanilla: 200.0,
+        PropObservation {
+            value: PropValue::Scalar(Value::Float(512.0)),
+            vanilla: Some(PropValue::Scalar(Value::Float(200.0))),
+            live: false,
             observed_at_unix_ms: 1_700_000_000_000,
             generation: 3,
             instances: 1,
-            status: "active".into(),
+            status: PropApplyStatus::Active,
+            scope: PropScope::Definition,
         },
     );
 
@@ -148,18 +168,21 @@ fn js_vm_props_observations_rollback_and_on_disable_guard() {
     let mut vm = ScriptVm::spawn(
         mod_id("author.js-props", 1),
         &def,
-        PropHostAccess::Attached(host),
+        PropHostAccess::attached(host),
         &pool,
     )
     .unwrap();
     vm.commit().unwrap();
     let cmds = vm.take_patch_commands();
     assert_eq!(cmds.len(), 1);
-    assert_eq!(cmds[0].action, PropCommandAction::SetFloat(600.0));
+    assert_eq!(cmds[0].action, PropCommandAction::set_float(600.0));
 
     let tick_err = vm.tick(0.05).unwrap_err();
     assert!(matches!(tick_err, ScriptError::InvocationFailed(_)));
-    assert!(vm.take_patch_commands().is_empty(), "JS failed tick must roll back PROP writes");
+    assert!(
+        vm.take_patch_commands().is_empty(),
+        "JS failed tick must roll back PROP writes"
+    );
 
     let disable_err = vm.stop();
     assert!(
@@ -186,7 +209,12 @@ fn js_vm_enforces_memory_cap_stack_limit_and_interrupt_budget() {
     );
     oom_def.limits.memory_bytes = 2 * 1024 * 1024;
     oom_def.limits.budget_ms = 20;
-    let err = match ScriptVm::spawn(mod_id("author.js-oom", 1), &oom_def, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.js-oom", 1),
+        &oom_def,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("JS allocation bomb must trigger MemoryLimitExceeded"),
         Err(err) => err,
     };
@@ -200,7 +228,12 @@ fn js_vm_enforces_memory_cap_stack_limit_and_interrupt_budget() {
         r#"function dive(n) { return dive(n + 1); } dive(0);"#,
         vec![],
     );
-    let err = match ScriptVm::spawn(mod_id("author.js-stack", 2), &stack_def, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.js-stack", 2),
+        &stack_def,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("deep recursion must fail cleanly"),
         Err(err) => err,
     };
@@ -211,7 +244,12 @@ fn js_vm_enforces_memory_cap_stack_limit_and_interrupt_budget() {
 
     let mut spin_def = js_def("author.js-spin", r#"while (true) {}"#, vec![]);
     spin_def.limits.budget_ms = 1;
-    let err = match ScriptVm::spawn(mod_id("author.js-spin", 3), &spin_def, PropHostAccess::Detached, &pool) {
+    let err = match ScriptVm::spawn(
+        mod_id("author.js-spin", 3),
+        &spin_def,
+        PropHostAccess::Detached,
+        &pool,
+    ) {
         Ok(_) => panic!("JS infinite loop must trigger BudgetExceeded"),
         Err(err) => err,
     };
@@ -219,4 +257,89 @@ fn js_vm_enforces_memory_cap_stack_limit_and_interrupt_budget() {
         matches!(err, ScriptError::BudgetExceeded { budget_ms: 1, .. }),
         "expected BudgetExceeded, got {err:?}"
     );
+}
+
+#[test]
+fn js_delayed_calls_fire_cancel_and_retire_on_reload() {
+    use simoder_scripting::{FaultPolicy, ScriptScheduler, SimulationClockSample};
+    use std::time::{Duration, Instant};
+
+    let scheduler = ScriptScheduler::new(FaultPolicy::Regular);
+    let def = js_def(
+        "author.js-delayed",
+        r#"
+        module.exports = {
+            onEnable() {
+                simoder.delayedCalls.add("fire-me", 0.01, () => {
+                    simoder.log("delayed-fired");
+                });
+                simoder.delayedCalls.add("cancel-me", 0.01, () => {
+                    simoder.log("should-not-fire");
+                });
+                simoder.delayedCalls.remove("cancel-me");
+            }
+        };
+        "#,
+        vec![],
+    );
+    let gen1 = scheduler
+        .stage_script(&def, PropHostAccess::Detached)
+        .unwrap();
+    scheduler.commit_staged(&gen1).unwrap();
+
+    let mut sink = RecordingTickSink::new();
+    let report = scheduler.tick_cycle(
+        Instant::now() + Duration::from_millis(50),
+        SimulationClockSample::NoCity,
+        &mut sink,
+    );
+    assert_eq!(report.dispatched_delayed_calls, 1);
+    assert!(
+        report.faulted_mods.is_empty(),
+        "unexpected faults: {:?}",
+        report.faulted_mods
+    );
+    assert!(
+        sink.logs.iter().any(|(_, line)| line == "delayed-fired"),
+        "expected delayed-fired log, got: {:?}",
+        sink.logs
+    );
+    assert!(
+        !sink.logs.iter().any(|(_, line)| line == "should-not-fire"),
+        "cancelled delayed call must not fire"
+    );
+
+    // Scheduling a delayed call and hot-reloading before it fires must retire the old timer.
+    let def2 = js_def(
+        "author.js-delayed",
+        r#"
+        module.exports = {
+            onEnable() {
+                simoder.delayedCalls.add("stale-timer", 0.01, () => {
+                    simoder.log("stale-fired");
+                });
+            }
+        };
+        "#,
+        vec![],
+    );
+    let gen2 = scheduler
+        .stage_script(&def2, PropHostAccess::Detached)
+        .unwrap();
+    scheduler.commit_staged(&gen2).unwrap();
+
+    let def3 = js_def("author.js-delayed", r#"module.exports = {};"#, vec![]);
+    let gen3 = scheduler
+        .stage_script(&def3, PropHostAccess::Detached)
+        .unwrap();
+    scheduler.commit_staged(&gen3).unwrap();
+
+    let mut sink2 = RecordingTickSink::new();
+    let report2 = scheduler.tick_cycle(
+        Instant::now() + Duration::from_millis(50),
+        SimulationClockSample::NoCity,
+        &mut sink2,
+    );
+    assert_eq!(report2.dispatched_delayed_calls, 0);
+    assert!(sink2.logs.is_empty());
 }

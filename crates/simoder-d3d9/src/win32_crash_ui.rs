@@ -11,17 +11,21 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 use simoder_crash::validate_shareable_redaction;
 
-use crate::win32_loader::to_wide_null;
+use crate::win32_cstr::to_wide_null;
 use crate::win32_native::open_url_in_browser;
 use crate::win32_semantic_abi::copy_text_to_clipboard;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Graphics::Gdi::{CreateFontW, DeleteObject, HBRUSH, UpdateWindow};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
+    GetSystemMetrics, LoadCursorW, MSG, MessageBoxW, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetWindowTextW, ShowWindow, TranslateMessage, WNDCLASSEXW,
+};
 
-type HWnd = *mut c_void;
-type HInstance = *mut c_void;
-type HFont = *mut c_void;
-type HMenu = *mut c_void;
-type HIcon = *mut c_void;
-type HCursor = *mut c_void;
-type HBrush = *mut c_void;
+type HWnd = HWND;
+type HMenu = windows_sys::Win32::UI::WindowsAndMessaging::HMENU;
+type HBrush = HBRUSH;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
@@ -53,99 +57,6 @@ const ID_OPEN_CRASH: usize = 102;
 const ID_OPEN_LOGS: usize = 103;
 const ID_CLOSE: usize = 104;
 
-#[repr(C)]
-struct WndClassExW {
-    cb_size: u32,
-    style: u32,
-    lpfn_wnd_proc: unsafe extern "system" fn(HWnd, u32, usize, isize) -> isize,
-    cb_cls_extra: i32,
-    cb_wnd_extra: i32,
-    h_instance: HInstance,
-    h_icon: HIcon,
-    h_cursor: HCursor,
-    hbr_background: HBrush,
-    lpsz_menu_name: *const u16,
-    lpsz_class_name: *const u16,
-    h_icon_sm: HIcon,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Msg {
-    hwnd: HWnd,
-    message: u32,
-    w_param: usize,
-    l_param: isize,
-    time: u32,
-    pt: Point,
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetModuleHandleW(lp_module_name: *const u16) -> HInstance;
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
-    fn CreateWindowExW(
-        dw_ex_style: u32,
-        lp_class_name: *const u16,
-        lp_window_name: *const u16,
-        dw_style: u32,
-        x: i32,
-        y: i32,
-        n_width: i32,
-        n_height: i32,
-        h_wnd_parent: HWnd,
-        h_menu: HMenu,
-        h_instance: HInstance,
-        lp_param: *mut c_void,
-    ) -> HWnd;
-    fn DestroyWindow(h_wnd: HWnd) -> i32;
-    fn ShowWindow(h_wnd: HWnd, n_cmd_show: i32) -> i32;
-    fn UpdateWindow(h_wnd: HWnd) -> i32;
-    fn DefWindowProcW(h_wnd: HWnd, msg: u32, w_param: usize, l_param: isize) -> isize;
-    fn PostQuitMessage(n_exit_code: i32);
-    fn GetMessageW(lp_msg: *mut Msg, h_wnd: HWnd, w_min: u32, w_max: u32) -> i32;
-    fn TranslateMessage(lp_msg: *const Msg) -> i32;
-    fn DispatchMessageW(lp_msg: *const Msg) -> isize;
-    fn SendMessageW(h_wnd: HWnd, msg: u32, w_param: usize, l_param: isize) -> isize;
-    fn SetWindowTextW(h_wnd: HWnd, lp_string: *const u16) -> i32;
-    fn GetDlgItem(h_dlg: HWnd, n_id_dlg_item: i32) -> HWnd;
-    fn LoadCursorW(h_instance: HInstance, lp_cursor_name: *const u16) -> HCursor;
-    fn GetSystemMetrics(n_index: i32) -> i32;
-    fn MessageBoxW(h_wnd: HWnd, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
-}
-
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn CreateFontW(
-        c_height: i32,
-        c_width: i32,
-        c_escapement: i32,
-        c_orientation: i32,
-        c_weight: i32,
-        b_italic: u32,
-        b_underline: u32,
-        b_strike_out: u32,
-        i_char_set: u32,
-        i_out_precision: u32,
-        i_clip_precision: u32,
-        i_quality: u32,
-        i_pitch_and_family: u32,
-        psz_face_name: *const u16,
-    ) -> HFont;
-    fn DeleteObject(ho: *mut c_void) -> i32;
-}
-
 struct ActiveCrashWindowState {
     shareable_text: String,
     crash_dir: PathBuf,
@@ -161,6 +72,14 @@ fn window_state_slot() -> &'static Mutex<Option<ActiveCrashWindowState>> {
     ACTIVE_WINDOW_STATE.get_or_init(|| Mutex::new(None))
 }
 
+/// Convert crash-window text for a Win32 call, falling back to an empty string when the text
+/// contains an interior NUL. Redacted crash text should never carry one; an empty caption is
+/// safer than a silently truncated one.
+fn crash_ui_wide(text: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    to_wide_null(text).unwrap_or_else(|_| vec![0])
+}
+
+// SAFETY: Win32 window procedure called by the OS with a live `HWND` and message parameters on the crash UI thread; only handler-owned window state is accessed.
 unsafe extern "system" fn crash_window_proc(
     hwnd: HWnd,
     msg: u32,
@@ -174,8 +93,8 @@ unsafe extern "system" fn crash_window_proc(
             let (header_text, body_crlf, mono_font, ui_font) = {
                 let mut guard = window_state_slot().lock();
                 if let Some(st) = guard.as_mut() {
-                    let mono_name = to_wide_null(std::ffi::OsStr::new("Consolas"));
-                    let ui_name = to_wide_null(std::ffi::OsStr::new("Segoe UI"));
+                    let mono_name = crash_ui_wide("Consolas");
+                    let ui_name = crash_ui_wide("Segoe UI");
                     // SAFETY: Creates GDI fonts owned until `WM_DESTROY`.
                     let mono = unsafe {
                         CreateFontW(
@@ -197,22 +116,7 @@ unsafe extern "system" fn crash_window_proc(
                     };
                     // SAFETY: Creates GDI UI font owned until `WM_DESTROY`.
                     let ui = unsafe {
-                        CreateFontW(
-                            -14,
-                            0,
-                            0,
-                            0,
-                            400,
-                            0,
-                            0,
-                            0,
-                            1,
-                            0,
-                            0,
-                            0,
-                            0,
-                            ui_name.as_ptr(),
-                        )
+                        CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, ui_name.as_ptr())
                     };
                     st.mono_font = mono as usize;
                     st.ui_font = ui as usize;
@@ -227,11 +131,11 @@ unsafe extern "system" fn crash_window_proc(
                 }
             };
 
-            let static_cls = to_wide_null(std::ffi::OsStr::new("STATIC"));
-            let edit_cls = to_wide_null(std::ffi::OsStr::new("EDIT"));
-            let btn_cls = to_wide_null(std::ffi::OsStr::new("BUTTON"));
-            let hdr_w = to_wide_null(std::ffi::OsStr::new(&header_text));
-            let body_w = to_wide_null(std::ffi::OsStr::new(&body_crlf));
+            let static_cls = crash_ui_wide("STATIC");
+            let edit_cls = crash_ui_wide("EDIT");
+            let btn_cls = crash_ui_wide("BUTTON");
+            let hdr_w = crash_ui_wide(&header_text);
+            let body_w = crash_ui_wide(&body_crlf);
 
             // SAFETY: Valid parent `hwnd` and child control parameters.
             unsafe {
@@ -247,7 +151,7 @@ unsafe extern "system" fn crash_window_proc(
                     hwnd,
                     null_mut(),
                     h_inst,
-                    null_mut(),
+                    null(),
                 );
                 if !lbl.is_null() && !ui_font.is_null() {
                     SendMessageW(lbl, WM_SETFONT, ui_font as usize, 1);
@@ -272,7 +176,7 @@ unsafe extern "system" fn crash_window_proc(
                     hwnd,
                     null_mut(),
                     h_inst,
-                    null_mut(),
+                    null(),
                 );
                 if !edit.is_null() && !mono_font.is_null() {
                     SendMessageW(edit, WM_SETFONT, mono_font as usize, 1);
@@ -285,7 +189,7 @@ unsafe extern "system" fn crash_window_proc(
                     (ID_CLOSE, "Close", 620, 110, BS_PUSHBUTTON),
                 ];
                 for (id, label, x, w, style) in specs {
-                    let lbl_w = to_wide_null(std::ffi::OsStr::new(label));
+                    let lbl_w = crash_ui_wide(label);
                     let btn = CreateWindowExW(
                         0,
                         btn_cls.as_ptr(),
@@ -298,7 +202,7 @@ unsafe extern "system" fn crash_window_proc(
                         hwnd,
                         id as HMenu,
                         h_inst,
-                        null_mut(),
+                        null(),
                     );
                     if !btn.is_null() && !ui_font.is_null() {
                         SendMessageW(btn, WM_SETFONT, ui_font as usize, 1);
@@ -323,7 +227,7 @@ unsafe extern "system" fn crash_window_proc(
                         unsafe {
                             let btn = GetDlgItem(hwnd, ID_COPY as i32);
                             if !btn.is_null() {
-                                let copied = to_wide_null(std::ffi::OsStr::new("Copied!"));
+                                let copied = crash_ui_wide("Copied!");
                                 SetWindowTextW(btn, copied.as_ptr());
                             }
                         }
@@ -380,15 +284,132 @@ unsafe extern "system" fn crash_window_proc(
     }
 }
 
+/// Launch an isolated out-of-process WinForms crash viewer so the dialog remains responsive even
+/// after OOM or UI-thread corruption inside the faulted x86 game process.
+fn launch_external_crash_viewer(
+    title: &str,
+    header_text: &str,
+    shareable_text: &str,
+    crash_dir: &Path,
+    log_dir: &Path,
+) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if validate_shareable_redaction(shareable_text).is_err() {
+        return false;
+    }
+    if std::fs::create_dir_all(crash_dir).is_err() {
+        return false;
+    }
+    let report_txt = crash_dir.join("crash-report-latest.txt");
+    let script_ps1 = crash_dir.join("crash-viewer.ps1");
+    if std::fs::write(&report_txt, shareable_text).is_err() {
+        return false;
+    }
+
+    let ps_escape = |s: &str| s.replace('\'', "''");
+    let script_body = format!(
+        r#"Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$reportText = [System.IO.File]::ReadAllText('{report_path}', [System.Text.Encoding]::UTF8)
+$form = New-Object System.Windows.Forms.Form
+$form.Text = '{title}'
+$form.Size = New-Object System.Drawing.Size(780, 560)
+$form.StartPosition = 'CenterScreen'
+$form.TopMost = $true
+
+$header = New-Object System.Windows.Forms.Label
+$header.Text = '{header}'
+$header.Location = New-Object System.Drawing.Point(16, 12)
+$header.Size = New-Object System.Drawing.Size(732, 36)
+$form.Controls.Add($header)
+
+$box = New-Object System.Windows.Forms.TextBox
+$box.Multiline = $true
+$box.ReadOnly = $true
+$box.ScrollBars = 'Both'
+$box.WordWrap = $false
+$box.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+$box.Text = $reportText
+$box.Location = New-Object System.Drawing.Point(16, 54)
+$box.Size = New-Object System.Drawing.Size(732, 412)
+$box.Anchor = 'Top,Bottom,Left,Right'
+$form.Controls.Add($box)
+
+$btnCopy = New-Object System.Windows.Forms.Button
+$btnCopy.Text = 'Copy Report'
+$btnCopy.Location = New-Object System.Drawing.Point(16, 478)
+$btnCopy.Size = New-Object System.Drawing.Size(130, 32)
+$btnCopy.Anchor = 'Bottom,Left'
+$btnCopy.Add_Click({{
+    [System.Windows.Forms.Clipboard]::SetText($reportText)
+    $btnCopy.Text = 'Copied!'
+}})
+$form.Controls.Add($btnCopy)
+
+$btnCrashDir = New-Object System.Windows.Forms.Button
+$btnCrashDir.Text = 'Open Crash Folder'
+$btnCrashDir.Location = New-Object System.Drawing.Point(156, 478)
+$btnCrashDir.Size = New-Object System.Drawing.Size(145, 32)
+$btnCrashDir.Anchor = 'Bottom,Left'
+$btnCrashDir.Add_Click({{ Start-Process explorer.exe '{crash_dir}' }})
+$form.Controls.Add($btnCrashDir)
+
+$btnLogs = New-Object System.Windows.Forms.Button
+$btnLogs.Text = 'Open Logs'
+$btnLogs.Location = New-Object System.Drawing.Point(311, 478)
+$btnLogs.Size = New-Object System.Drawing.Size(120, 32)
+$btnLogs.Anchor = 'Bottom,Left'
+$btnLogs.Add_Click({{ Start-Process explorer.exe '{log_dir}' }})
+$form.Controls.Add($btnLogs)
+
+$btnClose = New-Object System.Windows.Forms.Button
+$btnClose.Text = 'Close'
+$btnClose.Location = New-Object System.Drawing.Point(638, 478)
+$btnClose.Size = New-Object System.Drawing.Size(110, 32)
+$btnClose.Anchor = 'Bottom,Right'
+$btnClose.Add_Click({{ $form.Close() }})
+$form.Controls.Add($btnClose)
+
+[void]$form.ShowDialog()
+"#,
+        report_path = ps_escape(&report_txt.to_string_lossy()),
+        title = ps_escape(title),
+        header = ps_escape(header_text),
+        crash_dir = ps_escape(&crash_dir.to_string_lossy()),
+        log_dir = ps_escape(&log_dir.to_string_lossy()),
+    );
+    if std::fs::write(&script_ps1, script_body).is_err() {
+        return false;
+    }
+
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_ps1)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
+}
+
 /// Display a native Win32 crash report window with copy-to-clipboard (re-validated for redaction)
 /// and folder actions, falling back to `MessageBoxW` if window creation fails.
+/// Returns `true` if an external Crash Handler process was launched and took over the UI.
 pub(crate) fn show_crash_report_window(
     title: &str,
     shareable_text: &str,
     saved_path: Option<&Path>,
     crash_dir: &Path,
     log_dir: &Path,
-) {
+) -> bool {
     let header_text = match saved_path {
         Some(p) => format!(
             "SimCity encountered a fatal native exception. Anonymous report saved to:\n{}",
@@ -396,6 +417,10 @@ pub(crate) fn show_crash_report_window(
         ),
         None => "SimCity encountered a fatal native exception. Review or copy the anonymous report below.".to_string(),
     };
+
+    if launch_external_crash_viewer(title, &header_text, shareable_text, crash_dir, log_dir) {
+        return true;
+    }
 
     *window_state_slot().lock() = Some(ActiveCrashWindowState {
         shareable_text: shareable_text.to_string(),
@@ -406,24 +431,24 @@ pub(crate) fn show_crash_report_window(
         ui_font: 0,
     });
 
-    let class_name = to_wide_null(std::ffi::OsStr::new("SimoderCrashReportWindow"));
-    let title_w = to_wide_null(std::ffi::OsStr::new(title));
+    let class_name = crash_ui_wide("SimoderCrashReportWindow");
+    let title_w = crash_ui_wide(title);
     // SAFETY: Registers window class, creates centered crash report window, and runs its message loop.
     unsafe {
         let h_inst = GetModuleHandleW(null());
-        let wnd_cls = WndClassExW {
-            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+        let wnd_cls = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: 0,
-            lpfn_wnd_proc: crash_window_proc,
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            h_instance: h_inst,
-            h_icon: null_mut(),
-            h_cursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
-            hbr_background: (COLOR_WINDOW + 1) as HBrush,
-            lpsz_menu_name: null(),
-            lpsz_class_name: class_name.as_ptr(),
-            h_icon_sm: null_mut(),
+            lpfnWndProc: Some(crash_window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: h_inst,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW as *const u16),
+            hbrBackground: (COLOR_WINDOW + 1) as HBrush,
+            lpszMenuName: null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: null_mut(),
         };
         let _ = RegisterClassExW(&wnd_cls);
 
@@ -446,23 +471,32 @@ pub(crate) fn show_crash_report_window(
             null_mut(),
             null_mut(),
             h_inst,
-            null_mut(),
+            null(),
         );
         if hwnd.is_null() {
-            let fallback_body = format!("{header_text}\n\n{}", &shareable_text[..shareable_text.len().min(1200)]);
-            let body_w = to_wide_null(std::ffi::OsStr::new(&fallback_body));
-            let _ = MessageBoxW(null_mut(), body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+            let fallback_body = format!(
+                "{header_text}\n\n{}",
+                &shareable_text[..shareable_text.len().min(1200)]
+            );
+            let body_w = crash_ui_wide(&fallback_body);
+            let _ = MessageBoxW(
+                null_mut(),
+                body_w.as_ptr(),
+                title_w.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
             *window_state_slot().lock() = None;
-            return;
+            return false;
         }
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
 
-        let mut msg = Msg::default();
+        let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             let _ = TranslateMessage(&msg);
             let _ = DispatchMessageW(&msg);
         }
     }
+    false
 }

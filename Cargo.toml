@@ -11,15 +11,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-dbpf = "0.12"
-sc-properties = "0.12"
+dbpf = { git = "https://github.com/Fluffy-SC2013/fluffy-open-scp", rev = "0a5b3f8a31ec41c0fe7c1cb16f140da6d348af02" }
+sc-properties = { git = "https://github.com/Fluffy-SC2013/fluffy-open-scp", rev = "0a5b3f8a31ec41c0fe7c1cb16f140da6d348af02" }
 sc-format = "0.12"
-rw4 = "0.12"
+rw4 = { git = "https://github.com/Fluffy-SC2013/fluffy-open-scp", rev = "0a5b3f8a31ec41c0fe7c1cb16f140da6d348af02" }
+sc-map = { git = "https://github.com/Fluffy-SC2013/fluffy-open-scp", rev = "0a5b3f8a31ec41c0fe7c1cb16f140da6d348af02" }
 goblin = { version = "0.9", default-features = false, features = ["pe32", "std", "alloc"] }
 anstyle = "1.0"
 base64 = "0.22"
@@ -32,6 +33,7 @@ png = "0.18"
 relative-path = "2"
 rquickjs = { version = "0.14", default-features = false, features = ["std", "classes", "parallel"] }
 serde_with = { version = "3", default-features = false, features = ["macros", "std"] }
+smallvec = "1"
 slotmap = "1"
 strum = { version = "0.27", features = ["derive"] }
 tempfile = "3"
@@ -42,6 +44,7 @@ serde_toon = "0.3"
 sha2 = "0.10"
 tao = "0.37"
 hex = "0.4"
+iced-x86 = "1"
 toml = "0.8"
 walkdir = "2"
 wry = { version = "0.57", default-features = false }
@@ -49,3 +52,14 @@ wry = { version = "0.57", default-features = false }
 [profile.release]
 strip = true
 lto = true
+
+# Keep test/dev artifacts small: the workspace test binaries are large and the
+# machine has limited RAM, so line-level debug info and incremental caches are
+# disabled for the non-shipping profiles. Release keeps its own settings above.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

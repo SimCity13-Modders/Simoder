@@ -7,9 +7,7 @@ use simoder_d3d9::{
     RuntimeOnlyModsBackend, build_sync_packet, build_sync_packet_ext,
     collect_referenced_game_layouts, parse_sync_reply,
 };
-use simoder_mods::{
-    UiNode, UiPatchDescriptor, UiPatchEvent, UiPatchOp, UiViewObservation,
-};
+use simoder_mods::{UiNode, UiPatchDescriptor, UiPatchEvent, UiPatchOp, UiViewObservation};
 
 const BASE_APPLICATOR_ES5: &str = include_str!("fixtures/legacy_dom_applicator.js");
 
@@ -25,18 +23,32 @@ fn replaces_only_the_reloading_mods_windows() {
             "title": name,
             "width": 640, "height": 480, "minWidth": 320, "minHeight": 240,
             "revision": 1, "node": { "kind": "text", "text": name }
-        })).unwrap()
+        }))
+        .unwrap()
     };
-    for window in [spec("reloading", "main", 1), spec("reloading", "old", 1), spec("other", "main", 1)] {
+    for window in [
+        spec("reloading", "main", 1),
+        spec("reloading", "old", 1),
+        spec("other", "main", 1),
+    ] {
         runtime.upsert_app_window(window).unwrap();
     }
     runtime.push_app_window_events([AppWindowEvent {
         owner_generation: None,
-        window_id: "reloading.main".into(), action: "old_event".into(), target_id: None, value: None,
+        window_id: "reloading.main".into(),
+        action: "old_event".into(),
+        target_id: None,
+        value: None,
     }]);
-    assert!(runtime.replace_mod_app_windows("reloading", 2, vec![spec("other", "main", 2)]).is_err());
+    assert!(
+        runtime
+            .replace_mod_app_windows("reloading", 2, vec![spec("other", "main", 2)])
+            .is_err()
+    );
     assert_eq!(runtime.app_windows_snapshot().len(), 3);
-    runtime.replace_mod_app_windows("reloading", 2, vec![spec("reloading", "main", 2)]).unwrap();
+    runtime
+        .replace_mod_app_windows("reloading", 2, vec![spec("reloading", "main", 2)])
+        .unwrap();
     let windows = runtime.app_windows_snapshot();
     assert_eq!(windows.len(), 2);
     assert_eq!(windows[0].window_id, "other.main");
@@ -51,7 +63,8 @@ fn simoder_base_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    for rel in ["Simoder-Base", ".analysis/base-button-work"] {
+    {
+        let rel = "Simoder-Base";
         let candidate = root.join(rel);
         if candidate.join("mod.toml").is_file() {
             return candidate;
@@ -66,7 +79,8 @@ fn luau_reload_preserves_live_callbacks_until_publication() {
     use simoder_d3d9::UiStateHost;
     let runtime = Arc::new(IntegratedSimoderRuntime::new());
     let backend = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
-    let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend).unwrap();
+    let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend)
+        .unwrap();
     let package = tempfile::tempdir().unwrap();
     let root = package.path();
     let scripts = root.join("scripts");
@@ -75,7 +89,9 @@ fn luau_reload_preserves_live_callbacks_until_publication() {
     let document = root.join("data/title.toon");
     std::fs::write(&document, "title: Original\n").unwrap();
     let entry = scripts.join("init.luau");
-    let source = |label: &str, fail: bool| format!(r#"
+    let source = |label: &str, fail: bool| {
+        format!(
+            r#"
 return {{ onEnable = function(api)
     assert(__simoder_base == nil and _G.__simoder_base_exports == nil)
     local function open()
@@ -86,10 +102,13 @@ return {{ onEnable = function(api)
     open()
     if {fail} then error("failed after opening") end
 end }}
-"#);
+"#
+        )
+    };
     std::fs::write(&entry, source("old", false)).unwrap();
     let id = "test.reload";
-    host.run_sandboxed_mod_from_dir(id, id, 1, root, "init", "onEnable").unwrap();
+    host.run_sandboxed_mod_from_dir(id, id, 1, root, "init", "onEnable")
+        .unwrap();
     let check = |label: &str, generation| {
         assert!(host.dispatch_keybind(id, "open"));
         let windows = runtime.app_windows_snapshot();
@@ -98,11 +117,18 @@ end }}
         assert_eq!(windows[0].owner_generation, generation);
     };
     std::fs::write(&entry, source("failed", true)).unwrap();
-    let reload = |generation| host.reload_luau_mod(id, generation, root, &entry, |draft| runtime.publish_mod_reload(draft));
+    let reload = |generation| {
+        host.reload_luau_mod(id, generation, root, &entry, |draft| {
+            runtime.publish_mod_reload(draft)
+        })
+    };
     assert!(reload(2).unwrap_err().contains("failed after opening"));
     check("oldOriginal", 1);
     std::fs::write(&entry, source("new", false)).unwrap();
-    assert!(host.reload_luau_mod(id, 3, root, &entry, |_| Err("package changed".into())).is_err());
+    assert!(
+        host.reload_luau_mod(id, 3, root, &entry, |_| Err("package changed".into()))
+            .is_err()
+    );
     check("oldOriginal", 1);
     reload(4).unwrap();
     check("newOriginal", 4);
@@ -116,18 +142,20 @@ end }}
 
 fn simoder_gallery_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("SIMODER_GALLERY_DIR") {
-        return PathBuf::from(dir);
+        let path = PathBuf::from(dir);
+        return std::fs::canonicalize(&path).unwrap_or(path);
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     for rel in [
         "Simoder-UI-Gallery",
         "Simoder-DevTools/mods/simoder.ui_gallery",
         "simoder.ui_gallery",
-        ".analysis/ui-gallery-work",
     ] {
         let candidate = root.join(rel);
         if candidate.join("mod.toml").is_file() {
-            return candidate;
+            // The checkout may expose the gallery through a junction; the
+            // sandboxed loader rejects links, so resolve the real directory.
+            return std::fs::canonicalize(&candidate).unwrap_or(candidate);
         }
     }
     root.join("Simoder-DevTools/mods/simoder.ui_gallery")
@@ -136,7 +164,8 @@ fn simoder_gallery_dir() -> PathBuf {
 #[test]
 fn dynamic_development_tab_cross_mod_interfaces_and_app_window_gallery() {
     let runtime = Arc::new(IntegratedSimoderRuntime::new());
-    let backend: Arc<dyn ModsActionBackend> = Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
+    let backend: Arc<dyn ModsActionBackend> =
+        Arc::new(RuntimeOnlyModsBackend::new(runtime.clone()));
     let host = BaseRuntimeHost::start_from_base_dir(&simoder_base_dir(), runtime.clone(), backend)
         .expect("Simoder-Base DAG should boot cleanly");
 
@@ -265,13 +294,17 @@ fn dynamic_development_tab_cross_mod_interfaces_and_app_window_gallery() {
             value: None,
         },
     ]);
-    host.tick_ui().expect("invoking UI Gallery from Development tab must succeed");
+    host.tick_ui()
+        .expect("invoking UI Gallery from Development tab must succeed");
 
     let windows = runtime.app_windows_snapshot();
     assert_eq!(windows.len(), 1);
     let gallery_win = &windows[0];
     assert_eq!(gallery_win.window_id, "simoder.ui_gallery.main");
-    let frame = gallery_win.frame.as_ref().expect("Gallery supplies a scrui frame");
+    let frame = gallery_win
+        .frame
+        .as_ref()
+        .expect("Gallery supplies a scrui frame");
     let win_json = serde_json::to_string(&gallery_win.node).unwrap();
     assert!(win_json.contains(frame.drag_target.as_deref().unwrap()));
     assert!(win_json.contains(frame.minimize_action.as_deref().unwrap()));
@@ -311,7 +344,8 @@ fn dynamic_development_tab_cross_mod_interfaces_and_app_window_gallery() {
             value: Some("true".into()),
         },
     ]);
-    host.tick_ui().expect("AppWindow controls event must update preview");
+    host.tick_ui()
+        .expect("AppWindow controls event must update preview");
     let windows_after = runtime.app_windows_snapshot();
     let updated_json = serde_json::to_string(&windows_after[0].node).unwrap();
     assert!(
@@ -465,7 +499,8 @@ fn dynamic_development_tab_cross_mod_interfaces_and_app_window_gallery() {
 
     // 8) Revoking alpha.water removes its entry from gallery; revoking simoder.ui_gallery closes AppWindow and hides Development tab!
     host.revoke_mod_in_base("alpha.water");
-    let win_after_alpha_revoke = serde_json::to_string(&runtime.app_windows_snapshot()[0].node).unwrap();
+    let win_after_alpha_revoke =
+        serde_json::to_string(&runtime.app_windows_snapshot()[0].node).unwrap();
     assert!(!win_after_alpha_revoke.contains("Water Pressure Card"));
 
     // Native close removes the desired window so the worker cannot reopen it.
@@ -476,7 +511,8 @@ fn dynamic_development_tab_cross_mod_interfaces_and_app_window_gallery() {
         target_id: None,
         value: None,
     }]);
-    host.tick_ui().expect("native window close must reach the window manager");
+    host.tick_ui()
+        .expect("native window close must reach the window manager");
     assert!(runtime.app_windows_snapshot().is_empty());
 
     host.revoke_mod_in_base("simoder.ui_gallery");
@@ -494,7 +530,11 @@ fn dynamic_development_tab_cross_mod_interfaces_and_app_window_gallery() {
         .iter()
         .find(|p| p.patch_id == "simoder.base.mods-modal")
         .unwrap();
-    assert!(!serde_json::to_string(&final_modal.node).unwrap().contains("\"id\":\"development\""));
+    assert!(
+        !serde_json::to_string(&final_modal.node)
+            .unwrap()
+            .contains("\"id\":\"development\"")
+    );
 }
 
 #[test]
@@ -581,21 +621,42 @@ fn native_css_fallback_drawables_and_scrui_game_layout_pipeline() {
                     }
                 ]
             }]
-        })).unwrap(),
+        }))
+        .unwrap(),
     };
 
     let patches = [patch];
     let layouts = collect_referenced_game_layouts(&patches, |r| runtime.resolve_game_layout(r));
-    assert!(layouts.contains_key("Layouts/Palette/SpeedPanel.js"));
+    assert!(
+        layouts
+            .references
+            .contains_key("Layouts/Palette/SpeedPanel.js")
+    );
+    assert!(
+        layouts
+            .resources
+            .contains_key("Layouts/Palette/SpeedPanel.js")
+    );
 
-    let pkt_no_css = build_sync_packet_ext(1, 0, &patches, false, None, layouts.clone()).unwrap();
+    let legacy_layouts = layouts.resources.clone();
+    let pkt_no_css = build_sync_packet_ext(
+        1,
+        0,
+        &patches,
+        std::collections::BTreeMap::new(),
+        None,
+        legacy_layouts.clone(),
+        None,
+    )
+    .unwrap();
     let pkt_with_css = build_sync_packet_ext(
         2,
         0,
         &patches,
-        false,
+        std::collections::BTreeMap::new(),
         Some(".windowStyles{}\n.Panel_Background_AllRounded{background:#eee;}"),
-        layouts,
+        legacy_layouts,
+        None,
     )
     .unwrap();
 
@@ -756,4 +817,87 @@ fn app_window_shell_handles_text_node_drag_targets_in_capture_phase() {
         shell_src.contains("simoder-window-controls-tray"),
         "__simoderFindDragTarget must ignore clicks inside the window controls tray"
     );
+}
+/// Base owns raw CSS/font/layout composition end-to-end: the host sends raw resources only.
+#[test]
+fn base_composes_raw_game_css_and_layouts_delivered_by_host() {
+    let rt = Runtime::new().unwrap();
+    let ctx = Context::full(&rt).unwrap();
+    ctx.with(|ctx| {
+        let dom_shim = r#"
+            var __nodesById = {};
+            function makeEl(tag) {
+                var el = {
+                    tagName: String(tag).toUpperCase(), _id: "", className: "", textContent: "",
+                    style: {}, attributes: {}, children: [], childNodes: [], parentNode: null, firstChild: null,
+                    setAttribute: function (k, v) { this.attributes[k] = String(v); },
+                    getAttribute: function (k) { return this.attributes[k] !== undefined ? this.attributes[k] : null; },
+                    removeAttribute: function (k) { delete this.attributes[k]; },
+                    appendChild: function (c) { c.parentNode = this; this.children.push(c); this.childNodes.push(c); this.firstChild = this.children[0] || null; return c; },
+                    removeChild: function (c) { var i = this.children.indexOf(c); if (i !== -1) { this.children.splice(i, 1); } this.firstChild = this.children[0] || null; return c; },
+                    querySelector: function () { return null; }, querySelectorAll: function () { return []; },
+                    getBoundingClientRect: function () { return { left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20 }; }
+                };
+                Object.defineProperty(el, "id", { get: function () { return this._id; }, set: function (v) { this._id = String(v); if (v) __nodesById[v] = this; } });
+                return el;
+            }
+            var doc = {
+                head: makeEl("head"), body: makeEl("body"),
+                documentElement: { clientWidth: 1280, clientHeight: 720 },
+                createElement: makeEl,
+                getElementById: function (id) { return __nodesById[id] || null; },
+                querySelectorAll: function () { return []; },
+                addEventListener: function () {}
+            };
+            var window = {
+                document: doc, innerWidth: 1280, innerHeight: 720,
+                __simoderMockPhase: "launcher.menu",
+                addEventListener: function () {},
+                scrui: { gUIManager: { mLocaleManager: { mLocaleCode: "en-us" } } },
+                simcity: {}
+            };
+            var document = doc;
+        "#;
+        ctx.eval::<(), _>(dom_shim).unwrap();
+        let applicator_es5 = std::fs::read_to_string(simoder_base_dir().join("ui/applicator.js")).unwrap();
+        let invoke_expr = format!("var __simoderApply = {applicator_es5};");
+        ctx.eval::<(), _>(invoke_expr.as_str()).unwrap();
+        let apply_fn: rquickjs::Function = ctx.globals().get("__simoderApply").unwrap();
+        let packet = serde_json::json!({
+            "op": "sync", "revision": 1, "reloadGen": 0, "patches": [],
+            "gameCssRaw": {
+                "mode": "rewrite",
+                "stylesheets": [{ "instance": "92319616", "text": "/* c */ .windowStyles{}
+.Panel_Background_AllRounded{background:url('../Graphics/Common/foo.png');}" }],
+                "fonts": [], "assets": {}
+            },
+            "gameLayoutsRaw": {
+                "references": {
+                    "Layouts/Palette/SpeedPanel.js": "Layouts/Palette/SpeedPanel.js",
+                    "Layouts/Palette/SpeedPanel.js#555": "Layouts/Palette/SpeedPanel.js#555"
+                },
+                "resources": {
+                    "Layouts/Palette/SpeedPanel.js": {
+                        "instanceID": 100, "width": 200, "height": 80,
+                        "children": [{ "instanceID": 101, "controlID": 555, "type": "cButton", "text": "Play" }]
+                    }
+                }
+            }
+        });
+        let raw: String = apply_fn.call((packet.to_string().as_str(),)).unwrap();
+        let reply = parse_sync_reply(&raw).unwrap();
+        assert!(!reply.needs_game_css, "raw CSS composition must satisfy needsGameCss");
+        ctx.eval::<(), _>(
+            r#"
+            var host = window.__simoderUiHost;
+            var layout = host.gameLayouts["Layouts/Palette/SpeedPanel.js"];
+            if (!layout || layout.width !== 200) throw new Error("raw layout not composed");
+            var button = host.gameLayouts["Layouts/Palette/SpeedPanel.js#555"];
+            if (!button || button.controlID !== 555) throw new Error("control-ID selection missing");
+            var css = document.getElementById("simoder-game-css-fallback").textContent;
+            if (css.indexOf('url("/game/asset/Graphics/Common/foo.png")') === -1) throw new Error("CSS URL not rewritten: " + css);
+            "#,
+        )
+        .unwrap();
+    });
 }

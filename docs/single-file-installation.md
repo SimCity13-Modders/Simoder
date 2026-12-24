@@ -1,18 +1,21 @@
 # Single-DLL installation
 
-The production target `simoder-runtime` emits one integrated x86 `d3d9.dll`.
-The proxy, supported game hooks, mod lifecycle, Luau compiler/VM and overlay are
-linked into this file. It does not extract executable dependencies or examples.
-Node.js and developer services are not part of the runtime distribution.
+The production package is the `simoder-d3d9` cdylib, built as
+`target/i686-pc-windows-msvc/release/simoder_d3d9.dll` and installed under the
+name `d3d9.dll`. The proxy, supported game hooks, mod lifecycle, Luau compiler/VM
+and UI host are linked into this file. It does not extract executable
+dependencies or examples. Node.js and developer services are not part of the
+runtime distribution.
 
 ## Install, update and remove
 
 1. Close SimCity.
-2. Copy `build/vs2026/bin/Release/d3d9.dll` beside the actual `SimCity.exe`,
-   usually `<installation>/SimCity/SimCity.exe`.
+2. Copy the built `simoder_d3d9.dll` beside the actual `SimCity.exe` and rename it
+   to `d3d9.dll`; the expected layout is `<installation>/SimCity/SimCity.exe`
+   and `<installation>/SimCity/d3d9.dll`.
 3. Launch normally through EA App.
 
-VS2022 builds use the corresponding `build/vs2022` directory. Preserve a foreign
+Preserve a foreign
 `d3d9.dll`, such as a graphics mod: proxy chaining is unsupported. Updates replace
 the DLL while the game is closed. Removing it stops automatic startup and retains
 user mods/settings. Program Files installation can require administrator access.
@@ -32,16 +35,22 @@ forwarding available rather than installing unsupported hooks.
 
 ## Build and checks
 
+The workspace format crates (`dbpf`, `sc-properties`, `rw4`) and `sc-map` pin one public
+OpenSCP git revision (`Fluffy-SC2013/fluffy-open-scp` `0a5b3f8a`); a clean build needs network
+access or a populated Cargo git cache for the first fetch. After that first fetch the
+`--offline` commands below work from the cache. The pin is temporary until OpenSCP publishes
+its map/transport crate on crates.io (see `docs/changelog.md`).
+
 ```powershell
-cmake --preset vs2026-x86
-cmake --build --preset vs2026-release --target simoder-runtime
+cargo build -p simoder-d3d9 --target i686-pc-windows-msvc --offline
 ```
 
-Build all tests before running CTest. The integrated bootstrap test starts a
-synthetic host with only the DLL beside it and verifies graphics forwarding,
-safe unsupported-build rejection and absence of extracted DLL/EXE dependencies.
-Desktop Direct3D access is required. These checks do not prove behavior in an
-actual EA-launched city; live-game acceptance must be recorded separately.
+Run the workspace tests with `cargo test --workspace --offline`. The integration
+tests boot `IntegratedSimoderRuntime` against a temporary game directory with a
+synthetic `SimCity.exe`, exercise the D3D9 forwarding table, and reject an
+unsupported game build before any hook is installed. They do not launch the game
+and do not need a display or a Direct3D device. These checks do not prove behavior
+in an actual EA-launched city; live-game acceptance must be recorded separately.
 
 Example mods and optional developer services are installed from DevTools. Luau
 gameplay requires no external compiler. Optional TypeScript/native-resource

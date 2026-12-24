@@ -23,8 +23,8 @@ use simoder_mods::{
     reject_reparse_or_symlink, resolve_safe_relative_path,
 };
 
-const MAX_DEV_UI_TOOLS_PER_MOD: usize = 32;
-const MAX_DEV_UI_KEYBINDS_PER_MOD: usize = 32;
+const MAX_DEV_UI_TOOLS_PER_MOD: usize = 256;
+const MAX_DEV_UI_KEYBINDS_PER_MOD: usize = 256;
 const MAX_DEV_UI_TOOL_JSON_BYTES: usize = 64 * 1024;
 const MAX_DEV_UI_SCRIPT_BYTES: usize = 1024 * 1024;
 const DEV_UI_DIR_NAME: &str = "dev_ui";
@@ -34,6 +34,7 @@ const DEV_UI_KEYBINDS_FILE_NAME: &str = "keybinds.json";
 /// One optional MCP tool entry declared in a Dev UI mod's `dev_ui/mcp_tools.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct DevUiToolManifestEntry {
     /// Short tool name (automatically namespaced as `"<mod_id>.<name>"`).
     pub name: String,
@@ -53,6 +54,7 @@ pub struct DevUiToolManifestEntry {
 /// One optional keybind entry declared in a Dev UI mod's `dev_ui/keybinds.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct DevUiKeybindManifestEntry {
     /// Short action identifier within the mod (e.g. `"toggle_panel"`).
     pub id: String,
@@ -114,35 +116,36 @@ pub fn load_dev_ui_keybind_manifest(
     Ok(entries)
 }
 
-/// Register a Dev UI mod's declared keybinds in [`KeybindRegistry`].
+/// Replace a Dev UI mod's declared bindings in [`KeybindRegistry`] as one validated set.
 pub fn register_dev_ui_keybinds(
     registry: &mut KeybindRegistry,
     mod_id: &str,
     entries: &[DevUiKeybindManifestEntry],
 ) -> Result<usize, String> {
-    let mut count = 0usize;
-    for entry in entries {
-        let default_chord = match entry
-            .default_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => Some(KeyChord::parse(raw)?),
-            None => None,
-        };
-        let desc = KeybindDescriptor {
-            owner_mod_id: mod_id.to_string(),
-            action_id: entry.id.clone(),
-            title: entry.title.clone(),
-            description: entry.description.clone(),
-            context: KeybindContext::parse(&entry.context)?,
-            default_chord,
-        };
-        registry.register(desc)?;
-        count += 1;
-    }
-    Ok(count)
+    let descriptors = entries
+        .iter()
+        .map(|entry| {
+            let default_chord = match entry
+                .default_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(KeyChord::parse(raw)?),
+                None => None,
+            };
+            Ok(KeybindDescriptor {
+                owner_mod_id: mod_id.to_string(),
+                action_id: entry.id.clone(),
+                title: entry.title.clone(),
+                description: entry.description.clone(),
+                context: KeybindContext::parse(&entry.context)?,
+                default_chord,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    registry.replace_dev_ui(mod_id, descriptors)?;
+    Ok(entries.len())
 }
 
 /// Parse and validate `dev_ui/mcp_tools.json` entries.
@@ -162,7 +165,9 @@ pub fn load_dev_ui_tool_manifest(raw_json: &str) -> Result<Vec<DevUiToolManifest
             || entry.op.trim().is_empty()
             || entry.description.trim().is_empty()
         {
-            return Err("dev_ui tool entry requires non-empty name, op, and description".to_string());
+            return Err(
+                "dev_ui tool entry requires non-empty name, op, and description".to_string(),
+            );
         }
     }
     Ok(entries)
@@ -186,14 +191,21 @@ pub fn discover_dev_ui_mods(mods_root: &Path) -> Vec<DevUiModDescriptor> {
         let Ok(def) = load_mod_definition(&mod_dir) else {
             continue;
         };
-        let Some(script_rel) = def
+        // Prefer the explicit `[dev_ui]` entry so one mod can ship both a sandboxed
+        // `[scripts]` runtime and a direct EAWebKit DOM overlay. Legacy mods that
+        // declared a single JS `[scripts]` entry under `dev_ui/` remain supported.
+        let script_rel = if let Some(dev_ui) = def.dev_ui() {
+            dev_ui.entry.trim().to_string()
+        } else if let Some(legacy) = def
             .scripts()
             .map(|s| s.entry.trim())
             .filter(|p| p.ends_with(".js"))
-        else {
+        {
+            legacy.to_string()
+        } else {
             continue;
         };
-        let Ok(script_path) = resolve_safe_relative_path(&mod_dir, script_rel, Some("dev_ui/"))
+        let Ok(script_path) = resolve_safe_relative_path(&mod_dir, &script_rel, Some("dev_ui/"))
         else {
             continue;
         };
@@ -201,7 +213,9 @@ pub fn discover_dev_ui_mods(mods_root: &Path) -> Vec<DevUiModDescriptor> {
         let tools_path = (tools_candidate.is_file()
             && reject_reparse_or_symlink(&tools_candidate).is_ok())
         .then_some(tools_candidate);
-        let keybinds_candidate = mod_dir.join(DEV_UI_DIR_NAME).join(DEV_UI_KEYBINDS_FILE_NAME);
+        let keybinds_candidate = mod_dir
+            .join(DEV_UI_DIR_NAME)
+            .join(DEV_UI_KEYBINDS_FILE_NAME);
         let keybinds_path = (keybinds_candidate.is_file()
             && reject_reparse_or_symlink(&keybinds_candidate).is_ok())
         .then_some(keybinds_candidate);

@@ -16,14 +16,19 @@ use parking_lot::Mutex;
 use simoder_core::DiagnosticLogPipeline;
 
 use crate::win32_console::{current_thread_id, unix_time_ms};
-use crate::win32_hook_util::{patch_pointer_slot, read_struct};
+use crate::win32_hook_util::{patch_pointer_slot, proc_address, read_struct};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 type HModule = *mut c_void;
-type Handle = *mut c_void;
 
 const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 const MAX_ODS_BYTES: usize = 4096;
 const MAX_ODS_WCHARS: usize = MAX_ODS_BYTES / 2;
+/// Upper bound for an imported DLL or function name read from the IAT (`IMPORT_NAME_MAX`-scale).
+const MAX_IAT_NAME_BYTES: usize = 256;
 
 #[cfg(target_pointer_width = "32")]
 const ORDINAL_FLAG: usize = 0x8000_0000;
@@ -40,6 +45,8 @@ struct ImageImportDescriptor {
     first_thunk: u32,
 }
 
+const _: () = assert!(size_of::<ImageImportDescriptor>() == 20);
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ImageDataDirectory {
@@ -47,21 +54,7 @@ struct ImageDataDirectory {
     size: u32,
 }
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetModuleHandleW(lp_module_name: *const u16) -> HModule;
-    fn GetProcAddress(h_module: HModule, lp_proc_name: *const i8) -> *const c_void;
-    fn GetCurrentProcess() -> Handle;
-    fn ReadProcessMemory(
-        h_process: Handle,
-        lp_base_address: *const c_void,
-        lp_buffer: *mut c_void,
-        n_size: usize,
-        lp_number_of_bytes_read: *mut usize,
-    ) -> i32;
-    fn GetLastError() -> u32;
-    fn SetLastError(dw_err_code: u32);
-}
+const _: () = assert!(size_of::<ImageDataDirectory>() == 8);
 
 static ODS_PIPELINE: Mutex<Option<Arc<DiagnosticLogPipeline>>> = Mutex::new(None);
 static PATCHED_SLOTS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -71,6 +64,7 @@ static ORIG_ODS_W: AtomicUsize = AtomicUsize::new(0);
 type FnOdsA = unsafe extern "system" fn(*const u8);
 type FnOdsW = unsafe extern "system" fn(*const u16);
 
+// SAFETY: Replacement `OutputDebugStringA` entry invoked with the caller's NUL-terminated string pointer; the body reads at most `MAX_ODS_BYTES` through checked `ReadProcessMemory` and preserves `GetLastError`.
 unsafe extern "system" fn hook_ods_a(ptr: *const u8) {
     // SAFETY: Preserves caller `GetLastError()`, invokes original `OutputDebugStringA` first,
     // and reads at most `MAX_ODS_BYTES` via checked `ReadProcessMemory` before forwarding.
@@ -96,6 +90,7 @@ unsafe extern "system" fn hook_ods_a(ptr: *const u8) {
     }
 }
 
+// SAFETY: Replacement `OutputDebugStringW` entry invoked with the caller's NUL-terminated UTF-16 pointer; the body reads at most `MAX_ODS_WCHARS` code units through checked `ReadProcessMemory`.
 unsafe extern "system" fn hook_ods_w(ptr: *const u16) {
     // SAFETY: Preserves caller `GetLastError()`, invokes original `OutputDebugStringW` first,
     // and reads at most `MAX_ODS_WCHARS` UTF-16 code units via checked `ReadProcessMemory`.
@@ -176,21 +171,17 @@ fn read_remote_wide_cstr(ptr: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-unsafe fn read_cstr_at(base: usize, rva: u32) -> Option<String> {
+/// Read a NUL-terminated IAT name at `base + rva` through the checked process reader.
+///
+/// The previous version walked a raw pointer byte by byte, so a malformed IAT entry produced an
+/// unvalidated read instead of a rejected one. Bounds, page validity and termination are now the same
+/// checks every other process read uses.
+fn read_cstr_at(base: usize, rva: u32) -> Option<String> {
     if rva == 0 {
         return None;
     }
-    let ptr = (base + rva as usize) as *const u8;
-    let mut bytes = Vec::with_capacity(64);
-    for i in 0..256 {
-        // SAFETY: Caller verified `rva` lies within a loaded PE module image.
-        let b = unsafe { *ptr.add(i) };
-        if b == 0 {
-            break;
-        }
-        bytes.push(b);
-    }
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let addr = base.checked_add(rva as usize)?;
+    crate::win32_hook_util::read_remote_cstr(addr, MAX_IAT_NAME_BYTES)
 }
 
 fn is_debug_import_dll(name: &str) -> bool {
@@ -212,6 +203,7 @@ fn patch_iat_slot(slot_addr: usize, new_fn: usize, orig_store: &AtomicUsize) -> 
     true
 }
 
+// SAFETY: `module` must be a live loaded PE base handle whose headers and import directory are mapped; the body validates PE ranges before patching the IAT under the slot writer lock.
 unsafe fn hook_module_iat(module: HModule) -> usize {
     if module.is_null() {
         return 0;
@@ -234,9 +226,8 @@ unsafe fn hook_module_iat(module: HModule) -> usize {
             0x020B => 112, // PE32+
             _ => return 0,
         };
-        let import_dir: ImageDataDirectory = read_image_value(
-            opt_header + data_dir_offset + IMAGE_DIRECTORY_ENTRY_IMPORT * 8,
-        );
+        let import_dir: ImageDataDirectory =
+            read_image_value(opt_header + data_dir_offset + IMAGE_DIRECTORY_ENTRY_IMPORT * 8);
         if import_dir.virtual_address == 0 {
             return 0;
         }
@@ -266,7 +257,8 @@ unsafe fn hook_module_iat(module: HModule) -> usize {
                         break;
                     }
                     if (oft_entry & ORDINAL_FLAG) == 0
-                        && let Some(fn_name) = read_cstr_at(base, (oft_entry as u32).saturating_add(2))
+                        && let Some(fn_name) =
+                            read_cstr_at(base, (oft_entry as u32).saturating_add(2))
                     {
                         let slot_addr = base + desc.first_thunk as usize + idx * size_of::<usize>();
                         let matched = (fn_name == "OutputDebugStringA"
@@ -297,17 +289,19 @@ unsafe fn hook_module_iat(module: HModule) -> usize {
 fn resolve_ods_targets() -> (Vec<usize>, Vec<usize>) {
     let mut a_addrs = Vec::new();
     let mut w_addrs = Vec::new();
-    for dll in ["kernel32.dll\0", "kernelbase.dll\0"] {
-        let wide: Vec<u16> = dll.encode_utf16().collect();
+    for dll in ["kernel32.dll", "kernelbase.dll"] {
+        let Ok(wide) = crate::win32_cstr::to_wide_null(dll) else {
+            continue;
+        };
         // SAFETY: `wide` is NUL-terminated UTF-16; `"OutputDebugStringA\0"` / `"OutputDebugStringW\0"` are NUL-terminated ASCII.
         unsafe {
             let hmod = GetModuleHandleW(wide.as_ptr());
             if !hmod.is_null() {
-                let pa = GetProcAddress(hmod, c"OutputDebugStringA".as_ptr()) as usize;
+                let pa = proc_address(hmod, c"OutputDebugStringA".as_ptr()) as usize;
                 if pa != 0 && !a_addrs.contains(&pa) {
                     a_addrs.push(pa);
                 }
-                let pw = GetProcAddress(hmod, c"OutputDebugStringW".as_ptr()) as usize;
+                let pw = proc_address(hmod, c"OutputDebugStringW".as_ptr()) as usize;
                 if pw != 0 && !w_addrs.contains(&pw) {
                     w_addrs.push(pw);
                 }
@@ -332,13 +326,17 @@ struct ImageSectionHeader {
     characteristics: u32,
 }
 
+const _: () = assert!(size_of::<ImageSectionHeader>() == 40);
+
 /// Read a copied PE value without assuming the image address is naturally aligned.
+// SAFETY: Caller passes an address into a loaded module image and has validated the relevant PE offsets; `read_unaligned` avoids imposing Rust alignment on PE data.
 unsafe fn read_image_value<T: Copy>(address: usize) -> T {
     // SAFETY: Callers pass an address into a loaded module image and validate the relevant PE
     // offsets before calling. `read_unaligned` avoids imposing Rust alignment on PE data.
     unsafe { (address as *const T).read_unaligned() }
 }
 
+// SAFETY: `module` must be a live loaded PE base handle and `targets_a`/`targets_w` the verified IAT slot addresses for the build; the body validates PE ranges before writing.
 unsafe fn hook_unpacked_iat_pointers(
     module: HModule,
     targets_a: &[usize],
@@ -412,7 +410,9 @@ pub fn install_output_debug_string_hooks(pipeline: Arc<DiagnosticLogPipeline>) -
             let (targets_a, targets_w) = resolve_ods_targets();
             total += hook_unpacked_iat_pointers(exe_mod, &targets_a, &targets_w);
         }
-        let eawebkit: Vec<u16> = "EAWebKit.dll\0".encode_utf16().collect();
+        let Ok(eawebkit) = crate::win32_cstr::to_wide_null("EAWebKit.dll") else {
+            return total;
+        };
         total += hook_module_iat(GetModuleHandleW(eawebkit.as_ptr()));
     }
     total

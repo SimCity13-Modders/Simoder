@@ -12,6 +12,10 @@ concepts, not shipped ABI or manifest fields.
 
 ## MOWN-01 — Source-verified starting point
 
+A `src/...` path in the "Historical source" column is the retired C++ baseline recorded at U3f-j
+discovery. That tree was removed under **Strictly NO Legacy** ([release hygiene](release-hygiene.md)); the
+live implementation is `crates/simoder-mods/src/manager/`, and the offsets are not current.
+
 | Observed fact at U3f-j discovery (not current line offsets after later units) | Historical source |
 | --- | --- |
 | Canonical records contain definition/fingerprint, pending candidate, VM, service supervisor, scope and script patches; no sealed origin/record stamp | `src/mods/mod_manager.hpp:109` |
@@ -236,7 +240,7 @@ network operation, commit, push or PR change is included. U3f-i's 23/23 tests an
 1178 checks remain historical evidence for its narrower candidate. They are not
 executed proof of this proposed integration. Exact current source hashes,
 preservation checks, discovery evidence and independent verdict are retained in
-ignored `.analysis/u3fj-2026-10-16/`. VM, crash trials and PR #7 remain parked.
+ignored ignored investigation evidence. VM, crash trials and pull request 7 remain parked.
 
 Later U3f-k/l1/l2 qualified immutable capture and isolated joint plumbing, not the
 actual manager. Current source/lifetime gates, initializer restrictions and ordered

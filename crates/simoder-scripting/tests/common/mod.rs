@@ -7,44 +7,76 @@ use std::sync::{Arc, Mutex};
 
 use simoder_core::Tgi;
 use simoder_scripting::{
-    DueDelayedCall, FloatObservation, ModIdentity, PropObserver, PropertyAlias, SchedulerTickSink,
-    ScriptDefinition, ScriptError, ScriptLanguage, ScriptLimits, ScriptModuleSource,
-    ScriptPatchCommand, VmGeneration,
+    BuildingInstanceSnapshot, DueDelayedCall, ModIdentity, PropObservation, PropObserver,
+    PropResourceInspection, PropScope, PropertyAlias, SchedulerTickSink, ScriptDefinition,
+    ScriptError, ScriptLanguage, ScriptLimits, ScriptModuleSource, ScriptPatchCommand,
+    VmGeneration,
 };
 
 type PropObservationKey = ((u32, u32, u32), u32);
 
 pub struct MockPropHost {
-    observations: Mutex<BTreeMap<PropObservationKey, FloatObservation>>,
+    observations: Mutex<BTreeMap<PropObservationKey, PropObservation>>,
+    inspections: Mutex<BTreeMap<(u32, u32, u32), PropResourceInspection>>,
+    instances: Mutex<Vec<BuildingInstanceSnapshot>>,
 }
 
 impl MockPropHost {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             observations: Mutex::new(BTreeMap::new()),
+            inspections: Mutex::new(BTreeMap::new()),
+            instances: Mutex::new(Vec::new()),
         })
     }
 
-    pub fn insert(&self, target: Tgi, prop_id: u32, obs: FloatObservation) {
+    pub fn insert(&self, target: Tgi, prop_id: u32, obs: PropObservation) {
         self.observations
             .lock()
             .unwrap()
             .insert((simoder_core::tgi_key(target), prop_id), obs);
     }
+
+    pub fn insert_inspection(&self, target: Tgi, inspection: PropResourceInspection) {
+        self.inspections
+            .lock()
+            .unwrap()
+            .insert(simoder_core::tgi_key(target), inspection);
+    }
+
+    pub fn set_instances(&self, instances: Vec<BuildingInstanceSnapshot>) {
+        *self.instances.lock().unwrap() = instances;
+    }
 }
 
 impl PropObserver for MockPropHost {
-    fn read_float(
+    fn read_prop(
         &self,
         target: Tgi,
         property_id: u32,
-    ) -> Result<Option<FloatObservation>, ScriptError> {
-        Ok(self
+        scope: &PropScope,
+        _live: bool,
+    ) -> Result<Option<PropObservation>, ScriptError> {
+        let observation = self
             .observations
             .lock()
             .unwrap()
             .get(&(simoder_core::tgi_key(target), property_id))
+            .cloned();
+        Ok(observation.filter(|observation| &observation.scope == scope))
+    }
+
+    fn inspect_resource(&self, target: Tgi) -> Result<Option<PropResourceInspection>, ScriptError> {
+        Ok(self
+            .inspections
+            .lock()
+            .unwrap()
+            .get(&simoder_core::tgi_key(target))
             .cloned())
+    }
+
+    fn list_instances(&self) -> Result<Vec<BuildingInstanceSnapshot>, ScriptError> {
+        Ok(self.instances.lock().unwrap().clone())
     }
 }
 
@@ -68,7 +100,8 @@ impl RecordingTickSink {
 
 impl SchedulerTickSink for RecordingTickSink {
     fn on_log(&mut self, identity: &ModIdentity, message: &str) {
-        self.logs.push((identity.mod_id.clone(), message.to_string()));
+        self.logs
+            .push((identity.mod_id.clone(), message.to_string()));
     }
 
     fn on_patch_commands(
@@ -83,11 +116,9 @@ impl SchedulerTickSink for RecordingTickSink {
         Ok(())
     }
 
-    fn on_delayed_call(
-        &mut self,
-        due: DueDelayedCall,
-    ) -> Result<(), String> {
-        self.delayed.push(format!("{}:{}", due.owner.mod_id, due.call_id));
+    fn on_delayed_call(&mut self, due: DueDelayedCall) -> Result<(), String> {
+        self.delayed
+            .push(format!("{}:{}", due.owner.mod_id, due.call_id));
         Ok(())
     }
 }
@@ -108,7 +139,11 @@ pub fn mod_id(name: &str, generation: u64) -> ModIdentity {
     ModIdentity::new(name, vm_gen(generation)).unwrap()
 }
 
-pub fn luau_def(mod_id_str: &str, entry_code: &str, modules: Vec<ScriptModuleSource>) -> ScriptDefinition {
+pub fn luau_def(
+    mod_id_str: &str,
+    entry_code: &str,
+    modules: Vec<ScriptModuleSource>,
+) -> ScriptDefinition {
     let mut resource_aliases = BTreeMap::new();
     resource_aliases.insert("sanitizer".to_string(), sample_tgi());
     let mut property_aliases = BTreeMap::new();
@@ -118,6 +153,7 @@ pub fn luau_def(mod_id_str: &str, entry_code: &str, modules: Vec<ScriptModuleSou
             name: "operatingCost".into(),
             property_id: 0x09AE_19D7,
             source: "SimCity-EcoGame".into(),
+            declared_type: Some("float".into()),
         },
     );
     ScriptDefinition {
@@ -126,7 +162,12 @@ pub fn luau_def(mod_id_str: &str, entry_code: &str, modules: Vec<ScriptModuleSou
         entry: "scripts/main.luau".into(),
         entry_code: entry_code.into(),
         modules,
-        limits: ScriptLimits::default(),
+        limits: ScriptLimits {
+            // Generous default for integration fixtures on loaded CI runners; budget enforcement
+            // tests set an explicit tighter budget on their own definitions.
+            budget_ms: 20,
+            ..ScriptLimits::default()
+        },
         resource_aliases,
         property_aliases,
         assets: Default::default(),
@@ -134,7 +175,11 @@ pub fn luau_def(mod_id_str: &str, entry_code: &str, modules: Vec<ScriptModuleSou
     }
 }
 
-pub fn js_def(mod_id_str: &str, entry_code: &str, modules: Vec<ScriptModuleSource>) -> ScriptDefinition {
+pub fn js_def(
+    mod_id_str: &str,
+    entry_code: &str,
+    modules: Vec<ScriptModuleSource>,
+) -> ScriptDefinition {
     let mut def = luau_def(mod_id_str, entry_code, modules);
     def.language = ScriptLanguage::JavaScript;
     def.entry = "scripts/main.js".into();

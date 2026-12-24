@@ -2,10 +2,25 @@
 
 ## Discovery
 
-`Refresh` scans only immediate real directories under the game-root `mods/`. Symlinks/reparse
-targets are rejected. Current `mod.toml` manifests are parsed into typed models. `mod_candidate` verifies
-input fingerprints before and after preparation with bounded retries. Persistently
-changing inputs are rejected without publishing a partial candidate.
+`Refresh` scans only immediate real directories under the game-root `mods/` for authoring/script
+mods managed by `ModManager`. Symlinks/reparse targets are rejected. Current `mod.toml` manifests
+are parsed into typed models. Native DLL discovery/admission remains boot-time (Refresh does not
+rescan or admit DLLs); region declarations are applied at startup and re-applied in-session when
+the enabled region-declaring mod set changes.
+In the Mods UI, the **Refresh** button calls `host.mods.refresh`
+(`ModsActionBackend::refresh_mods` → `ModManager::refresh`) before fetching the snapshot, so the
+rescan result renders immediately; a refresh error is shown in the modal feedback notice. The
+Win32 backend also marks sandboxed Luau mods dirty and resynchronizes in-memory raw resources on
+the game thread (the same reconciliation as a mod toggle) even when the refresh call returns an
+error, because a rescan can retire an active authoring mod whose directory disappeared before
+state persistence fails. If that missing active mod also declared a region, the manager record and
+UI become `Missing`, and the same refresh re-applies region declarations: the missing mod's
+declaration-owned profiles are unregistered, its declared templates/packages are removed (slot and
+allocation pins are kept so a later re-enable restores the same identity), and the launcher's
+template cache is refreshed. A still-enabled region mod whose declaration fails the pass keeps its
+previous profiles (fail-closed) and reports its failure in the Mods list.
+`manifest::load_stable_candidate` verifies input fingerprints before and after preparation with
+bounded retries. Persistently changing inputs are rejected without publishing a partial candidate.
 
 Directory names are display locations, not identity. The manifest `id` is the stable key. Duplicate
 IDs fail with all conflicting paths. A malformed entry does not stop valid mods.
@@ -25,15 +40,21 @@ Active + changed files -> Changed --OFF--> Inactive --ON--> Active
 Active + removed folder -> Missing + registry removal
 ```
 
-ON validates the complete typed definition, atomically registers all owned patches, invalidates
-only affected TGIs, rebuilds retained live resources, and persists activation order. Immediately
+ON validates the complete typed definition, atomically registers all owned patches and persists
+activation order. Immediately
 before ON, discovery rereads the source files so an edit performed while OFF does not require a
 separate Refresh. A registry or persistence failure leaves no partial patch set. OFF removes
-ownership and immediately rebuilds retained live resources from vanilla plus remaining active mods.
+ownership and publishes a registry generation that no longer contains the mod's patches.
 
 The user activation order in `simoder/state.toon` is the deterministic patch order. Persistence
-uses a sibling temporary file and `MoveFileExW` replacement with write-through. A new installation
-starts with an empty enabled list.
+uses `simoder_formats::write_atomic`: a sibling temporary file, a flush, then an atomic rename
+over the previous document. A new installation starts with an empty enabled list.
+Every write merges the on-disk enabled list with the in-memory activation order and removes only
+the IDs named by the operation (OFF or a confirmed removed folder), so a toggle never drops other
+enabled mods or hand-added entries. At startup, persisted IDs whose mod directory is unavailable
+or whose activation fails stay in `state.toon` and are reported once as a `WARN` naming the entries
+not restored; an unreadable `state.toon` is left untouched. Each write emits
+`state.toon saved by <component> (<N> entries)`.
 
 ## Refresh policy
 
@@ -42,6 +63,9 @@ starts with an empty enabled list.
 - active valid files changed: `Changed`, old committed definition retained;
 - active files become malformed: `Changed` with diagnostic, old definition retained;
 - active directory removed: patches removed, cache invalidated, persisted ID removed, UI `Missing`;
+  a region-declaring active mod's declaration is unloaded by the same Refresh (profiles
+  unregistered, templates/packages removed, slot/allocation pins kept, launcher caches refreshed;
+  ), and native DLLs are not rescanned or unloaded by Refresh;
 - duplicate active ID introduced: old definition remains until the user switches it OFF.
 
 Refresh does not silently reload active mods. The overlay can preview complete current/pending
@@ -54,11 +78,36 @@ the old patch but leaves the entry `Failed` until a later Refresh validates corr
 
 ## Runtime refresh boundary
 
-After registry publication, every retained matching PROP instance is rebuilt transactionally from
-its process-lifetime vanilla snapshot. Invalid or stale addresses are skipped, structural drift is
-never overwritten, and future deserialization uses the same registry generation. A subsystem that
-copied a PROP value into another game-owned object may still require its panel or object to be
-recreated; Simoder does not guess unverified consumer layouts.
+Registry publication is the boundary: each transition publishes a new immutable
+`PatchRegistrySnapshot`, and a consumer that starts after the transition sees it.
+The runtime does not install a PROP deserializer hook in this line, so it neither
+rebuilds nor detaches a live game-owned resource; a future hook must consume the
+published snapshot. A subsystem that copied a PROP value into another game-owned
+object may still require its panel or object to be recreated; Simoder does not
+guess unverified consumer layouts.
+
+## Sandboxed Luau lifecycle
+
+A `[scripts] language = "luau"` mod runs on `Simoder-Base`'s sandboxed `mlua` host, not in
+the script scheduler. Enablement is the persisted activation order alone: a mod is loaded
+because it is effectively enabled for the active region, never because it declares UI
+patches, keybinds or windows. A script-only mod therefore takes exactly the same enable
+path as a mod with declarative patches, and its `onEnable` runs once per enable.
+
+The host drives the hooks of the mod's entry table:
+
+| Hook | When | Isolation |
+| --- | --- | --- |
+| `onEnable(api)` | once per enable, and once per new `Simoder-Base` Lua generation | a throwing mod is logged as `WARN`; only that mod fails to load |
+| `onTick(deltaSeconds)` | once per `Simoder-Base` UI sync tick, with wall-clock seconds since the previous mod tick | a throwing callback is logged, its generation stays loaded, other mods still tick |
+| `onDisable()` | on disable and on clean shutdown, before the mod's capabilities are revoked | a throwing callback is logged; teardown still completes |
+
+`onTick` and `onDisable` are captured from the same entry table as `onEnable` when the
+generation is admitted, so a mod that reports through a callback needs no second script
+load. A hot-reload publishes a replacement generation and discards the previous hooks
+without calling the previous `onDisable`. A sandboxed Luau mod has no console: `print` is
+forwarded to the attributed mod log, and a hook that raises is the only other channel it
+has for reporting a failure.
 
 ## UI HotReload boundary
 
@@ -87,6 +136,18 @@ Luau stages the localization catalog, patches, window handlers, keybinds, interf
 exports and game flags together. Initializers can call
 `api.windows.wasOpenBeforeReload(id)` to republish an open window under the same ID.
 Syntax, initialization and publication errors retain the previous generation.
+
+**Region-declaring mods are not hot-reloaded.** A mod whose root declares a region (legacy
+`region.toon` or Schema 4 `mod.toml`) is refused at the Luau reload entry before any staging,
+script execution or profile replacement, with the named reason `REGION_HOT_RELOAD_REFUSED`; the
+live generation and the active/declared region profile stay in place and no dimensions fall back
+to vanilla. A script/text edit is still refused because a reload publication cannot re-stage
+declarations. Enabling or disabling a region-declaring mod in the Mods menu (or via MCP
+`simoder_set_mod_enabled`) re-applies or unloads its declaration immediately without a restart —
+profiles, declared templates/packages and the launcher's template cache — and disable→enable is the
+supported in-session way to apply an edited region tree. Non-region script/UI/prop mods keep the
+hot classes above. The full matrix (hot / region / enable-disable / restart) is in the
+[region authoring guide](guides/region-authoring.md#hot-reload-matrix-t9).
 
 Place display PNGs under `ui/images/` and TOON documents under `data/` or
 `locs/`. Access the immutable generation snapshot with `api.assets.image(path)`

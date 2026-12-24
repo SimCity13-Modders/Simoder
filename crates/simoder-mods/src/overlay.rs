@@ -3,19 +3,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write as _;
 
 use simoder_core::{Tgi, hex};
-use simoder_formats::{Kind, Key, Package, PropertyFile, Value, build_resource_overlay};
-use tempfile::NamedTempFile;
+use simoder_formats::{
+    FormatError, IndexEntry, Key, Kind, MemoryPackage, MemoryParseLimits, Package, PropertyFile,
+    Value, build_resource_overlay,
+};
 
 use crate::{assets, config, types::*};
 
-/// Inspect package metadata records (`type = 0x00B1B104`, `group = 0x40404000`) to determine
-/// retail `SP::AddPackageIfValid` signature policy.
-pub fn inspect_package_metadata_policy(package: &Package) -> PackageMetadataVerdict {
-    let count = package
-        .entries()
+/// Classify `SP::AddPackageIfValid` signature policy from a package index.
+fn verdict_from_entries(entries: &[IndexEntry]) -> PackageMetadataVerdict {
+    let count = entries
         .iter()
         .filter(|entry| {
             entry.id.type_id == config::PROP_TYPE_ID
@@ -29,20 +28,28 @@ pub fn inspect_package_metadata_policy(package: &Package) -> PackageMetadataVerd
     }
 }
 
-/// Inspect in-memory DBPF package bytes by staging through a temporary file so [`Package::open`]
-/// validates the header and index cleanly on disk.
+/// Inspect package metadata records (`type = 0x00B1B104`, `group = 0x40404000`) to determine
+/// retail `SP::AddPackageIfValid` signature policy.
+pub fn inspect_package_metadata_policy(package: &Package) -> PackageMetadataVerdict {
+    verdict_from_entries(package.entries())
+}
+
+/// Inspect in-memory DBPF package bytes without staging them to disk.
+///
+/// Uses the same header and index parser as [`Package::open`] through
+/// [`MemoryPackage::parse_with_limits`], bounded by the mod asset size and entry limits.
 pub fn inspect_package_bytes_metadata_policy(
     bytes: &[u8],
 ) -> Result<PackageMetadataVerdict, ModError> {
-    let mut temp = NamedTempFile::new()?;
-    temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    let temp_path = temp.into_temp_path();
-    let verdict = {
-        let package = Package::open(&temp_path).map_err(simoder_formats::FormatError::from)?;
-        inspect_package_metadata_policy(&package)
-    };
-    Ok(verdict)
+    let package = MemoryPackage::parse_with_limits(
+        bytes,
+        MemoryParseLimits {
+            max_input_bytes: config::MAX_ASSET_BYTES as usize,
+            max_entries: config::MAX_RESOURCE_ENTRIES as u32,
+        },
+    )
+    .map_err(FormatError::from)?;
+    Ok(verdict_from_entries(package.entries()))
 }
 
 /// Report whether packages mounted in `location` override base-game resources (`true` for `SimCityData/`).
@@ -53,10 +60,7 @@ pub const fn mount_overrides_base_game(location: PackageMountLocation) -> bool {
 /// Rewrite matching [`Key`] TGI references across scalar and array properties in `prop`.
 ///
 /// Returns the number of [`Key`] values rewritten.
-pub fn rewrite_tgi_references(
-    prop: &mut PropertyFile,
-    replacements: &HashMap<Tgi, Tgi>,
-) -> usize {
+pub fn rewrite_tgi_references(prop: &mut PropertyFile, replacements: &HashMap<Tgi, Tgi>) -> usize {
     let mut rewritten = 0usize;
     for property in &mut prop.values {
         match &mut property.kind {

@@ -13,8 +13,43 @@ pub const STATE_FILE_NAME: &str = "state.toon";
 /// Canonical TOON filename storing user-approved or denied native `.dll` mod SHA-256 trust decisions.
 pub const NATIVE_TRUST_FILE_NAME: &str = "native_trust.toon";
 
+/// Canonical TOON filename of a mod's region declaration document in the mod root directory.
+///
+/// A mod ships at most one declaration; the document is loaded through the same strict persisted
+/// loader as [`STATE_FILE_NAME`] and [`NATIVE_TRUST_FILE_NAME`], never from the TOML manifest.
+pub const REGION_DECLARATION_FILE_NAME: &str = "region.toon";
+
+/// Schema version of the Schema 4 editable region mod format (ADR-0004).
+pub const REGION_FORMAT_SCHEMA_VERSION: i64 = 4;
+
+/// Canonical `contract` identifier for Schema 4 region mod manifests.
+pub const REGION_FORMAT_CONTRACT: &str = "simoder.region";
+
+/// Directory holding one subdirectory per declared Schema 4 region.
+pub const REGION_FORMAT_REGIONS_DIR_NAME: &str = "regions";
+
+/// Directory holding one subdirectory per city inside a Schema 4 region directory.
+pub const REGION_FORMAT_CITIES_DIR_NAME: &str = "cities";
+
+/// Schema 4 per-region manifest filename (`regions/<name>/region.toml`).
+pub const REGION_FORMAT_REGION_FILE_NAME: &str = "region.toml";
+
+/// Schema 4 per-city manifest filename (`regions/<name>/cities/<city>/city.toml`).
+pub const REGION_FORMAT_CITY_FILE_NAME: &str = "city.toml";
+
+/// Schema 4 optional per-region transport manifest (`regions/<name>/routes.toml`): road network,
+/// portals, edge markers and the `08068AEE` trade routing table (ADR-0004 directory layout).
+pub const REGION_FORMAT_ROUTES_FILE_NAME: &str = "routes.toml";
+/// Schema 4 optional shared-plot region-unit declaration (`regions/<name>/shared-plot.toml`):
+/// city anchors, road markers, Great Work, ordered pairs and road-aux tail
+/// that synthesize the shared-plot region unit table without an authored `region.egb`.
+pub const REGION_FORMAT_SHARED_PLOT_FILE_NAME: &str = "shared-plot.toml";
+
 /// Reserved internal mod identifier blocked from third-party authoring and raw manifests.
 pub const RESERVED_BASE_MOD_ID: &str = "simoder.base";
+/// Host-owned renderer tool namespace; no third-party mod may claim this ID while it registers
+/// host tools under the same owner string.
+pub const RESERVED_RENDERER_TOOL_OWNER: &str = "simoder.renderer";
 
 /// Reserved directory name under the mods folder skipped case-insensitively during discovery.
 pub const SHARED_CACHE_DIR_NAME: &str = "cache";
@@ -70,9 +105,9 @@ pub const RAW_RESOURCES_CONTRACT: &str = "simoder.raw-resources";
 
 /// SimCity DBPF resource type ID for binary `0x00B1B104` property files (`PROP`).
 ///
-/// Verified against OpenSCP (`sc_properties::PROPERTY_RESOURCE_TYPE`) and retail `SP::AddPackageIfValid`
-/// (retail `SimCity.exe` VA `0x45EC40`).
-pub const PROP_TYPE_ID: u32 = 0x00B1_B104;
+/// Re-exported from `sc_properties::PROPERTY_RESOURCE_TYPE` through `simoder-formats` so the workspace
+/// keeps one definition; retail `SP::AddPackageIfValid` (VA `0x45EC40`) is the behavioural reference.
+pub use simoder_formats::PROPERTY_RESOURCE_TYPE as PROP_TYPE_ID;
 
 /// DBPF group ID reserved for package metadata headers inspected by retail `SP::AddPackageIfValid` (VA `0x45EC40`).
 ///
@@ -80,11 +115,11 @@ pub const PROP_TYPE_ID: u32 = 0x00B1_B104;
 /// one entry triggers `allowNoSignature = false`; more than one entry causes package rejection.
 pub const PACKAGE_INFO_GROUP_ID: u32 = 0x4040_4000;
 
-/// SimCity DBPF resource type ID for RenderWare 4 meshes/textures (`RW4`).
-pub const RW4_TYPE_ID: u32 = 0x2F4E_681B;
+/// SimCity DBPF resource type ID for RenderWare 4 meshes/textures (`type.rw4`).
+pub const RW4_TYPE_ID: u32 = simoder_formats::symbol_dictionary::RW4_TYPE_ID;
 
-/// SimCity DBPF resource type ID for PNG image resources.
-pub const PNG_TYPE_ID: u32 = 0x2F7D_0004;
+/// SimCity DBPF resource type ID for PNG image resources (`type.png`).
+pub const PNG_TYPE_ID: u32 = simoder_formats::symbol_dictionary::PNG_TYPE_ID;
 
 /// Custom Simoder DBPF overlay resource type ID for validated glTF 2.0 `.glb` payloads (`"SMGB"`).
 pub const GLB_TYPE_ID: u32 = 0x534D_4742;
@@ -111,14 +146,6 @@ pub const MENU_MARQUEE_IMAGE_PROP_HASH: u32 = 0x0DDE_EE56;
 
 /// Property hash `0x0975695F` identifying `menuUnit` TGI [`simoder_formats::Key`] references.
 pub const MENU_UNIT_PROP_HASH: u32 = 0x0975_695F;
-
-/// Ordered array of all four property hashes rewritten when cloning retail building/unit menu PROPs.
-pub const MENU_CLONE_REFERENCE_HASHES: [u32; 4] = [
-    MENU_PARENT_PROP_HASH,
-    MENU_ICON_PROP_HASH,
-    MENU_MARQUEE_IMAGE_PROP_HASH,
-    MENU_UNIT_PROP_HASH,
-];
 
 /// Fixed number of texture slots required for custom GlassBox building/unit material bundles.
 ///

@@ -16,16 +16,20 @@ use strum::{EnumString, IntoStaticStr, VariantArray};
 
 use crate::types::{ModError, is_valid_mod_id};
 
-const MAX_UI_NODE_DEPTH: usize = 32;
-const MAX_UI_NODES_PER_PATCH: usize = 2048;
-const MAX_UI_COLLECTION_LEN: usize = 256;
-const MAX_UI_OBJECT_KEYS: usize = 64;
-const MAX_UI_KEY_LEN: usize = 64;
-const MAX_UI_TEXT_LEN: usize = 4096;
-const MAX_UI_CLASS_NAME_LEN: usize = 256;
-const MAX_UI_STYLE_ENTRIES: usize = 32;
-const MAX_UI_STYLE_KEY_LEN: usize = 64;
-const MAX_UI_STYLE_VALUE_LEN: usize = 128;
+// Anti-DoS structural bounds for one untrusted UI patch descriptor. These are deliberately
+// generous for legitimate rich components (256 style properties, 64 KiB text, 8k nodes) while
+// still bounding recursion, element counts and bytes so a malicious manifest cannot exhaust
+// memory or stack during validation.
+const MAX_UI_NODE_DEPTH: usize = 64;
+const MAX_UI_NODES_PER_PATCH: usize = 8192;
+const MAX_UI_COLLECTION_LEN: usize = 4096;
+const MAX_UI_OBJECT_KEYS: usize = 256;
+const MAX_UI_KEY_LEN: usize = 128;
+const MAX_UI_TEXT_LEN: usize = 65_536;
+const MAX_UI_CLASS_NAME_LEN: usize = 1024;
+const MAX_UI_STYLE_ENTRIES: usize = 256;
+const MAX_UI_STYLE_KEY_LEN: usize = 128;
+const MAX_UI_STYLE_VALUE_LEN: usize = 1024;
 
 /// Placement operation specifying how a [`UiPatchDescriptor`] composes into a `(view, slot)` container.
 #[derive(
@@ -254,7 +258,11 @@ impl UiPatchRegistry {
             )));
         }
         validate_patch_descriptor(&mut patch)?;
-        if let Some(existing) = self.patches.iter_mut().find(|p| p.patch_id == patch.patch_id) {
+        if let Some(existing) = self
+            .patches
+            .iter_mut()
+            .find(|p| p.patch_id == patch.patch_id)
+        {
             if existing.owner_mod_id != patch.owner_mod_id {
                 return Err(ModError::Lifecycle(format!(
                     "UI patch ID collision '{}': owned by '{}', rejected for '{}'",
@@ -279,7 +287,9 @@ impl UiPatchRegistry {
     ) -> Result<u64, ModError> {
         validate_node_tree(&node)?;
         let Some(existing) = self.patches.iter_mut().find(|p| p.patch_id == patch_id) else {
-            return Err(ModError::Lifecycle(format!("unknown UI patch '{patch_id}'")));
+            return Err(ModError::Lifecycle(format!(
+                "unknown UI patch '{patch_id}'"
+            )));
         };
         if existing.owner_mod_id != owner_mod_id || existing.owner_generation != owner_generation {
             return Err(ModError::Lifecycle(format!(
@@ -437,10 +447,7 @@ fn is_forbidden_dom_key(key: &str) -> bool {
         return true;
     }
     // Block camelCase event handlers (`onClick`, `onChange`, ...) and lowercase DOM event attrs.
-    if key.len() >= 3
-        && key.starts_with("on")
-        && key.as_bytes()[2].is_ascii_uppercase()
-    {
+    if key.len() >= 3 && key.starts_with("on") && key.as_bytes()[2].is_ascii_uppercase() {
         return true;
     }
     matches!(
@@ -521,15 +528,26 @@ pub fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
                 validate_class_name(cls)?;
                 continue;
             }
-            if matches!(key.as_str(), "icon" | "image") && let Some(data) = value.as_str().and_then(|v| v.strip_prefix("data:image/png;base64,")) {
+            if matches!(key.as_str(), "icon" | "image")
+                && let Some(data) = value
+                    .as_str()
+                    .and_then(|v| v.strip_prefix("data:image/png;base64,"))
+            {
                 if data.len() > (1024 * 1024usize).div_ceil(3) * 4
                     || !data.starts_with("iVBORw0KGgo")
-                    || !data.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')) {
-                    return Err(ModError::ManifestValidation("invalid inline PNG image".into()));
+                    || !data.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')
+                    })
+                {
+                    return Err(ModError::ManifestValidation(
+                        "invalid inline PNG image".into(),
+                    ));
                 }
                 *image_bytes += data.len();
                 if *image_bytes > 6 * 1024 * 1024 {
-                    return Err(ModError::ManifestValidation("inline images exceed the UI patch budget".into()));
+                    return Err(ModError::ManifestValidation(
+                        "inline images exceed the UI patch budget".into(),
+                    ));
                 }
                 continue;
             }
@@ -538,7 +556,12 @@ pub fn validate_node_tree(root: &UiNode) -> Result<(), ModError> {
         Ok(())
     }
 
-    fn walk_value(value: &Value, depth: usize, objects: &mut usize, image_bytes: &mut usize) -> Result<(), ModError> {
+    fn walk_value(
+        value: &Value,
+        depth: usize,
+        objects: &mut usize,
+        image_bytes: &mut usize,
+    ) -> Result<(), ModError> {
         if depth > MAX_UI_NODE_DEPTH {
             return Err(ModError::ManifestValidation(format!(
                 "UI node tree exceeds max depth {MAX_UI_NODE_DEPTH}"
@@ -590,6 +613,29 @@ fn validate_class_name(cls: &str) -> Result<(), ModError> {
     Ok(())
 }
 
+/// Accept only the value shapes the UI needs: literals, lengths, percentages, colours, and
+/// comma-separated font stacks.
+///
+/// This is the security boundary, and it is an allowlist of characters rather than a denylist of tokens:
+/// CSS escapes make token blacklists bypassable (`u\72l(` is `url(`), so `\` itself is rejected, together
+/// with `(`, `)`, `@`, `:`, `/`, `;`, `{`, `}`, `!` and control bytes. No functional notation or at-rule
+/// can reach the game UI regardless of how it is spelled.
+///
+/// Property *names* stay constrained by shape (ASCII token starting with a letter) rather than by an
+/// allowlist: `Simoder-Base` and the UI Gallery author styles in camelCase (`marginLeft`, `maxHeight`), so
+/// a kebab-case allowlist silently dropped legitimate nodes. A name cannot load a resource on its own.
+fn is_allowed_style_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_UI_STYLE_VALUE_LEN
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b' ' | b'#' | b'%' | b'.' | b',' | b'-' | b'+' | b'\'' | b'"' | b'_'
+                )
+        })
+}
+
 fn validate_style_overrides(style: &Map<String, Value>) -> Result<(), ModError> {
     if style.len() > MAX_UI_STYLE_ENTRIES {
         return Err(ModError::ManifestValidation(format!(
@@ -621,17 +667,9 @@ fn validate_style_overrides(style: &Map<String, Value>) -> Result<(), ModError> 
                 "UI style value must be 1..={MAX_UI_STYLE_VALUE_LEN} bytes"
             )));
         }
-        let lower = value_str.to_ascii_lowercase();
-        if value_str
-            .bytes()
-            .any(|b| matches!(b, b';' | b'{' | b'}' | b'<' | b'>') || b.is_ascii_control())
-            || lower.contains("url(")
-            || lower.contains("expression(")
-            || lower.contains("javascript:")
-            || lower.contains("@import")
-        {
+        if !is_allowed_style_value(&value_str) {
             return Err(ModError::ManifestValidation(
-                "UI style value contains disallowed token".into(),
+                "UI style value contains a disallowed character".into(),
             ));
         }
     }
@@ -676,5 +714,36 @@ mod transport_tests {
         ] {
             assert!(UiNode::from_value(bad).is_err());
         }
+    }
+
+    /// A CSS escape spells `url(` as `u\72l(`, so the escape itself has to be rejected rather than the
+    /// token it produces.
+    #[test]
+    fn style_values_reject_escapes_functions_and_at_rules() {
+        for bad in [
+            serde_json::json!({ "kind": "panel", "style": { "color": "u\\72l(javascript:alert(1))" } }),
+            serde_json::json!({ "kind": "panel", "style": { "background-color": "url(x)" } }),
+            serde_json::json!({ "kind": "panel", "style": { "font-family": "@import 'x'" } }),
+            serde_json::json!({ "kind": "panel", "style": { "width": "expression(1)" } }),
+            serde_json::json!({ "kind": "panel", "style": { "color": "red !important" } }),
+            serde_json::json!({ "kind": "panel", "style": { "background-color": "javascript:alert(1)" } }),
+            serde_json::json!({ "kind": "panel", "style": { "color": "red;display:none" } }),
+        ] {
+            assert!(UiNode::from_value(bad).is_err());
+        }
+
+        // Legitimate overrides keep working, including Base's camelCase property names and a quoted
+        // font stack with a comma.
+        let good = serde_json::json!({
+            "kind": "panel",
+            "style": {
+                "color": "#ffffff",
+                "height": 28,
+                "marginLeft": 8,
+                "position": "absolute",
+                "font-family": "\"Segoe UI\", sans-serif",
+            }
+        });
+        assert!(UiNode::from_value(good).is_ok());
     }
 }

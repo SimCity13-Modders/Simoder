@@ -39,7 +39,7 @@ authentic human UI producer, real agent transport adapter, native factual observ
 or production permission activation is qualified by this implementation. Existing
 legacy PROP remains outside this semantic enforcement until the joint cutover.
 Isolated verification and independent audit evidence belong in
-`.analysis/u3fh-2026-10-16/`; executed results and acceptance are recorded there,
+ignored investigation evidence; executed results and acceptance are recorded there,
 not inferred from this implementation description.
 
 ### U3f-i isolated lifecycle model status
@@ -77,7 +77,7 @@ This is a closed isolated model, not the actual ModManager record coordinator,
 production factual observer, authentic human-decision producer or live game
 restoration/application. Production issuance remains unavailable and legacy PROP
 remains outside the semantic enforcement cutover. Test and independent audit
-evidence belongs in `.analysis/u3fi-2026-10-16/` and does not imply gameplay
+evidence belongs in ignored investigation evidence and does not imply gameplay
 acceptance. Existing conceptual production gates below remain unchanged.
 
 ## POWN-01 — Observed baseline and activation gates

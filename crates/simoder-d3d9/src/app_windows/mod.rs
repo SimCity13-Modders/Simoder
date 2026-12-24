@@ -33,6 +33,9 @@ pub struct AppWindowSpec {
     pub owner_mod_id: String,
     /// Owning mod generation (`>= 1`).
     pub owner_generation: u64,
+    /// Opt in to the isolated inspection origin. Dev UI approval is still required.
+    #[serde(default)]
+    pub inspection: bool,
     /// Window titlebar text.
     pub title: String,
     /// Initial width in logical pixels.
@@ -73,6 +76,20 @@ pub struct AppWindowEvent {
 
 #[cfg(all(windows, not(test)))]
 mod host;
+
+/// Scope privileged bootstrap code to one trusted source, including after a hot reload.
+/// Ordinary windows continue to accept all active Dev UI overlays.
+#[cfg(any(test, windows))]
+#[allow(dead_code)]
+fn accepts_overlay(pin: Option<(&str, &str)>, id: &str, script: &str) -> bool {
+    pin.is_none_or(|(owner, approved)| owner == id && approved == script)
+}
+
+#[cfg(all(windows, target_arch = "x86", not(test)))]
+mod inspector_bundle;
+
+#[cfg(all(windows, target_arch = "x86", not(test)))]
+pub(crate) use host::owns_inspector_window;
 
 /// Configure `SimCityData` and WebView2 cache directories for standalone OS windows.
 #[cfg(all(windows, not(test)))]
@@ -124,5 +141,18 @@ pub(crate) fn invoke_app_window_dev_ui(
     {
         let _ = (owner, window, mod_id, command);
         "unavailable"
+    }
+}
+
+#[cfg(test)]
+mod bootstrap_tests {
+    /// A second approved mod or stale cached script cannot share inspection authority.
+    #[test]
+    fn inspection_parent_only_executes_the_approved_owner_script() {
+        let pin = Some(("owner", "approved"));
+        assert!(super::accepts_overlay(pin, "owner", "approved"));
+        assert!(!super::accepts_overlay(pin, "other", "approved"));
+        assert!(!super::accepts_overlay(pin, "owner", "stale"));
+        assert!(super::accepts_overlay(None, "other", "approved"));
     }
 }

@@ -43,18 +43,17 @@ impl BaseUiQuickJsHost {
         let catalog = load_base_localization(base_dir, "en-us")?;
         let catalog_arc = Arc::new(Mutex::new(catalog));
 
-        let runtime = Runtime::new()
-            .map_err(|e| format!("failed creating QuickJS UI runtime: {e}"))?;
+        let runtime =
+            Runtime::new().map_err(|e| format!("failed creating QuickJS UI runtime: {e}"))?;
         let context = Context::full(&runtime)
             .map_err(|e| format!("failed creating QuickJS UI context: {e}"))?;
 
-        context
-            .with(|ctx| -> Result<(), String> {
-                install_i18n_binding(&ctx, Arc::clone(&catalog_arc))?;
-                ctx.eval::<Value, _>(bundle_code.as_str())
-                    .map_err(|e| format!("failed evaluating mods-ui.bundle.js: {e}"))?;
-                Ok(())
-            })?;
+        context.with(|ctx| -> Result<(), String> {
+            install_i18n_binding(&ctx, Arc::clone(&catalog_arc))?;
+            ctx.eval::<Value, _>(bundle_code.as_str())
+                .map_err(|e| format!("failed evaluating mods-ui.bundle.js: {e}"))?;
+            Ok(())
+        })?;
 
         // Set memory limit outside `context.with` to avoid re-entrant `Runtime` lock under `parallel`.
         runtime.set_memory_limit(BASE_JS_UI_MEMORY_LIMIT);
@@ -67,6 +66,9 @@ impl BaseUiQuickJsHost {
     }
 
     /// Update active game locale and reload `locs/*.toon` dictionaries if needed.
+    ///
+    /// No production caller today: the host boots with `en-us` and the caller keeps the bundle alive.
+    /// It is also the only reader of `catalog`, so removing it would make the stored state dead.
     pub fn set_locale(&self, base_dir: &Path, game_locale: &str) -> Result<(), String> {
         let updated = load_base_localization(base_dir, game_locale)?;
         *self.catalog.lock() = updated;
@@ -79,6 +81,9 @@ impl BaseUiQuickJsHost {
     }
 
     /// Run QuickJS garbage collection inside the UI context.
+    ///
+    /// No production caller today; it is the only reader of `context`, whose drop would tear the
+    /// QuickJS context down, so the method stays documented rather than deleted.
     pub fn collect_garbage(&self) {
         self.context.with(|_| {});
         self.runtime.run_gc();
@@ -123,8 +128,8 @@ fn load_base_localization(
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let bytes = fs::read(&path)
-                .map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
+            let bytes =
+                fs::read(&path).map_err(|e| format!("failed reading '{}': {e}", path.display()))?;
             files_owned.push((stem.to_string(), format!("locs/{stem}.toon"), bytes));
         }
     }
@@ -139,8 +144,8 @@ fn load_base_localization(
     let config = ModLocalizationConfig {
         mod_id: "simoder.base".to_string(),
         game_locale: game_locale.to_string(),
-        author_fallbacks: Vec::new(),
-        mod_default: "en".to_string(),
+        default_fallback: simoder_mods::read_localization_fallback(base_dir)
+            .unwrap_or_else(|| simoder_formats::DEFAULT_LOCALE_TAG.to_string()),
     };
     ModLocalizationCatalog::load(&config, &staged, 1).map_err(|e| e.to_string())
 }

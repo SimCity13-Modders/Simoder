@@ -1,6 +1,6 @@
 # ADR 0001: Native MCP DevTool with base-managed lifecycle
 
-Date: 2026-10-15. Status: accepted architecture by explicit user decision. Implementation and runtime acceptance are pending. Scope: Simoder, public Luau base API and optional DevTools MCP mod; upstream OpenSCP PR #7 remains parked.
+Date: 2026-10-15. Status: accepted architecture by explicit user decision. Implementation and runtime acceptance are pending. Scope: Simoder, public Luau base API and optional DevTools MCP mod; the upstream OpenSCP pull request 7 remains parked.
 
 ## Context
 
@@ -31,3 +31,25 @@ hooks alone do not replace native service ownership and lifecycle cleanup.
 | Always-on core MCP or external bootstrap/broker | Conflicts with optional mod ownership, game-only availability or executable-free game payload |
 
 The selected design keeps MCP footprint out of the core and supplies a representative native-mod Beta test. It increases x86 ABI, parser/network, DLL lifecycle and native publisher-trust testing. Native faults share the game process; no sandbox guarantee applies. Secure singleton implementation, exact lifecycle safe points, size/performance deltas, registry ABI, transport/auth compatibility and certificate provisioning still require evidence. Architecture acceptance permits scoped P0 realization, not speculative native operations, new privileges, deployment acceptance or publication.
+
+## Amendment (2026-12-23): automation host surface ships in every build
+
+The earlier optional diagnostic-build split for the `simoder-d3d9/game-automation` feature is
+superseded. The host automation surface (semantic table v7, owner-bound game operations, D3D9
+frame capture, consent store, automation scope) is compiled into every build, including the
+production x86 `d3d9.dll`, because MCP is a required production capability for the separately
+installed, explicitly trusted DevTool mod. Compile-time absence was not a security boundary:
+mutations stay disabled unless the operator arms a strict `automation` scope in `config.toon` (or
+the exact `SIMODER_AUTOMATION_SANDBOX` target), the owner/client grant is current, and the
+per-request admission and consent checks pass. MCP protocol, transport and tool registry, and the
+native MCP DLL itself, remain outside Simoder; the former developer/authoring probe features
+(`rt-dump`, `engine-hook-probe`, surface/zoning/layer probes) were removed under
+[ADR-0011](0011-mcp-automation-production-surface.md) §4 and [ADR-0014](0014-diagnostic-seams.md),
+replaced by runtime-armed inert seams consumed by a separate diagnostic mod.
+Product Owner direction (2026-12-23): MCP on production is required; the automation feature
+flag blocked normal MCP operation and was removed. Runtime scope, owner/client grant and
+consent checks remain the security boundary.
+[ADR-0011](0011-mcp-automation-production-surface.md) records the matching Product Owner
+release-surface exception: the automation host is product functionality in every build.
+See [mcp-devtool.md](../mcp-devtool.md), [native-module-boundary.md](../native-module-boundary.md)
+and [release-hygiene.md](../release-hygiene.md).

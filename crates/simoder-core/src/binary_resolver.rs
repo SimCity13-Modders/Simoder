@@ -48,6 +48,47 @@ pub struct ResolvedSymbol {
     pub method: ResolutionMethod,
 }
 
+/// A checked PE32 virtual dispatch entry and its verified original target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedVirtualSlot {
+    /// Aligned runtime address of the pointer in the loaded module's read-only data.
+    pub slot_va: u32,
+    /// Original code address verified by the supplied resolution strategy.
+    pub original_va: u32,
+}
+
+/// Verify that an aligned PE32 `.rdata` slot still points to a resolved code entry.
+///
+/// The returned pair is a snapshot observation. A writer must compare the original again
+/// during installation because another component may have changed the live slot since the read.
+pub fn resolve_virtual_slot(
+    view: &LoadedModuleView<'_>,
+    slot_rva: u32,
+    target: &ResolutionStrategy<'_>,
+) -> Option<ResolvedVirtualSlot> {
+    let slot_va = view.image_base.checked_add(slot_rva)?;
+    if !slot_va.is_multiple_of(4) {
+        return None;
+    }
+    let offset = usize::try_from(slot_rva.checked_sub(view.rdata_rva)?).ok()?;
+    let pointer: [u8; 4] = view
+        .rdata
+        .get(offset..offset.checked_add(4)?)?
+        .try_into()
+        .ok()?;
+    let original_va = resolve_symbol(view, target)?.va;
+    let code_offset = original_va.checked_sub(view.image_base.checked_add(view.text_rva)?)?;
+    if usize::try_from(code_offset).ok()? >= view.text.len()
+        || u32::from_le_bytes(pointer) != original_va
+    {
+        return None;
+    }
+    Some(ResolvedVirtualSlot {
+        slot_va,
+        original_va,
+    })
+}
+
 /// Detailed addresses produced by [`resolve_string_xref_getter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedStringXrefGetter {
@@ -119,7 +160,9 @@ pub fn resolve_symbol(
                 return None;
             }
             let off = usize::try_from(rva - view.text_rva).ok()?;
-            let actual = view.text.get(off..off.checked_add(expected_prefix.len())?)?;
+            let actual = view
+                .text
+                .get(off..off.checked_add(expected_prefix.len())?)?;
             if actual == expected_prefix {
                 Some(ResolvedSymbol {
                     va: view.image_base.checked_add(rva)?,
@@ -161,7 +204,11 @@ pub fn resolve_symbol(
                 return None;
             }
             let ptr_off = res.offset.checked_add(imm32_offset)?;
-            let bytes: [u8; 4] = view.text.get(ptr_off..ptr_off.checked_add(4)?)?.try_into().ok()?;
+            let bytes: [u8; 4] = view
+                .text
+                .get(ptr_off..ptr_off.checked_add(4)?)?
+                .try_into()
+                .ok()?;
             Some(ResolvedSymbol {
                 va: u32::from_le_bytes(bytes),
                 method: ResolutionMethod::GlobalPtrSignature,
@@ -251,9 +298,9 @@ pub fn resolve_string_xref_getter(
     })
 }
 
-fn find_unique_bytes_va(image_base: u32, sec_rva: u32, sec: &[u8], needle: &[u8]) -> Option<u32> {
+fn find_unique_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let mut found_off = None;
-    for (idx, window) in sec.windows(needle.len()).enumerate() {
+    for (idx, window) in haystack.windows(needle.len()).enumerate() {
         if window == needle {
             if found_off.is_some() {
                 return None;
@@ -261,21 +308,16 @@ fn find_unique_bytes_va(image_base: u32, sec_rva: u32, sec: &[u8], needle: &[u8]
             found_off = Some(idx);
         }
     }
-    let off = u32::try_from(found_off?).ok()?;
+    found_off
+}
+
+fn find_unique_bytes_va(image_base: u32, sec_rva: u32, sec: &[u8], needle: &[u8]) -> Option<u32> {
+    let off = u32::try_from(find_unique_bytes(sec, needle)?).ok()?;
     image_base.checked_add(sec_rva)?.checked_add(off)
 }
 
 fn find_unique_push_imm32(view: &LoadedModuleView<'_>, needle: &[u8; 5]) -> Option<(usize, u32)> {
-    let mut found_off = None;
-    for (idx, window) in view.text.windows(needle.len()).enumerate() {
-        if window == needle {
-            if found_off.is_some() {
-                return None;
-            }
-            found_off = Some(idx);
-        }
-    }
-    let off = found_off?;
+    let off = find_unique_bytes(view.text, needle)?;
     let va = view
         .image_base
         .checked_add(view.text_rva)?

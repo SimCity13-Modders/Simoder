@@ -29,8 +29,14 @@ pub const SD_CONTRACT_SHA256_BYTES: [u8; 32] = [
     0xe9, 0x79, 0x85, 0x43, 0xb3, 0xd0, 0x75, 0x9d, 0x7c, 0x19, 0x37, 0xf4, 0x43, 0xe6, 0xe2, 0x36,
 ];
 
-/// Root host ABI version (`SD_U2A_HOST_VERSION = 2`).
-pub const SD_U2A_HOST_VERSION: u32 = 2;
+/// Root host ABI major version (`SD_ABI_MAJOR = 2`).
+pub const SD_ABI_MAJOR: u32 = 2;
+
+/// Additive host ABI minor version implemented by this build (`SD_ABI_MINOR = 1`).
+pub const SD_ABI_MINOR: u32 = 1;
+
+/// Root host ABI version accepted by `SimoderModule_QueryV2` (`SD_U2A_HOST_VERSION = 2`).
+pub const SD_U2A_HOST_VERSION: u32 = SD_ABI_MAJOR;
 
 /// Leaf table ABI version (`SD_ABI_VERSION = 1`).
 pub const SD_LEAF_ABI_VERSION: u32 = 1;
@@ -40,6 +46,15 @@ pub const SD_BASE_CONTRACT_VERSION: u32 = 1;
 
 /// Exact byte size of `SdModuleDescriptorV2` on 32-bit x86 (`56` bytes).
 pub const SD_MODULE_DESCRIPTOR_V2_SIZE: u32 = 56;
+
+/// Schema version of `SdModuleDescriptorV2Ex` (`1`).
+pub const SD_MODULE_DESCRIPTOR_V2EX_VERSION: u32 = 1;
+
+/// Exact byte size of `SdModuleDescriptorV2Ex` on 32-bit x86 (`56` bytes).
+pub const SD_MODULE_DESCRIPTOR_V2EX_SIZE: u32 = 56;
+
+/// No optional feature bits are defined for ABI 2.1.
+pub const SD_FEATURE_NONE: u32 = 0;
 
 /// Maximum number of retained native DLL image slots per process (`native-module-boundary.md`).
 pub const MAX_RETAINED_NATIVE_IMAGES: usize = 8;
@@ -159,6 +174,8 @@ pub struct SdHandle {
     pub generation: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<SdHandle>() == 8);
+
 /// Structure negotiation header prefix (`SdHeader`: `size` + `version`, 8 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +185,8 @@ pub struct SdHeader {
     /// Structure schema version.
     pub version: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<SdHeader>() == 8);
 
 /// Module contract identity descriptor (`SdModuleDescriptorV2`, 56 bytes).
 #[repr(C)]
@@ -186,6 +205,9 @@ pub struct SdModuleDescriptorV2 {
     /// 32-byte raw SHA-256 digest matching [`SD_CONTRACT_SHA256_HEX`].
     pub contract_sha256: [u8; 32],
 }
+
+const _: () =
+    assert!(std::mem::size_of::<SdModuleDescriptorV2>() == SD_MODULE_DESCRIPTOR_V2_SIZE as usize);
 
 impl SdModuleDescriptorV2 {
     /// Construct an empty caller-sized V2 descriptor header ready for `SimoderModule_QueryV2`.
@@ -232,6 +254,88 @@ impl SdModuleDescriptorV2 {
         }
         SdResult::Ok
     }
+
+    /// Validate a v2 descriptor for compatibility.
+    ///
+    /// The layout, root major, base contract and reserved fields must match. The
+    /// contract digest is an audit identity, not a security boundary: a module
+    /// built against an older compatible v2 bundle is accepted. Callers that want
+    /// to surface digest drift can compare [`Self::uses_known_contract`].
+    pub fn validate_compatible(&self) -> SdResult {
+        if self.header.size != SD_MODULE_DESCRIPTOR_V2_SIZE
+            || self.header.version != SD_U2A_HOST_VERSION
+            || self.host_version != SD_ABI_MAJOR
+            || self.base_contract_version != SD_BASE_CONTRACT_VERSION
+            || self.reserved0 != 0
+            || self.reserved1 != 0
+        {
+            return SdResult::Version;
+        }
+        SdResult::Ok
+    }
+
+    /// Return whether the descriptor carries the canonical baseline digest.
+    pub fn uses_known_contract(&self) -> bool {
+        self.contract_sha256 == SD_CONTRACT_SHA256_BYTES
+    }
+}
+
+/// Additive ABI 2.1 descriptor returned by `SimoderModule_QueryV2Ex`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdModuleDescriptorV2Ex {
+    /// Negotiation header (`56`, `1`).
+    pub header: SdHeader,
+    /// Root ABI major version requested by the module (`2`).
+    pub abi_major: u32,
+    /// Additive ABI minor version implemented by the module (`1`).
+    pub abi_minor: u32,
+    /// Minimum host minor version required by the module (`0`).
+    pub min_host_minor: u32,
+    /// Reserved feature bits; must be zero in ABI 2.1.
+    pub feature_bits: u32,
+    /// Exact v2 baseline contract SHA-256.
+    pub contract_sha256: [u8; 32],
+}
+
+const _: () = assert!(
+    std::mem::size_of::<SdModuleDescriptorV2Ex>() == SD_MODULE_DESCRIPTOR_V2EX_SIZE as usize
+);
+
+impl SdModuleDescriptorV2Ex {
+    /// Construct an empty caller-sized descriptor ready for `SimoderModule_QueryV2Ex`.
+    pub const fn new_for_query() -> Self {
+        Self {
+            header: SdHeader {
+                size: SD_MODULE_DESCRIPTOR_V2EX_SIZE,
+                version: SD_MODULE_DESCRIPTOR_V2EX_VERSION,
+            },
+            abi_major: 0,
+            abi_minor: 0,
+            min_host_minor: 0,
+            feature_bits: 0,
+            contract_sha256: [0; 32],
+        }
+    }
+
+    /// Validate the additive 2.1 descriptor against the current host minor.
+    pub fn validate_compatible(&self) -> SdResult {
+        if self.header.size != SD_MODULE_DESCRIPTOR_V2EX_SIZE
+            || self.header.version != SD_MODULE_DESCRIPTOR_V2EX_VERSION
+            || self.abi_major != SD_ABI_MAJOR
+            || self.abi_minor > SD_ABI_MINOR
+            || self.min_host_minor > SD_ABI_MINOR
+            || self.feature_bits != SD_FEATURE_NONE
+        {
+            return SdResult::Version;
+        }
+        SdResult::Ok
+    }
+
+    /// Return whether the descriptor carries the canonical baseline digest.
+    pub fn uses_known_contract(&self) -> bool {
+        self.contract_sha256 == SD_CONTRACT_SHA256_BYTES
+    }
 }
 
 /// Lifecycle state of a single native module generation managed by [`NativeModuleHost`].
@@ -251,6 +355,18 @@ pub enum NativeModuleScopeState {
 pub trait NativeModuleCallbacks: Send + Sync {
     /// `SimoderModule_QueryV2`: negotiate ABI v2 and populate `descriptor`.
     fn query_v2(&self, host_version: u32, descriptor: &mut SdModuleDescriptorV2) -> SdResult;
+
+    /// Optional `SimoderModule_QueryV2Ex`: negotiate additive ABI 2.1.
+    ///
+    /// `None` means the module does not export the extension; the host falls back
+    /// to the baseline descriptor. `Some(result)` is authoritative.
+    fn query_v2_ex(
+        &self,
+        _host_version: u32,
+        _descriptor: &mut SdModuleDescriptorV2Ex,
+    ) -> Option<SdResult> {
+        None
+    }
 
     /// `SimoderModule_PrepareV2`: stage module generation for `owner` without starting listeners.
     fn prepare_v2(&self, owner: SdHandle) -> SdResult;
@@ -389,15 +505,19 @@ impl NativeModuleHost {
             return Err(SdResult::Invalid);
         }
         if !reg.native_trust_approved
-            || !reg.expected_sha256.eq_ignore_ascii_case(&reg.observed_sha256)
+            || !reg
+                .expected_sha256
+                .eq_ignore_ascii_case(&reg.observed_sha256)
             || reg.expected_sha256.len() != 64
         {
             return Err(SdResult::Denied);
         }
 
-        if self.generations.iter().any(|g| {
-            g.module_id == reg.module_id && g.state != NativeModuleScopeState::Drained
-        }) {
+        if self
+            .generations
+            .iter()
+            .any(|g| g.module_id == reg.module_id && g.state != NativeModuleScopeState::Drained)
+        {
             return Err(SdResult::Conflict);
         }
 
@@ -425,13 +545,24 @@ impl NativeModuleHost {
         }
 
         let mut descriptor = SdModuleDescriptorV2::new_for_query();
-        let query_res = callbacks.query_v2(SD_U2A_HOST_VERSION, &mut descriptor);
+        let query_res = callbacks.query_v2(SD_ABI_MAJOR, &mut descriptor);
         if query_res != SdResult::Ok {
             return Err(query_res);
         }
-        let valid_res = descriptor.validate_canonical();
+        let valid_res = descriptor.validate_compatible();
         if valid_res != SdResult::Ok {
             return Err(valid_res);
+        }
+
+        let mut ex_descriptor = SdModuleDescriptorV2Ex::new_for_query();
+        if let Some(ex_res) = callbacks.query_v2_ex(SD_ABI_MAJOR, &mut ex_descriptor) {
+            if ex_res != SdResult::Ok {
+                return Err(ex_res);
+            }
+            let ex_valid = ex_descriptor.validate_compatible();
+            if ex_valid != SdResult::Ok {
+                return Err(ex_valid);
+            }
         }
 
         let gen_num = (self.generations.len() + 1) as u32;

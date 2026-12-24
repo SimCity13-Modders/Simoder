@@ -1,15 +1,18 @@
 //! Integration tests for `simoder-d3d9` host validation, D3D9 exports, PE32 parsing, COM vftable/shader checks, and bootstrap coordination.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use simoder_d3d9::{
     BootstrapCoordinator, BootstrapOutcome, COFF_MACHINE_X86, D3D9_EXPORT_COUNT, D3d9Error,
     D3d9Export, D3d9ForwardingTable, IMAGE_SCN_MEM_EXECUTE, IntegratedSimoderRuntime, ModuleRange,
-    PROXY_DISABLED_MARKER_FILE, Pe32Image, SIMODER_RUST_ABI_VERSION, ShaderKind, all_d3d9_exports,
-    assess_pe32_bytes, inspect_shader_blob, is_simcity_executable, lookup_export_by_name,
-    lookup_export_by_ordinal, render_module_def, runtime_abi_version, validate_com_vftable,
+    PROXY_DISABLED_MARKER_FILE, Pe32Image, SIMODER_RUST_ABI_VERSION,
+    SUPPORTED_GAME_DISK_TEXT_SHA256, SUPPORTED_GAME_FILE_SHA256, SUPPORTED_GAME_TEXT_SHA256,
+    ShaderKind, all_d3d9_exports, assess_game_executable, assess_pe32_bytes, inspect_shader_blob,
+    is_simcity_executable, lookup_export_by_name, lookup_export_by_ordinal, render_module_def,
+    runtime_abi_version, validate_com_vftable, verify_retail_build_digests,
 };
 use simoder_formats::DeveloperConsoleConfig;
 use simoder_mods::{
@@ -112,7 +115,10 @@ fn pe32_parser_validates_sections_rva_mapping_and_e8_relative_calls() {
     assert_eq!(pe.image_base(), 0x0040_0000);
     assert_eq!(pe.entry_point_rva(), 0x1000);
     assert_eq!(pe.file_offset_to_rva(0x208), Some(0x1008));
-    assert_eq!(pe.find_section(".text").map(|s| s.is_executable()), Some(true));
+    assert_eq!(
+        pe.find_section(".text").map(|s| s.is_executable()),
+        Some(true)
+    );
     assert_eq!(
         pe.find_value_in_executable_sections(0x1234_5678, 8),
         vec![0x1008]
@@ -128,7 +134,10 @@ fn pe32_parser_validates_sections_rva_mapping_and_e8_relative_calls() {
     assert!(!assessment.verified_retail_file);
     assert!(!assessment.verified_retail_text);
 
-    assert!(matches!(Pe32Image::parse(b"NOT_PE"), Err(D3d9Error::InvalidPe(_))));
+    assert!(matches!(
+        Pe32Image::parse(b"NOT_PE"),
+        Err(D3d9Error::InvalidPe(_))
+    ));
 
     let mut overflow_pe = build_synthetic_pe32();
     let sec = 0x80 + 24 + 96;
@@ -137,6 +146,126 @@ fn pe32_parser_validates_sections_rva_mapping_and_e8_relative_calls() {
         Pe32Image::parse(&overflow_pe),
         Err(D3d9Error::InvalidPe(_))
     ));
+}
+
+#[test]
+fn build_assessment_compares_raw_disk_text_against_disk_digest_and_keeps_loaded_digest_distinct() {
+    assert_eq!(SUPPORTED_GAME_DISK_TEXT_SHA256.len(), 64);
+    assert_eq!(SUPPORTED_GAME_TEXT_SHA256.len(), 64);
+    assert_ne!(
+        SUPPORTED_GAME_DISK_TEXT_SHA256, SUPPORTED_GAME_TEXT_SHA256,
+        "raw on-disk .text and loaded/relocated .text are different identities"
+    );
+    assert_eq!(
+        SUPPORTED_GAME_TEXT_SHA256,
+        simoder_scripting::RETAIL_SIMCITY_TEXT_SHA256,
+        "loaded digest stays aligned with the engine catalog"
+    );
+    // Direct regression guard for the pre-fix bug: a raw on-disk .text digest must be accepted
+    // only by the disk pin, and the loaded/relocated digest must never satisfy that pin.
+    assert_eq!(
+        verify_retail_build_digests(
+            SUPPORTED_GAME_FILE_SHA256,
+            Some(SUPPORTED_GAME_DISK_TEXT_SHA256)
+        ),
+        (true, true),
+        "retail full file + raw disk .text verify"
+    );
+    assert_eq!(
+        verify_retail_build_digests(SUPPORTED_GAME_FILE_SHA256, Some(SUPPORTED_GAME_TEXT_SHA256)),
+        (true, false),
+        "the loaded/relocated .text digest must not satisfy the raw disk .text pin"
+    );
+    assert_eq!(
+        verify_retail_build_digests(SUPPORTED_GAME_FILE_SHA256, None),
+        (true, false),
+        "a missing .text section cannot verify the text pin"
+    );
+    assert_eq!(
+        verify_retail_build_digests(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some(SUPPORTED_GAME_DISK_TEXT_SHA256)
+        ),
+        (false, true),
+        "a wrong full file still fails the file pin even with a matching raw .text"
+    );
+    // The synthetic PE is not the retail build; neither its raw .text nor its file matches.
+    let bytes = build_synthetic_pe32();
+    let assessment = assess_pe32_bytes(&bytes).unwrap();
+    assert!(!assessment.verified_retail_file);
+    assert!(!assessment.verified_retail_text);
+    assert_ne!(
+        assessment.text_sha256.as_deref(),
+        Some(SUPPORTED_GAME_DISK_TEXT_SHA256)
+    );
+    assert_ne!(
+        assessment.text_sha256.as_deref(),
+        Some(SUPPORTED_GAME_TEXT_SHA256),
+        "assessment must not compare raw bytes to the loaded digest"
+    );
+    // A tampered .text changes the raw section digest and still fails verification.
+    let mut tampered = bytes.clone();
+    tampered[0x200] ^= 0xFF;
+    let tampered_assessment = assess_pe32_bytes(&tampered).unwrap();
+    assert_ne!(tampered_assessment.text_sha256, assessment.text_sha256);
+    assert!(!tampered_assessment.verified_retail_text);
+}
+
+fn retail_simcity_executable_path() -> PathBuf {
+    std::env::var_os("SIMODER_RETAIL_SIMCITY_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Games\SimCity\SimCity\SimCity.exe"))
+}
+
+/// Environment-dependent verification of the real retail executable; run explicitly with
+/// `--ignored` on a host that has SimCity installed (or set `SIMODER_RETAIL_SIMCITY_EXE`).
+#[test]
+#[ignore = "requires an installed retail SimCity.exe (SIMODER_RETAIL_SIMCITY_EXE or C:\\Games\\SimCity\\SimCity\\SimCity.exe)"]
+fn retail_game_executable_verifies_full_file_and_raw_disk_text_and_rejects_tampered_copies() {
+    let path = retail_simcity_executable_path();
+    assert!(
+        path.is_file(),
+        "retail executable not found at {}; set SIMODER_RETAIL_SIMCITY_EXE",
+        path.display()
+    );
+    let assessment = assess_game_executable(&path).expect("parse retail PE32 executable");
+    assert_eq!(assessment.file_sha256, SUPPORTED_GAME_FILE_SHA256);
+    assert_eq!(
+        assessment.text_sha256.as_deref(),
+        Some(SUPPORTED_GAME_DISK_TEXT_SHA256),
+        "assessment must hash raw on-disk .text bytes"
+    );
+    assert!(assessment.verified_retail_file);
+    assert!(assessment.verified_retail_text);
+
+    let bytes = fs::read(&path).unwrap();
+    let pe = Pe32Image::parse(&bytes).unwrap();
+    let text = pe.find_section(".text").expect(".text section");
+    let rdata = pe.find_section(".rdata").expect(".rdata section");
+
+    // A changed byte inside .text breaks both the full-file and raw .text pins.
+    let mut bad_text = bytes.clone();
+    let text_off = text.raw_offset as usize;
+    bad_text[text_off] ^= 0xFF;
+    let bad_text_assessment = assess_pe32_bytes(&bad_text).unwrap();
+    assert!(!bad_text_assessment.verified_retail_file);
+    assert!(!bad_text_assessment.verified_retail_text);
+    assert_ne!(
+        bad_text_assessment.text_sha256.as_deref(),
+        Some(SUPPORTED_GAME_DISK_TEXT_SHA256)
+    );
+
+    // A changed byte outside .text breaks the full-file pin only; raw .text still matches.
+    let mut bad_rdata = bytes.clone();
+    let rdata_off = rdata.raw_offset as usize;
+    bad_rdata[rdata_off] ^= 0xFF;
+    let bad_rdata_assessment = assess_pe32_bytes(&bad_rdata).unwrap();
+    assert!(!bad_rdata_assessment.verified_retail_file);
+    assert!(bad_rdata_assessment.verified_retail_text);
+    assert_eq!(
+        bad_rdata_assessment.text_sha256.as_deref(),
+        Some(SUPPORTED_GAME_DISK_TEXT_SHA256)
+    );
 }
 
 #[test]
@@ -188,14 +317,20 @@ fn shader_blob_inspector_identifies_ps_and_vs_version_tokens() {
     ps_blob.extend_from_slice(&0xFFFF_0300_u32.to_le_bytes()); // ps_3_0
     let ps = inspect_shader_blob(&ps_blob).unwrap();
     assert_eq!(ps.kind, ShaderKind::Pixel);
-    assert_eq!((ps.total_byte_len, ps.major_version, ps.minor_version), (64, 3, 0));
+    assert_eq!(
+        (ps.total_byte_len, ps.major_version, ps.minor_version),
+        (64, 3, 0)
+    );
 
     let mut vs_blob = Vec::new();
     vs_blob.extend_from_slice(&32_u32.to_le_bytes());
     vs_blob.extend_from_slice(&0xFFFE_0200_u32.to_le_bytes()); // vs_2_0
     let vs = inspect_shader_blob(&vs_blob).unwrap();
     assert_eq!(vs.kind, ShaderKind::Vertex);
-    assert_eq!((vs.total_byte_len, vs.major_version, vs.minor_version), (32, 2, 0));
+    assert_eq!(
+        (vs.total_byte_len, vs.major_version, vs.minor_version),
+        (32, 2, 0)
+    );
 
     // Reject vertex declaration / unaligned or unknown prefix blobs
     let mut bad_prefix = Vec::new();
@@ -260,7 +395,11 @@ fn bootstrap_coordinator_enforces_single_owner_marker_and_config_seeding() {
     );
 
     // proxy.disabled marker suppresses initialization cleanly
-    fs::write(dir.path().join("simoder").join(PROXY_DISABLED_MARKER_FILE), b"").unwrap();
+    fs::write(
+        dir.path().join("simoder").join(PROXY_DISABLED_MARKER_FILE),
+        b"",
+    )
+    .unwrap();
     let disabled_coord = BootstrapCoordinator::new();
     let disabled_outcome = disabled_coord
         .try_begin_bootstrap(&proxy_dll, &simcity_exe, &sys_dir)
@@ -276,7 +415,8 @@ fn bootstrap_coordinator_enforces_single_owner_marker_and_config_seeding() {
         self_loop.try_begin_bootstrap(&sys_dir.join("d3d9.dll"), &simcity_exe, &sys_dir),
         Err(D3d9Error::InvalidInstallPath(_))
     ));
-    let verbatim_sys_dll = Path::new(&format!(r"\\?\{}", sys_dir.join("d3d9.dll").display())).to_path_buf();
+    let verbatim_sys_dll =
+        Path::new(&format!(r"\\?\{}", sys_dir.join("d3d9.dll").display())).to_path_buf();
     assert!(matches!(
         BootstrapCoordinator::new().try_begin_bootstrap(&verbatim_sys_dll, &simcity_exe, &sys_dir),
         Err(D3d9Error::InvalidInstallPath(_))
@@ -284,7 +424,11 @@ fn bootstrap_coordinator_enforces_single_owner_marker_and_config_seeding() {
 
     // Relative paths and '.' / '..' traversal segments are rejected cleanly.
     assert!(matches!(
-        BootstrapCoordinator::new().try_begin_bootstrap(Path::new(r"SimCity\d3d9.dll"), &simcity_exe, &sys_dir),
+        BootstrapCoordinator::new().try_begin_bootstrap(
+            Path::new(r"SimCity\d3d9.dll"),
+            &simcity_exe,
+            &sys_dir
+        ),
         Err(D3d9Error::InvalidInstallPath(_))
     ));
     let dotted = sys_dir.join(".").join("d3d9.dll");
@@ -323,6 +467,45 @@ impl NativeModuleCallbacks for TestNativeAddon {
 
     fn drain_v2(&self, _owner: SdHandle) -> SdResult {
         SdResult::Ok
+    }
+}
+
+/// Native addon whose admission can fail while its drain is still busy (in-flight callback stand-in).
+struct FailedAdmissionAddon {
+    busy_on_drain: Arc<AtomicBool>,
+    fail_admission: Arc<AtomicBool>,
+}
+
+impl NativeModuleCallbacks for FailedAdmissionAddon {
+    fn query_v2(&self, host_version: u32, descriptor: &mut SdModuleDescriptorV2) -> SdResult {
+        if host_version != 2 {
+            return SdResult::Version;
+        }
+        descriptor.fill_canonical()
+    }
+
+    fn prepare_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+
+    fn admit_v2(&self, _owner: SdHandle) -> SdResult {
+        if self.fail_admission.load(Ordering::SeqCst) {
+            SdResult::OperationFailed
+        } else {
+            SdResult::Ok
+        }
+    }
+
+    fn quiesce_v2(&self, _owner: SdHandle) -> SdResult {
+        SdResult::Ok
+    }
+
+    fn drain_v2(&self, _owner: SdHandle) -> SdResult {
+        if self.busy_on_drain.load(Ordering::SeqCst) {
+            SdResult::Busy
+        } else {
+            SdResult::Ok
+        }
     }
 }
 
@@ -367,7 +550,7 @@ fn integrated_runtime_unites_all_subsystems_and_forwarding_table_dispatches_d3d9
     runtime.with_tool_registry_mut(|reg| {
         reg.register_tool(
             ModToolDescriptor {
-                owner_mod_id: "dawid.road-helper".into(),
+                owner_mod_id: "example.road-helper".into(),
                 owner_generation: 1,
                 name: "status".into(),
                 description: "Read road helper status.".into(),
@@ -401,7 +584,11 @@ fn integrated_runtime_unites_all_subsystems_and_forwarding_table_dispatches_d3d9
     let mods_dir = dir.path().join("mods");
     let base_scripts_dir = mods_dir.join("simoder.base").join("scripts");
     fs::create_dir_all(&base_scripts_dir).unwrap();
-    fs::write(base_scripts_dir.join("init.luau"), "return { ready = true }").unwrap();
+    fs::write(
+        base_scripts_dir.join("init.luau"),
+        "return { ready = true }",
+    )
+    .unwrap();
     fs::write(
         mods_dir.join("simoder.base").join("mod.toml"),
         "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
@@ -409,7 +596,10 @@ fn integrated_runtime_unites_all_subsystems_and_forwarding_table_dispatches_d3d9
          [scripts]\nlanguage = \"luau\"\nentry = \"scripts/init.luau\"\n",
     )
     .unwrap();
-    assert_eq!(runtime.initialize_mods_and_base(&mods_dir, true), Ok(true));
+    assert_eq!(
+        runtime.initialize_mods_and_base(&mods_dir, dir.path(), true),
+        Ok(true)
+    );
 
     let owner = runtime
         .load_and_admit_native_module(&reg, Arc::new(TestNativeAddon))
@@ -432,6 +622,81 @@ fn integrated_runtime_unites_all_subsystems_and_forwarding_table_dispatches_d3d9
     assert_eq!(forwarder.invoke_create9(32), 0x1020);
     assert_eq!(forwarder.factory_call_count(), 2);
     assert_eq!(forwarder.last_sdk_version(), 32);
+}
+
+#[test]
+fn failed_native_admission_queues_cleanup_and_retries_before_the_next_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let game_dir = dir.path().join("SimCity");
+    let sys_dir = dir.path().join("System32");
+    fs::create_dir_all(&game_dir).unwrap();
+    fs::create_dir_all(&sys_dir).unwrap();
+    let proxy_dll = game_dir.join("d3d9.dll");
+    let simcity_exe = game_dir.join("SimCity.exe");
+    fs::write(&simcity_exe, build_synthetic_pe32()).unwrap();
+    let runtime = IntegratedSimoderRuntime::new();
+    assert!(matches!(
+        runtime
+            .boot(&proxy_dll, &simcity_exe, &sys_dir, 1000)
+            .unwrap(),
+        BootstrapOutcome::Initialized { .. }
+    ));
+    let mods_dir = dir.path().join("mods");
+    let base_scripts_dir = mods_dir.join("simoder.base").join("scripts");
+    fs::create_dir_all(&base_scripts_dir).unwrap();
+    fs::write(
+        base_scripts_dir.join("init.luau"),
+        "return { ready = true }",
+    )
+    .unwrap();
+    fs::write(
+        mods_dir.join("simoder.base").join("mod.toml"),
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"simoder.base\"\nname = \"Simoder Base\"\nversion = \"0.2.0\"\n\n\
+         [scripts]\nlanguage = \"luau\"\nentry = \"scripts/init.luau\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.initialize_mods_and_base(&mods_dir, dir.path(), true),
+        Ok(true)
+    );
+
+    let sha = "c".repeat(64);
+    let reg = NativeModuleRegistration {
+        module_id: "simoder.failed-addon".into(),
+        expected_sha256: sha.clone(),
+        observed_sha256: sha,
+        source_size_bytes: 64 * 1024,
+        mapped_image_bytes: 128 * 1024,
+        native_trust_approved: true,
+    };
+    let busy = Arc::new(AtomicBool::new(true));
+    let fail_admission = Arc::new(AtomicBool::new(true));
+    let callbacks: Arc<dyn NativeModuleCallbacks> = Arc::new(FailedAdmissionAddon {
+        busy_on_drain: Arc::clone(&busy),
+        fail_admission: Arc::clone(&fail_admission),
+    });
+
+    // First admission fails; cleanup drain is Busy so the owner is queued for retry.
+    assert_eq!(
+        runtime.load_and_admit_native_module(&reg, Arc::clone(&callbacks)),
+        Err(SdResult::OperationFailed)
+    );
+    // While the callback is still in flight the retry stays Busy and re-preparing the same mod_id
+    // is rejected as Conflict (the old generation is still Stopping).
+    assert_eq!(
+        runtime.load_and_admit_native_module(&reg, Arc::clone(&callbacks)),
+        Err(SdResult::Conflict)
+    );
+
+    // Once the callback finishes, the next admission retries the queued cleanup drain (Drained)
+    // and admits the same mod_id again without a restart.
+    busy.store(false, Ordering::SeqCst);
+    fail_admission.store(false, Ordering::SeqCst);
+    let owner = runtime
+        .load_and_admit_native_module(&reg, Arc::clone(&callbacks))
+        .expect("queued failed-admission cleanup retries before the next admission");
+    assert_eq!(runtime.shutdown_native_module(owner, true), SdResult::Ok);
 }
 
 #[test]
@@ -486,14 +751,14 @@ fn region_mods_matrix_resolves_region_on_global_off_and_region_off_global_on() {
 
     // Seed two Schema 3 raw-resources mods: mod.a (globally OFF) and mod.b (globally ON).
     for (id, payload_bytes) in [
-        ("dawid.region-only", b"region-only-bytes".as_slice()),
-        ("dawid.global-mod", b"global-mod-bytes".as_slice()),
+        ("example.region-only", b"region-only-bytes".as_slice()),
+        ("example.global-mod", b"global-mod-bytes".as_slice()),
     ] {
         let mdir = mods_dir.join(id);
         fs::create_dir_all(mdir.join("assets")).unwrap();
         fs::write(mdir.join("assets/res.bin"), payload_bytes).unwrap();
         let sha = simoder_core::hex::encode(sha256_bytes(payload_bytes));
-        let tgi_inst = if id == "dawid.region-only" {
+        let tgi_inst = if id == "example.region-only" {
             "0000000000000001"
         } else {
             "0000000000000002"
@@ -526,34 +791,34 @@ fn region_mods_matrix_resolves_region_on_global_off_and_region_off_global_on() {
     runtime.with_mod_manager_mut(|maybe| {
         let mgr = maybe.unwrap();
         mgr.initialize().unwrap();
-        mgr.set_enabled("dawid.global-mod", true).unwrap();
+        mgr.set_enabled("example.global-mod", true).unwrap();
     });
 
-    // Region A: enable `dawid.region-only` (global OFF), disable `dawid.global-mod` (global ON).
+    // Region A: enable `example.region-only` (global OFF), disable `example.global-mod` (global ON).
     runtime
-        .set_region_mod_enabled("region-alpha", "dawid.region-only", true)
+        .set_region_mod_enabled("region-alpha", "example.region-only", true)
         .unwrap();
     runtime
-        .set_region_mod_enabled("region-alpha", "dawid.global-mod", false)
+        .set_region_mod_enabled("region-alpha", "example.global-mod", false)
         .unwrap();
 
     // Global & Region B must remain completely unaffected.
-    assert!(!runtime.effective_mod_enabled(None, "dawid.region-only"));
-    assert!(runtime.effective_mod_enabled(None, "dawid.global-mod"));
-    assert!(!runtime.effective_mod_enabled(Some("region-beta"), "dawid.region-only"));
-    assert!(runtime.effective_mod_enabled(Some("region-beta"), "dawid.global-mod"));
+    assert!(!runtime.effective_mod_enabled(None, "example.region-only"));
+    assert!(runtime.effective_mod_enabled(None, "example.global-mod"));
+    assert!(!runtime.effective_mod_enabled(Some("region-beta"), "example.region-only"));
+    assert!(runtime.effective_mod_enabled(Some("region-beta"), "example.global-mod"));
 
     // Region A must flip both overrides cleanly.
-    assert!(runtime.effective_mod_enabled(Some("region-alpha"), "dawid.region-only"));
-    assert!(!runtime.effective_mod_enabled(Some("region-alpha"), "dawid.global-mod"));
+    assert!(runtime.effective_mod_enabled(Some("region-alpha"), "example.region-only"));
+    assert!(!runtime.effective_mod_enabled(Some("region-alpha"), "example.global-mod"));
 
     let global_res = runtime.effective_active_raw_resources(None);
     assert_eq!(global_res.len(), 1);
-    assert_eq!(global_res[0].owner, "dawid.global-mod");
+    assert_eq!(global_res[0].owner, "example.global-mod");
 
     let region_a_res = runtime.effective_active_raw_resources(Some("region-alpha"));
     assert_eq!(region_a_res.len(), 1);
-    assert_eq!(region_a_res[0].owner, "dawid.region-only");
+    assert_eq!(region_a_res[0].owner, "example.region-only");
     assert_eq!(region_a_res[0].bytes, b"region-only-bytes");
 }
 
@@ -762,4 +1027,50 @@ fn app_window_applicator_preserves_split_view_width_and_renders_native_fallbacks
         assert!(events.contains("\"targetId\":\"gal_std_btn\""), "events={events}");
         assert!(events.contains("\"action\":\"reset\""), "events={events}");
     });
+}
+
+#[cfg(all(windows, debug_assertions))]
+unsafe extern "C" {
+    fn simoder_d3d9_proxy_alias_selftest() -> i32;
+    fn simoder_d3d9_proxy_alias_bench(hash_lookup: i32, iterations: u32) -> i32;
+}
+
+/// The O(1) shader-alias index must keep the previous linear-scan semantics: chained/cyclic
+/// translation, stage separation, first-wins duplicate keys, fail-closed batches, address-reuse
+/// cleanup and eight-hop bound. The selftest runs inside the compiled C adapter (`d3d9_frame.c`).
+#[cfg(all(windows, debug_assertions))]
+#[test]
+fn c_shader_alias_index_preserves_linear_scan_semantics() {
+    // SAFETY: The C self-test only exercises the process-local static alias table; it performs no
+    // COM, memory or game interaction.
+    let code = unsafe { simoder_d3d9_proxy_alias_selftest() };
+    assert_eq!(
+        code, 1,
+        "C shader-alias self-test failed at d3d9_frame.c line {code}"
+    );
+}
+
+/// Microbenchmark for the O(1) alias hash index versus the previous linear scan over a full
+/// 1024-entry table. Run explicitly with `--ignored --nocapture`; this is evidence, not a gate.
+#[cfg(all(windows, debug_assertions))]
+#[test]
+#[ignore = "microbenchmark; run with --ignored --nocapture"]
+fn c_shader_alias_hash_lookup_benchmark() {
+    const ITERATIONS: u32 = 200_000;
+    // Warm the code path and confirm both lookup modes resolve the same count.
+    let _ = unsafe { simoder_d3d9_proxy_alias_bench(1, 1_000) };
+    let start = std::time::Instant::now();
+    let linear = unsafe { simoder_d3d9_proxy_alias_bench(0, ITERATIONS) };
+    let linear_elapsed = start.elapsed();
+    let start = std::time::Instant::now();
+    let hashed = unsafe { simoder_d3d9_proxy_alias_bench(1, ITERATIONS) };
+    let hash_elapsed = start.elapsed();
+    assert_eq!(linear, ITERATIONS as i32);
+    assert_eq!(hashed, ITERATIONS as i32);
+    let linear_ns = linear_elapsed.as_nanos() as f64 / f64::from(ITERATIONS);
+    let hash_ns = hash_elapsed.as_nanos() as f64 / f64::from(ITERATIONS);
+    println!(
+        "alias lookup (1024 entries): linear={linear_ns:.1} ns/lookup hash={hash_ns:.1} ns/lookup speedup={:.2}x",
+        linear_ns / hash_ns
+    );
 }

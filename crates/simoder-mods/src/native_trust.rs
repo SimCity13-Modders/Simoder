@@ -1,16 +1,13 @@
 //! Atomic persistent storage for explicit user trust decisions on native `.dll` mods (`native_trust.toon`).
 //!
 //! Enforces `ADR 0001` and `docs/architecture/native-module-boundary.md`: native `.dll` modules
-//! execute unrestricted machine code outside the script sandbox and must never be loaded automatically
-//! without explicit user approval bound to both `mod_id` and exact DLL `SHA-256`.
+//! execute unrestricted machine code outside the script sandbox. Updates may be approved by an
+//! explicit opt-in policy after an earlier approval for the same mod and DLL entry.
 
-use std::fs;
-use std::io::{self, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use simoder_formats::{load_toon_file_typed, toon_to_string};
-use tempfile::NamedTempFile;
+use simoder_formats::{load_strict_toon, toon_to_string, write_atomic};
 
 use crate::{assets, types::*};
 
@@ -26,6 +23,7 @@ pub enum NativeTrustDecision {
 
 /// One persisted trust decision entry inside [`PersistedNativeTrust`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NativeTrustEntry {
     /// Canonical mod identifier (`metadata.id`).
     pub mod_id: String,
@@ -66,17 +64,13 @@ impl NativeTrustStore {
 
     /// Load and validate native `.dll` trust entries from `path`.
     ///
-    /// Returns an empty store if `path` does not exist yet. Rejects symlinks/reparse points,
-    /// malformed TOON syntax, invalid mod IDs, or non-SHA-256 digests.
+    /// Returns an empty store if `path` does not exist yet. Rejects symlinks/reparse points via
+    /// [`simoder_formats::load_strict_toon`], malformed TOON syntax, invalid mod IDs, or non-SHA-256
+    /// digests.
     pub fn load(path: &Path) -> Result<Self, ModError> {
-        match fs::symlink_metadata(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::new()),
-            Err(err) => return Err(err.into()),
-            Ok(_) => {
-                assets::reject_reparse_or_symlink(path)?;
-            }
-        }
-        let persisted: PersistedNativeTrust = load_toon_file_typed(path)?;
+        let Some(persisted) = load_strict_toon::<PersistedNativeTrust>(path)? else {
+            return Ok(Self::new());
+        };
         for entry in &persisted.entries {
             validate_trust_entry(entry)?;
         }
@@ -85,7 +79,7 @@ impl NativeTrustStore {
         })
     }
 
-    /// Atomically serialize and flush this store to `path` using [`tempfile::NamedTempFile::persist`].
+    /// Atomically serialize and flush this store to `path` through [`simoder_formats::write_atomic`].
     pub fn save(&self, path: &Path) -> Result<(), ModError> {
         for entry in &self.entries {
             validate_trust_entry(entry)?;
@@ -95,30 +89,31 @@ impl NativeTrustStore {
         })
         .map_err(|err| ModError::Format(err.into()))?;
         encoded.push('\n');
-
-        let parent = match path.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => {
-                fs::create_dir_all(dir)?;
-                dir
-            }
-            _ => Path::new("."),
-        };
-        let mut temp = NamedTempFile::new_in(parent)?;
-        temp.write_all(encoded.as_bytes())?;
-        temp.as_file().sync_all()?;
-        temp.persist(path).map_err(|err| ModError::Io(err.error))?;
+        write_atomic(path, encoded.as_bytes())?;
         Ok(())
     }
 
     /// Look up the recorded decision requiring BOTH exact `mod_id` and case-insensitive `sha256` match.
     ///
-    /// Any change to the `.dll` bytes invalidates the stored approval and returns `None`, forcing
-    /// fresh user confirmation before execution.
+    /// Any change to the `.dll` bytes invalidates the stored approval and returns `None`.
+    /// The caller may apply the opt-in update policy before requesting fresh confirmation.
     pub fn decision_for(&self, mod_id: &str, sha256: &str) -> Option<NativeTrustDecision> {
         self.entries
             .iter()
             .find(|e| e.mod_id == mod_id && e.sha256.eq_ignore_ascii_case(sha256))
             .map(|e| e.decision)
+    }
+
+    /// @summary Check whether an earlier approved native DLL permits an automatic update.
+    /// @param mod_id Canonical mod identifier.
+    /// @param dll Declared DLL entry, which must match the earlier approval.
+    /// @return Whether the prior decision authorizes an update.
+    pub fn permits_update(&self, mod_id: &str, dll: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.mod_id == mod_id
+                && entry.dll == dll
+                && entry.decision == NativeTrustDecision::Approved
+        })
     }
 
     /// Record or replace the user trust decision for `mod_id`.

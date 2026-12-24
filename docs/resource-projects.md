@@ -1,10 +1,11 @@
 # TOML raw-resource projects
 
-Editable sources in the OpenSCP workspace now use `mod.toml` (schema 2,
+Editable sources in the OpenSCP workspace use `mod.toml` (schema 2,
 `simoder.authoring`), named PROP files under `objects/`, localization TOML and
-symbolic asset references. Their binary metadata is in `.simoder/resources.lock.toml`.
-Mod Studio compiles these sources to the separate runtime contract below.
-See `C:\Projects\Simoder-OpenSCP\AUTHORING.md`. The loader consumes compiled
+symbolic asset references. Their binary metadata is kept in the authoring
+workspace's resource lock; Mod Studio compiles these sources to the separate
+runtime contract below. The authoring build is documented by the
+`Simoder-OpenSCP` repository, which owns it. The loader consumes compiled
 native payloads; readable authoring TOML does not imply additional runtime support.
 
 Installed schema 3 packages use `mod.toml`, `contract = "simoder.raw-resources"`, metadata,
@@ -27,17 +28,24 @@ private immutable generation descriptor remains separate from installed discover
 compiled resource payloads inside that generation also use `mod.toml`.
 
 The loader validates schema, identities, capabilities, paths, sizes and payload
-hashes, rejects junctions and links, and displays imported metadata. Imported raw
-resources cannot be activated yet: the existing runtime only edits scalar float
-values in resources already deserialized by the game. Discovery reports the
-missing `resource.register/resource.replace` capabilities and applies no part of
-the mod. Validation tools likewise report runtime incompatibility.
+hashes, rejects junctions and links, and displays imported metadata. Each entry's
+operation must be covered by a declared capability (`add` requires
+`resource.register`, `replace` requires `resource.replace`); the declared set is
+validated audit metadata, not an operating-system privilege gate, with one
+runtime-consent capability: `renderer.shader` (accepted in Schema 2 and Schema 3)
+authorizes mod-owned shader-pack discovery and override; see the
+[renderer bridge](architecture/renderer-bridge.md). Active Schema 3
+payloads are loaded into memory and registered through the in-memory
+`IResourceManager` database (`resource_bridge`); no `.package` file is written or
+modified. The runtime installs no PROP deserializer hook, so a raw resource
+replaces the binary payload the game loads; it does not edit a live game-owned
+property table.
 
-The next runtime work requires a verified resource-manager lookup/registration
-boundary, ownership and lifetime of binary streams and decoded assets, dependency
-resolution, load timing, and rollback/unload behavior. The current PROP deserializer
-hook does not establish any of those contracts. No unverified game addresses are
-introduced by the TOML importer.
+The compiled `0x0469A3F7` surface family is the only family the runtime
+additionally transforms at mount (digest-pinned substitution for the active custom
+city profile). The activation contract, failure modes and probe log line are documented in
+[the region-engine compiled-surface lane](architecture/region-engine.md#activation-contract-what-a-schema-3-mod-must-declare).
+Authoring tooling that prepares the retail payload directory lives outside the Simoder release.
 
 Extracted assets and private local acceptance fixtures remain ignored by Git and
 excluded from public CI. Public tests use synthetic redistributable resources.

@@ -1,0 +1,173 @@
+# SimCity.exe 10.3.6.0 verified live-image slice fixture (byte-exact seam/anchor tests)
+#
+# source image sha256: f48672523a467f63eb0057163a6baced00a03347cda544ff010fe5cd1923c365
+#
+# Derived from the decrypted live image dump
+#   .analysis/city-load-102/live-image2.bin
+#   sha256 f48672523a467f63eb0057163a6baced00a03347cda544ff010fe5cd1923c365
+# with file offset = va - 0x400000 and PE image base 0x400000.
+#
+# Each `bytes=` window is the full verified instruction window at `va`; the authored prefix in
+# bounds_probe.rs must be its first bytes (the fixture test asserts that exact relationship).
+#
+# The authored probe constants in crates/simoder-d3d9/src/region_engine/bounds_probe.rs use
+# *module-relative RVAs* (rva = va - image_base) because the hook resolver checks the prefix at
+# image_base + rva inside .text. The `va`/`target` columns below are the absolute live-image
+# addresses for human cross-checking; `bytes` are the exact instruction bytes at `va`.
+#
+# entry <name> va=<hex> bytes=<hex> [target=<hex>]
+# branch <id> va=<hex> target=<hex> bytes=<6-byte 0F 8x rel32>
+#
+# Retired zoning-grid oversized/unplaced anchors (verified 2026-12-11 against the same live image):
+# - The `cZoningGrid::AddOrUpdateParcel` body only carries the engine's `E9` entry detour in the
+#   captured process (the first five bytes), so every window below is genuine retail code.
+# - `0x0086_2098` is the oversized branch target of the two `ja` comparisons at
+#   `0x0086_1760` / `0x0086_176D`; it re-inserts the parcel through `mUnplacedParcels` at
+#   `[cZoningGrid + 0x6E4]` (header `+0x6E4`, element count `+0x6F4`, elements `+0x6F8`).
+# - `entry unplaced-insert-alloc` is the `E8` call to the shared chunk-slot allocator
+#   `0x0022_3280` (`0x0062_3280` live VA).
+# - `entry unplaced-parcel-query-free` / `entry unplaced-remove-free` are the two free paths that
+#   subtract the unplaced list from their own `cZoningGrid`; the anchors are verified, never patched.
+
+# Region-engine write-back additions (verified 2026-12-11):
+# - `stamppageunit`: an unpatched `cTerrainPage::StampTheMaps` instruction in the same live image
+#   (the previous 22-patch engine did not touch it). It is the fixed `2048 m` destination
+#   page-unit multiply: the loader must never substitute the city side here, so the entry stays a
+#   verified-but-unpatched anchor (see `.analysis/ghost-roadbed.md`).
+# - `stamphalf`: the live image was captured with the previous engine's `imm32` redirect installed
+#   at `0x00C0A68A+4`, so the fixture bytes are the retail stock window recorded against the live
+#   unpatched process in `.analysis/issue31/STATUS.md` (`0xC03D3A` 10.1 equivalent,
+#   `f30f103dfc37d000`), reconstructed with the retail `[0x00D037FC]` disp32.
+# - `stampwidth`: the live image was captured with the previous engine's `E9` detour installed at
+#   `0x00C0A6D9`, so the fixture bytes are the retail `divss xmm0,[esp+50h]` window from the
+#   catalogue prefix (`f30f5e442450`), reconstructed against the verified retail instruction.
+# - `controlextentx` / `controlextenty`: the two `SetupOrthoViewForControlMap` extent readers. The
+#   live image was captured with the previous engine's `imm32` redirect installed at their disp32
+#   (`D9 05 3C 54 11 6E` = `fld dword ptr [0x6E11543C]` at both sites), so the fixture bytes are
+#   the retail stock window reconstructed with the verified retail `[0x00D23738]` disp32. This is
+#   the exact redirect shape the current loader installs, pointing at the process-owned
+#   `side_meters` word instead of the shared retail cell.
+# - `controlextentcell` / `stamphalfcell` / `negativehalfcell`: the three environment-scoped data
+#   cells. Their `bytes` window is the little-endian `f32` value in live memory (`2048.0f` /
+#   `1024.0f` / `-1024.0f`). These cells are **never patched**: they are the fixed `2048 m` page
+#   lattice the terrain-page frame builder, vertex builder and per-page corner tests read.
+entry read va=0x005ED820 bytes=81EC8C0300005556578BF1E8
+entry mapcheck va=0x00618030 bytes=5355578B7C24106A008D4424145057
+entry sendresult va=0x00631F80 bytes=8B44240485C0751DE8533CDDFF8B106A00681D
+# Runtime HLSL compile seam (D3DXCompileShader): the only `E8 07 4A 67 00` in the image
+entry d3dxcompileshader va=0x00422dd4 bytes=e8074a6700 target=0x00a977e0
+# The 38-byte ten-argument push window immediately before that call (site - 0x21)
+entry d3dxcompileshaderwindow va=0x00422db3 bytes=6a006a008d4c2414518b4c2410508b44241868c4f2dd006878a2cf006a00525051e8074a6700
+entry endload va=0x00632C90 bytes=5356578B7C241033DB8BF13BFB7514389EEC01
+entry mapbounds va=0x00431870 bytes=8B4C240485C974608B018B40288D54
+entry terrainstage va=0x005FAD20 bytes=83EC685355568BE957896C242CE83EAFE0FF85
+entry terrainmap va=0x006EF430 bytes=6AFF68F8CFC40064A100000000506489250000
+entry readbe32 va=0x008F15A0 bytes=8B4C24048B018B5030568B74240C6A0456FFD2
+entry initgame va=0x005E8EF0 bytes=8B44240C8B54240481ECD40000005356578BF1
+entry mapboundsterrainbounds va=0x005FAFC7 bytes=FEE74A0D50E89F68E3FF83C41084C07462837C2438027C5B8B44243C8B1089954C010000
+entry mapboundsterrainmip va=0x006F179D bytes=FEE74A0DFFD050E8C700D4FF83C41084C0741A837C2448027C138B44244C8B088B5004894C242C8954241C
+entry stamppageunit va=0x00C0A64E bytes=F30F59153837D200
+entry stamphalf va=0x00C0A68A bytes=F30F103DFC37D000
+entry stampwidth va=0x00C0A6D9 bytes=F30F5E442450
+entry stampalignx va=0x00C0A7DF bytes=D9053837D200
+entry stampaligny va=0x00C0A814 bytes=D9053837D200
+entry controlextentx va=0x006824E3 bytes=D9053837D200
+entry controlextenty va=0x00682501 bytes=D9053837D200
+entry terrainheightcellunit va=0x00BEF41C bytes=F30F101D3837D200
+entry controlextentcell va=0x00D23738 bytes=00000045
+entry stamphalfcell va=0x00D037FC bytes=00008044
+entry negativehalfcell va=0x00D229EC bytes=000080C4
+branch id=1 va=0x005EDB39 target=0x005EE456 bytes=0F8417090000
+branch id=2 va=0x005EDBDB target=0x005EE456 bytes=0F8775080000
+branch id=3 va=0x005EDD68 target=0x005EE456 bytes=0F87E8060000
+branch id=4 va=0x005EDE28 target=0x005EE456 bytes=0F8C28060000
+branch id=5 va=0x005EDE32 target=0x005EE456 bytes=0F8D1E060000
+branch id=6 va=0x005EDE57 target=0x005EE456 bytes=0F84F9050000
+branch id=7 va=0x005EDF82 target=0x005EE456 bytes=0F84CE040000
+branch id=8 va=0x005EDFFF target=0x005EE456 bytes=0F8751040000
+branch id=9 va=0x005EE0B0 target=0x005EE404 bytes=0F8C4E030000
+branch id=10 va=0x005EE0BA target=0x005EE404 bytes=0F8D44030000
+branch id=11 va=0x005EE0E4 target=0x005EE3AE bytes=0F84C4020000
+branch id=12 va=0x005EE127 target=0x005EE456 bytes=0F8429030000
+branch id=13 va=0x005EE144 target=0x005EE456 bytes=0F840C030000
+branch id=14 va=0x005EE174 target=0x005EE456 bytes=0F87DC020000
+branch id=15 va=0x005EE1BD target=0x005EE456 bytes=0F8493020000
+branch id=16 va=0x005EE34F target=0x005EE456 bytes=0F8401010000
+entry unplaced-threshold va=0x00861751 bytes=F30F108A18070000
+entry unplaced-oversized-x va=0x00861760 bytes=0F8732090000 target=0x00862098
+entry unplaced-oversized-z va=0x0086176D bytes=0F8725090000 target=0x00862098
+entry unplaced-target va=0x00862098 bytes=837B44007C08538BCAE88AE4FFFF
+entry unplaced-list-insert va=0x008620B1 bytes=8B74241C81C6E4060000
+entry unplaced-insert-alloc va=0x008620BD bytes=E8BE11DCFF target=0x00623280
+entry unplaced-list-init va=0x00860911 bytes=8986E4060000
+entry unplaced-count-init va=0x00860923 bytes=8986F4060000
+entry unplaced-remove-free va=0x00860588 bytes=81C1E4060000
+entry unplaced-parcel-query-free va=0x00862520 bytes=81C1E4060000
+
+# F0 original-height sampler additions (verified 2026-12-11 against the same live image):
+# - `originalheightsampler`: the `E8 rel32` call to the retail 256-column coordinate converter
+#   `0x00BF2D60`, inside the `PointSampleOriginalHeight` sampler
+#   (`0x00BEFDD0`..`0x00BEFF52`). The live image carries the previous engine's `E9` detour at the
+#   following `shl ecx, 8` (`0x00BEFECA`), so this window stops before it. The converter target is
+#   `(va + 5) + rel32`. The sampler's five direct callers are the in-loop ground samples of the
+#   RCI/zone placement validator at `0x006F1710` (call sites `0x006F1A21`..`0x006F1E1D`); the
+#   sixth is the `0x00BF0490` thunk that samples the tool's current point (`0x0103E5D8`).
+# - `originalheightcoordinates`: the converter prologue plus the two retail mapping operands:
+#   `divss xmm0, ds:[0103E87Ch]` at offset 0x15 (the active map half extent, a runtime-initialised
+#   cell) and `movss xmm3, ds:[00D02BA4h]` at offset 0x34 (the shared `255.0f` maximum). The
+#   converter has exactly one direct caller in the image (the sampler call above), so every other
+#   terrain coordinate converter keeps the retail maximum.
+# - `originalheightmaximum`: the `255.0f` (`0x437F0000`) maximum cell itself.
+entry originalheightsampler va=0x00BEFEB9 bytes=E8A22E00008B4C2448F30F100D
+entry originalheightcoordinates va=0x00BF2D60 bytes=8B442404F30F1010F30F105804F30F1005DC4CD800F30F5E057CE803018B4C24080F28C8F30F59CAF30F1015BC52D800F30F59C3F30F101DA42BD000
+entry originalheightmaximum va=0x00D02BA4 bytes=00007F43
+
+# Physics/blocking map additions (verified 2026-12-11 against the same live image):
+# - `collisionaddterrain`: the `cPhysicsWorld::AddTerrain` collision-bounds call site. The two
+#   terrain-config `vec3` property reads that precede it (`push 094C1884h` / `push 094C1885h`)
+#   supply the retail extents `(1024, 1024, 2048)` and centre `(0, 0, -1024)`; the recorded window
+#   is the following seven-byte stack cleanup + extents-vector `lea` the gated stub replaces
+#   (`add esp, 18h ; lea eax, [esp+28h]`). The next instruction is `push eax` (0x50).
+entry collisionaddterrain va=0x0068ABF1 bytes=83C4188D442428
+
+# Compiled-shader-cache vertex seam (`CreateVertexShaderCache`, RVA 0x0014_B8FB, live VA 0x0054_B8FB):
+# - `createvertexshadercache`: the five-byte `E8 B0 6B ED FF` call to the vertex device wrapper
+#   `0x004224B0` (which reads device vtable `+0x16C`); the pixel twin calls `0x004224E0`.
+# - `vertexshadercachelengthwindow`: the twenty-two bytes in front of that call, read from the same
+#   live image (`site - 0x11`). `mov ecx,[esp+1Ch]` holds the loader's declared program length, the
+#   next three pushes feed the stream reader `0x004F13D0`, and `lea eax,[ebx+40h] ; push eax ;
+#   push esi` supplies the device-call arguments. The five argument pushes place the length word at
+#   stub-entry `[esp+0x30]` and leave `[esp] = bytecode`, `[esp+4] = out_shader`.
+entry createvertexshadercache va=0x0054B8FB bytes=E8B06BEDFF
+entry vertexshadercachelengthwindow va=0x0054B8EA bytes=8B4C241C515657E8DA5A3A008D43405056E8B06BEDFF
+
+# Region RenderScript graph `pathsTopDown` veto (seam 30, `MiamiCenter/Simoder#114` / #120), verified
+# 2026-12-13 against the same live image:
+# - `regionrenderscriptinit`: the terrain RenderScript instance initializer at module RVA
+#   `0x0080_27C0` (live VA `0x00C0_27C0`). The reviewed prologue is ten bytes — four whole
+#   instructions `mov eax,[esp+4] ; push esi ; mov esi,ecx ; mov [esi+0Ch],eax` — followed by the
+#   `call 0x5CD0` registration-singleton getter (`mov eax, ds:[00E4FF5Ch]; ret`). The function is
+#   `__thiscall` with one `u32` stack argument and its only epilogue is `ret 4` at live VA
+#   `0x00C0_29EC`; the window records the prologue and the getter call so the seam prefix pin and
+#   the `mov eax,[esp+4]` argument shape are both fixture-verified.
+# - The initializer's own per-node switch (retail precedent for the veto) follows at live VA
+#   `0x00C0_29C4`: `call 0x5D00 ; mov edx,[eax] ; mov ecx,eax ; mov eax,[edx+68h] ; push
+#   0D72255F8h ; call eax` resolves `fnv1("scmain")`, then `mov edx,[eax] ; push 1 ; mov ecx,eax ;
+#   mov eax,[edx+3Ch] ; push 0897C9ED1h ; call eax` enables `terrainAvailable`; the teardown twin at
+#   live VA `0x00C0_29F0` pushes `0` instead. `pathsTopDown` is program node `0x0686B304` and the
+#   containing `paths` pass is `0xAD52D3EB` (both pinned in `region_paths`).
+entry regionrenderscriptinit va=0x00C027C0 bytes=8B442404568BF189460CE8013580FF8B106A0068ADD4300D8BC88B4260
+# 2026-12-21 (`MiamiCenter/Simoder#162`): the two forest top-down invalidation entry seams,
+# verified against the same live `10.3.6.0` image and the runtime-code image
+# (`SimCity.runtime-code.bin`, sha256 DE4ACEEF753F251872E83A22B51F053D5041C2D920B9BEC2B07C1E20D2EFC7A3):
+# - `terrainforesttopdowntextures`: `cTerrainForest2::RenderTopDownTreeTextures` at RVA
+#   `0x007F_FEF0` (live VA `0x00BF_FEF0`), `__thiscall` void with two stack arguments (`ret 8`);
+#   the six stolen prologue bytes are `push ebp ; mov ebp,esp ; and esp,-16` (`55 8B EC 83 E4 F0`).
+#   The body branches on page load stage `[page+0x44]` 7/8 and walks the page list at
+#   `[*(this+0xF4)+0x23440]`.
+# - `terrainpageupdate`: `cTerrainPage::Update` at RVA `0x0080_C0C0` (live VA `0x00C0_C0C0`),
+#   `__thiscall` (`ret 8`); the six stolen prologue bytes are `push esi ; mov esi,ecx ; mov
+#   eax,[esi+0x44]` (`56 8B F1 8B 46 44`). Case 9 consumes the dirty byte `[esi+0x54]` and sets
+#   load stage `5`.
+entry terrainforesttopdowntextures va=0x00BFFEF0 bytes=558BEC83E4F083EC145356578BF9E89D
+entry terrainpageupdate va=0x00C0C0C0 bytes=568BF18B46444883F8080F878A000000

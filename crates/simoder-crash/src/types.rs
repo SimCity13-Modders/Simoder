@@ -11,7 +11,9 @@ use strum::{EnumString, FromRepr, IntoStaticStr, VariantArray};
 #[derive(Debug, thiserror::Error)]
 pub enum CrashError {
     /// Isolated script error was passed to the native fatal crash handler (`CRASH-002`).
-    #[error("isolated script error '{mod_id}' must be handled by script fault policy, not the native crash window: {diagnostic}")]
+    #[error(
+        "isolated script error '{mod_id}' must be handled by script fault policy, not the native crash window: {diagnostic}"
+    )]
     IsolatedScriptFaultNotFatal {
         /// Identifier of the faulting script mod.
         mod_id: String,
@@ -19,13 +21,17 @@ pub enum CrashError {
         diagnostic: String,
     },
     /// Crash handler was re-entered while another exception was already being processed (`CRASH-001`).
-    #[error("re-entrant exception blocked while crash handler is already active on thread {active_thread_id}")]
+    #[error(
+        "re-entrant exception blocked while crash handler is already active on thread {active_thread_id}"
+    )]
     ReentrantCrash {
         /// Thread ID currently holding the crash-handler latch.
         active_thread_id: u32,
     },
     /// Full process memory dump was requested without explicit user opt-in consent (`CRASH-004`).
-    #[error("full memory dump requires explicit separate user consent with privacy warning acknowledgement")]
+    #[error(
+        "full memory dump requires explicit separate user consent with privacy warning acknowledgement"
+    )]
     FullDumpConsentRequired,
     /// Shareable report failed pre-export redaction verification (`CRASH-004`).
     #[error("shareable report contains unredacted sensitive data: {0}")]

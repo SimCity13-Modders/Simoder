@@ -1,6 +1,6 @@
 # Delegation and specialist routing
 
-Version: 1.1. Roles are instruction profiles, not independent permission boundaries.
+Version: 1.2. Roles are instruction profiles, not independent permission boundaries.
 
 ## Discovery before routing
 
@@ -14,11 +14,11 @@ Use an existing verified specialist when it fits the goal better than a generic 
 
 If the host supports custom role selection, select the verified role name. If spawn API accepts only a task/prompt, spawn with inherited model and explicitly instruct it to read the matching role file. Do not invent role/model parameters. Do not create user-visible chats for internal work. No recursive spawning by children unless separately delegated in task scope.
 
-## Ownership and integration
+## Team and ownership
 
-Coordinator owns global scope and integration; workers own disjoint file sets. Auditors do not modify implementation. Reserve game/session/region/ports and shared services; one writer per resource, version preconditions and explicit conflict resolution. Parallel read-only analysis is allowed; concurrent edits to the same files aren't. A resource reservation is procedural until a lock implementation is verified.
+The Orchestrator is the Product Owner's single interface. It distributes work to Simoder (Rust), Simoder Base (Luau/TS/JS), mods/DevTools, audit, research, runtime and documentation specialists; owns global scope, integration and shared-resource reservations; resolves overlapping edits; and commits/pushes completed audited task scopes to the internal working repository under the approval recorded in the stage STATUS. Product Owner decisions stay with the human. Auditors do not modify implementation. Implementers own disjoint file sets; reserve game/session/region/ports and shared services; one writer per resource, with version preconditions and explicit conflict resolution. Parallel read-only analysis is allowed; concurrent edits to the same files aren't. A resource reservation is procedural until a lock implementation is verified.
 
-Receiving agent rechecks actual baseline, grants and tools. Stop on overlap, unknown game context or unsupported ABI. Report evidence, confidence, blockers and next safe action. Coordinator reads actual artifacts, reconciles dependencies and validates the combined result. Separate subagent review improves independence of reasoning, not OS/process isolation; distinguish from required human acceptance.
+Receiving agent rechecks actual baseline, grants and tools. Stop on overlap, unknown game context or unsupported ABI. Report evidence, confidence, blockers and next safe action. The Orchestrator reads actual artifacts, reconciles dependencies and validates the combined result. Separate subagent review improves independence of reasoning, not OS/process isolation; distinguish from required human acceptance.
 
 
-One independent nonauthor may cover all applicable stage audit scopes; add experts only when needed. Keep one living stage STATUS/decisions and final REPORT/audit, not repeated records per delegate or fix.
+One independent nonauthor may cover all applicable stage audit scopes; add experts only when needed. Keep one living stage STATUS/decisions and final REPORT/audit, not repeated records per delegate or fix. The auditor owns the finding registry/verdict; implementer rebuttals are added to it. The auditor decides validity, the Orchestrator resolves technical disputes (unless it authored the audited scope, then a nonauthor auditor or the Product Owner decides) and the Product Owner resolves scope/product/`MUST` exceptions. Children do not self-audit or self-accept.

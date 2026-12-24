@@ -9,7 +9,7 @@ use std::fs;
 use simoder_core::{RuntimePropertyRecord, SCALAR_FLOAT_METADATA, Tgi, hex};
 use simoder_formats::sc_properties::PropertyEncoding;
 use simoder_formats::{
-    Key, Kind, Package, PropType, Property, PropertyFile, Value, build_resource_overlay,
+    Key, Kind, Package, PropType, PropValue, Property, PropertyFile, Value, build_resource_overlay,
 };
 use simoder_mods::{
     GLB_TYPE_ID, MENU_ICON_PROP_HASH, MENU_MARQUEE_IMAGE_PROP_HASH, MENU_PARENT_PROP_HASH,
@@ -18,15 +18,21 @@ use simoder_mods::{
     PatchRegistry, PropertyPatch, PropertyValueType, RegisteredPatch, ResourcePatchDefinition,
     ResourceSymbolOrigin, allocate_mod_instance_id, apply_float_operation, apply_patch_sequence,
     build_mod_overlay_package, inspect_package_bytes_metadata_policy, load_enabled_state,
-    load_mod_definition, mount_overrides_base_game, rewrite_menu_clone_references,
-    rewrite_tgi_references, save_enabled_state, sha256_bytes,
+    load_mod_definition, merge_enabled_order, mount_overrides_base_game,
+    rewrite_menu_clone_references, rewrite_tgi_references, save_enabled_state, sha256_bytes,
 };
 
-use common::{minimal_valid_glb, minimal_valid_png, target_tgi};
+use common::symbols::property_id;
+use common::{minimal_valid_glb, minimal_valid_png, sanitizer_tgi, target_tgi};
+
+fn float_value(value: f32) -> PropValue {
+    PropValue::Scalar(Value::Float(value))
+}
 
 #[test]
 fn patch_registry_tracks_activation_sequence_conflicts_replace_and_runtime_arithmetic() {
-    let target = target_tgi(0x7194_36BD);
+    let target = sanitizer_tgi();
+    let upkeep = property_id("prop.upkeep_cost");
     let registry = PatchRegistry::new();
     assert_eq!(registry.generation(), 0);
 
@@ -38,18 +44,18 @@ fn patch_registry_tracks_activation_sequence_conflicts_replace_and_runtime_arith
         }),
         properties: vec![
             PropertyPatch {
-                property_id: 0x09AE_19D7,
+                property_id: upkeep,
                 value_type: PropertyValueType::Float,
                 operation: PatchOperation::Add,
-                value: 45.0,
-                symbol: None,
+                value: float_value(45.0),
+                symbol_origin: None,
             },
             PropertyPatch {
                 property_id: 0x0B00_0001,
                 value_type: PropertyValueType::Float,
                 operation: PatchOperation::Multiply,
-                value: 2.0,
-                symbol: None,
+                value: float_value(2.0),
+                symbol_origin: None,
             },
         ],
     };
@@ -57,11 +63,11 @@ fn patch_registry_tracks_activation_sequence_conflicts_replace_and_runtime_arith
         target,
         symbol: None,
         properties: vec![PropertyPatch {
-            property_id: 0x09AE_19D7,
+            property_id: upkeep,
             value_type: PropertyValueType::Float,
             operation: PatchOperation::Divide,
-            value: 3.0,
-            symbol: None,
+            value: float_value(3.0),
+            symbol_origin: None,
         }],
     };
 
@@ -82,11 +88,11 @@ fn patch_registry_tracks_activation_sequence_conflicts_replace_and_runtime_arith
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].previous_owner, "mod-z");
     assert_eq!(conflicts[0].winning_owner, "mod-a");
-    assert_eq!(conflicts[0].property_id, 0x09AE_19D7);
+    assert_eq!(conflicts[0].property_id, upkeep);
 
     let vanilla = [
         RuntimePropertyRecord {
-            id: 0x09AE_19D7,
+            id: upkeep,
             value_bits: 300.0_f32.to_bits(),
             auxiliary: [0; 3],
             metadata: SCALAR_FLOAT_METADATA,
@@ -106,11 +112,11 @@ fn patch_registry_tracks_activation_sequence_conflicts_replace_and_runtime_arith
         target,
         symbol: None,
         properties: vec![PropertyPatch {
-            property_id: 0x09AE_19D7,
+            property_id: upkeep,
             value_type: PropertyValueType::Float,
             operation: PatchOperation::Subtract,
-            value: 30.0,
-            symbol: None,
+            value: float_value(30.0),
+            symbol_origin: None,
         }],
     };
     registry.replace("mod-z", &[replacement]).unwrap();
@@ -138,7 +144,7 @@ fn patch_registry_tracks_activation_sequence_conflicts_replace_and_runtime_arith
     ));
     let wrong_meta = [
         RuntimePropertyRecord {
-            id: 0x09AE_19D7,
+            id: upkeep,
             value_bits: 1,
             auxiliary: [0; 3],
             metadata: 0x0009_0000,
@@ -158,8 +164,8 @@ fn patch_registry_tracks_activation_sequence_conflicts_replace_and_runtime_arith
                 property_id: 0xDEAD_BEEF,
                 value_type: PropertyValueType::Float,
                 operation: PatchOperation::Set,
-                value: 1.0,
-                symbol: None,
+                value: float_value(1.0),
+                symbol_origin: None,
             }],
         },
         sequence: 0,
@@ -181,7 +187,7 @@ fn state_store_round_trips_empty_and_ordered_lists_and_rejects_invalid_inputs() 
     assert!(load_enabled_state(&state_path).unwrap().is_empty());
 
     let order = vec![
-        "dawid.first-mod".to_string(),
+        "example.first-mod".to_string(),
         "second_mod".to_string(),
         "mod-3".to_string(),
     ];
@@ -223,6 +229,52 @@ fn state_store_round_trips_empty_and_ordered_lists_and_rejects_invalid_inputs() 
 }
 
 #[test]
+fn merge_enabled_order_preserves_disk_intent_and_applies_only_explicit_removals() {
+    let ids = |items: &[&str]| items.iter().map(|id| (*id).to_string()).collect::<Vec<_>>();
+
+    // Enabling a mod appends it after entries already on disk, including manual entries.
+    assert_eq!(
+        merge_enabled_order(
+            &ids(&["a.mod", "manual.mod"]),
+            &ids(&["a.mod", "b.mod"]),
+            &ids(&["a.mod"]),
+            &[],
+        ),
+        ids(&["a.mod", "manual.mod", "b.mod"])
+    );
+    // Disabling removes only the target ID; retained intent and manual entries survive.
+    assert_eq!(
+        merge_enabled_order(
+            &ids(&["a.mod", "b.mod", "manual.mod"]),
+            &ids(&["b.mod"]),
+            &ids(&["a.mod", "b.mod"]),
+            &ids(&["a.mod"]),
+        ),
+        ids(&["b.mod", "manual.mod"])
+    );
+    // Startup restore keeps unavailable persisted IDs because they are in `retained`.
+    assert_eq!(
+        merge_enabled_order(
+            &ids(&["a.mod", "offline.mod", "b.mod"]),
+            &ids(&["a.mod", "b.mod"]),
+            &ids(&["a.mod", "offline.mod", "b.mod"]),
+            &[],
+        ),
+        ids(&["a.mod", "offline.mod", "b.mod"])
+    );
+    // Duplicate entries are collapsed before validation/write.
+    assert_eq!(
+        merge_enabled_order(
+            &ids(&["a.mod", "a.mod"]),
+            &ids(&["a.mod", "b.mod"]),
+            &ids(&["b.mod"]),
+            &[],
+        ),
+        ids(&["a.mod", "b.mod"])
+    );
+}
+
+#[test]
 fn overlay_packaging_metadata_policy_mount_location_and_menu_rewrites() {
     let dir = tempfile::tempdir().unwrap();
     let mod_dir = dir.path().join("overlay_mod");
@@ -238,7 +290,7 @@ fn overlay_packaging_metadata_policy_mount_location_and_menu_rewrites() {
     let sha_glb = hex::encode(sha256_bytes(&glb));
     let manifest_toml = format!(
         "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.overlay-mod\"\nname = \"Overlay Mod\"\nversion = \"1.0.0\"\n\n\
+         [metadata]\nid = \"example.overlay-mod\"\nname = \"Overlay Mod\"\nversion = \"1.0.0\"\n\n\
          [[assets.references]]\n\
          alias = \"vanilla_parent_menu\"\ntarget = \"00B1B104:09878A01:00000010\"\nsource = \"SimCity_App.package\"\n\n\
          [[assets.new]]\n\
@@ -269,12 +321,12 @@ fn overlay_packaging_metadata_policy_mount_location_and_menu_rewrites() {
     let expected_icon_tgi = Tgi {
         type_id: PNG_TYPE_ID,
         group: MOD_ASSET_GROUP_ID,
-        instance: allocate_mod_instance_id("dawid.overlay-mod", "custom_icon"),
+        instance: allocate_mod_instance_id("example.overlay-mod", "custom_icon"),
     };
     let expected_mesh_tgi = Tgi {
         type_id: GLB_TYPE_ID,
         group: MOD_ASSET_GROUP_ID,
-        instance: allocate_mod_instance_id("dawid.overlay-mod", "custom_mesh"),
+        instance: allocate_mod_instance_id("example.overlay-mod", "custom_mesh"),
     };
     {
         let pkg = Package::open(&pkg_path).unwrap();
@@ -325,7 +377,9 @@ fn overlay_packaging_metadata_policy_mount_location_and_menu_rewrites() {
     );
 
     assert!(mount_overrides_base_game(PackageMountLocation::SimCityData));
-    assert!(!mount_overrides_base_game(PackageMountLocation::UserPackages));
+    assert!(!mount_overrides_base_game(
+        PackageMountLocation::UserPackages
+    ));
 
     let make_key_prop = |hash: u32, tgi: Tgi| Property {
         hash,
@@ -411,8 +465,7 @@ fn overlay_packaging_metadata_policy_mount_location_and_menu_rewrites() {
     let mut map = HashMap::new();
     map.insert(unrelated_tgi, generic_target);
     assert_eq!(rewrite_tgi_references(&mut generic_prop, &map), 1);
-    let Some(Kind::Scalar(Value::Key(updated))) =
-        generic_prop.get(0x1234_5678).map(|p| &p.kind)
+    let Some(Kind::Scalar(Value::Key(updated))) = generic_prop.get(0x1234_5678).map(|p| &p.kind)
     else {
         panic!("missing rewritten scalar key");
     };

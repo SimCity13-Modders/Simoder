@@ -29,8 +29,8 @@ publication remains distinct from the isolated typed route qualified below.
 | Typed publication | Shared scheduler reservation; standalone D/S/V/T or isolated joint D/S/V/R/B/Q/T; one revision and deferred reclamation | `SchedulerPublicationReservation`, `OwnerLifecycle::CommitPrepared`, `scheduler_publication.hpp` |
 | Stop/Close | Sticky stop request at entry; off-lane control mutex and lane wait; on lane VM lock, independently owed onDisable/semantic cleanup/Lua close | `ScriptRuntime::Stop`, `Close`, `Fail` |
 | Shutdown | Stops admission and unschedules under scheduler lock; releases it before WaitIdle/Stop/Flush/Close | `ScriptScheduler::Shutdown` |
-| Manager publication | Legacy manager unlocks before waitful writer, relocks and publishes registry; later updates VM/scheduler/record | `src/mods/mod_manager.cpp`, legacy lifecycle methods |
-| Isolated owner handoff | l2 joins actual scheduler/VM to domain, registry, context and canonical scopes; actual manager M remains unqualified | `src/mods/owned_publication.cpp`, `OwnerLifecycle::CommitPrepared` |
+| Manager publication | Legacy manager unlocks before waitful writer, relocks and publishes registry; later updates VM/scheduler/record | `src/mods/mod_manager.cpp` (retired baseline), legacy lifecycle methods |
+| Isolated owner handoff | l2 joins actual scheduler/VM to domain, registry, context and canonical scopes; actual manager M remains unqualified | `src/mods/owned_publication.cpp` (retired baseline), `OwnerLifecycle::CommitPrepared` |
 
 Existing callbacks therefore already have VM→bridge/scope edges and an explicitly
 try-only VM→domain path. A universal claim that all present code follows a future
@@ -145,7 +145,7 @@ metadata; it never activates an unvalidated candidate or replays a partial effec
 Internal initialized/running, VM committed, scheduler eligible, RuntimeScope
 activation/readiness, Base readiness and operation permission are distinct. Running
 status is diagnostic only. The complete guarded view promises old or successor;
-raw registry snapshots, atomics sampled separately and Status() do not constitute
+raw registry snapshots, atomics sampled separately and Status do not constitute
 a cross-object authority proof. Runtime readiness may reflect only already verified
 native preparation; semantic game context/permission providers remain closed.
 
@@ -270,8 +270,8 @@ retirement and capacity boundaries; they do not establish arbitrary native callb
 preemption or actual game behavior. Final test results and independent acceptance
 must be read from the exact candidate evidence rather than inferred from this
 contract. Historical U3f-k24/24tests prove only its accepted candidate. U3f-l design
-evidence remains in `.analysis/u3fl-2026-10-16/`; current implementation hashes,
-test evidence, preservation and verdict are in ignored `.analysis/u3fl1-2026-10-16/`.
+evidence remains in ignored investigation evidence; current implementation hashes,
+test evidence, preservation and verdict are in ignored ignored investigation evidence.
 
 U3f-l1 Win32 Release verification passed all25hosttests, including364scheduler
 publication checks,96immutable candidate checks and1178semantic bridge checks.
@@ -284,7 +284,7 @@ SDK and DevTools consumers/public schemas are unchanged. This adds no end-user
 dependency, executable, service, compiler, installer, network access, persisted
 consent or active instruction. Production authenticated ingress, native factual
 observers, durable identity/recovery and actual game postconditions remain later
-gates. VM, crash trials and OpenSCP PR #7 remain parked.
+gates. VM, crash trials and OpenSCP pull request 7 remain parked.
 
 ## SPUB-09 — Isolated joint publication boundary
 
@@ -317,7 +317,7 @@ Indeterminate/cleanup-pending state without activating the candidate.
 Only a guarded view of actual participants qualifies joint atomicity. Separate
 raw snapshots, atomics and diagnostic Status calls do not establish that property.
 L2 verification and final independent verdict are recorded under ignored
-`.analysis/u3fl2-2026-10-16/`. Win32 Release passed26/26hosttests, including858joint
+ignored investigation evidence. Win32 Release passed26/26hosttests, including858joint
 publication checks in that run and the retained364scheduler/96candidate/1178bridge
 checks. Concurrent observation counts may vary; deterministic contention and
 preparation-race barriers qualify their named boundaries rather than exhaustive

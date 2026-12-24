@@ -9,13 +9,29 @@ use std::fs;
 use std::sync::Arc;
 
 use simoder_core::hex;
+use simoder_formats::{PropValue, Value};
 use simoder_mods::{
-    ModError, ModManager, ModState, PatchOperation, PatchRegistry, RuntimeCapability,
+    AssetKind, ModError, ModManager, ModState, PatchOperation, PatchRegistry, RuntimeCapability,
     audit_mod_directory_no_vanilla_copies, load_mod_definition, load_stable_candidate,
-    sha256_bytes, validate_no_vanilla_copies,
+    sha256_bytes, validate_asset_format, validate_no_vanilla_copies,
 };
 
-use common::{minimal_valid_glb, minimal_valid_png, target_tgi, write_authoring_patch_mod};
+use common::symbols::property_id;
+use common::{minimal_valid_glb, minimal_valid_png, sanitizer_tgi, write_authoring_patch_mod};
+
+/// Canonical sanitizer TGI in the manifest's `TYPE:GROUP:INSTANCE` string form.
+fn sanitizer_tgi_string() -> String {
+    let target = sanitizer_tgi();
+    format!(
+        "{:08X}:{:08X}:{:08X}",
+        target.type_id, target.group, target.instance
+    )
+}
+
+/// Canonical upkeep property id in the manifest's `0x%08X` string form.
+fn upkeep_property_string() -> String {
+    format!("0x{:08X}", property_id("prop.upkeep_cost"))
+}
 
 #[test]
 fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
@@ -23,32 +39,46 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
     let mod_dir = dir.path().join("alias_mod");
     fs::create_dir_all(&mod_dir).unwrap();
 
+    let sanitizer = sanitizer_tgi();
+    let target = sanitizer_tgi_string();
+    let upkeep = upkeep_property_string();
     fs::write(
         mod_dir.join("mod.toml"),
-        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.2.0\"\n\n\
-         [[symbols.resources]]\nname = \"sanitizer\"\nsource = \"SimCity_Game.package\"\n\
-         type = 11645188\ngroup = \"0x61EFC000\"\ninstance = \"0x719436BD\"\n\n\
-         [[symbols.properties]]\nname = \"maintenance_cost\"\nid = \"0x09AE19D7\"\n\
-         type = \"FLOAT\"\nsource = \"EcoGame\"\ndescription = \"Hourly cost\"\nunit = \"simoleons\"\norigin = \"verified\"\n\n\
-         [[patches]]\n[patches.target]\nname = \"sanitizer\"\n\
-         [[patches.properties]]\nname = \"maintenance_cost\"\ntype = \"Float\"\noperation = \"ADD\"\nvalue = 25\n",
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"example.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.2.0\"\n\n\
+             [[symbols.resources]]\nname = \"sanitizer\"\nsource = \"SimCity_Game.package\"\n\
+             type = {}\ngroup = \"0x{:08X}\"\ninstance = \"0x{:08X}\"\n\n\
+             [[symbols.properties]]\nname = \"maintenance_cost\"\nid = \"{upkeep}\"\n\
+             type = \"FLOAT\"\nsource = \"EcoGame\"\ndescription = \"Hourly cost\"\nunit = \"simoleons\"\norigin = \"verified\"\n\n\
+             [[patches]]\n[patches.target]\nname = \"sanitizer\"\n\
+             [[patches.properties]]\nname = \"maintenance_cost\"\ntype = \"Float\"\noperation = \"ADD\"\nvalue = 25\n",
+            sanitizer.type_id,
+            sanitizer.group,
+            sanitizer.instance,
+        ),
     )
     .unwrap();
     let (def, _fp) = load_stable_candidate(&mod_dir).unwrap();
     let patches = def.patches();
     assert_eq!(patches.len(), 1);
-    assert_eq!(patches[0].target, target_tgi(0x7194_36BD));
+    assert_eq!(patches[0].target, sanitizer_tgi());
     assert_eq!(
         patches[0].symbol.as_ref().map(|s| s.name.as_str()),
         Some("sanitizer")
     );
-    assert_eq!(patches[0].properties[0].property_id, 0x09AE_19D7);
+    assert_eq!(
+        patches[0].properties[0].property_id,
+        property_id("prop.upkeep_cost")
+    );
     assert_eq!(patches[0].properties[0].operation, PatchOperation::Add);
-    assert_eq!(patches[0].properties[0].value, 25.0);
+    assert_eq!(
+        patches[0].properties[0].value,
+        PropValue::Scalar(Value::Float(25.0))
+    );
     assert_eq!(
         patches[0].properties[0]
-            .symbol
+            .symbol_origin
             .as_ref()
             .and_then(|s| s.unit.as_deref()),
         Some("simoleons")
@@ -56,11 +86,13 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
 
     fs::write(
         mod_dir.join("mod.toml"),
-        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
-         [[symbols.properties]]\nname = \"cost\"\nid = \"0x09AE19D7\"\nsource = \"EcoGame\"\n\n\
-         [[patches]]\ntarget = \"00B1B104:61EFC000:719436BD\"\n\
-         [[patches.properties]]\nname = \"cost\"\nid = \"0x11111111\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n",
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"example.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
+             [[symbols.properties]]\nname = \"cost\"\nid = \"{upkeep}\"\nsource = \"EcoGame\"\n\n\
+             [[patches]]\ntarget = \"{target}\"\n\
+             [[patches.properties]]\nname = \"cost\"\nid = \"0x11111111\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n"
+        ),
     )
     .unwrap();
     assert!(matches!(
@@ -70,10 +102,12 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
 
     fs::write(
         mod_dir.join("mod.toml"),
-        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
-         [[patches]]\n[patches.target]\nname = \"missing_resource\"\n\
-         [[patches.properties]]\nid = \"0x09AE19D7\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n",
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"example.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
+             [[patches]]\n[patches.target]\nname = \"missing_resource\"\n\
+             [[patches.properties]]\nid = \"{upkeep}\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n"
+        ),
     )
     .unwrap();
     assert!(matches!(
@@ -83,12 +117,14 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
 
     fs::write(
         mod_dir.join("mod.toml"),
-        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
-         [[patches]]\ntarget = \"00B1B104:61EFC000:719436BD\"\n\
-         [[patches.properties]]\nid = \"0x09AE19D7\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n\
-         [[patches]]\ntarget = \"00B1B104:61EFC000:719436BD\"\n\
-         [[patches.properties]]\nid = \"0x09AE19D7\"\ntype = \"float\"\noperation = \"add\"\nvalue = 5.0\n",
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"example.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
+             [[patches]]\ntarget = \"{target}\"\n\
+             [[patches.properties]]\nid = \"{upkeep}\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n\
+             [[patches]]\ntarget = \"{target}\"\n\
+             [[patches.properties]]\nid = \"{upkeep}\"\ntype = \"float\"\noperation = \"add\"\nvalue = 5.0\n"
+        ),
     )
     .unwrap();
     assert!(matches!(
@@ -98,10 +134,12 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
 
     fs::write(
         mod_dir.join("mod.toml"),
-        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
-         [[patches]]\ntarget = \"00B1B104:61EFC000:719436BD\"\n\
-         [[patches.properties]]\nid = \"0x09AE19D7\"\ntype = \"float\"\noperation = \"divide\"\nvalue = 0.0\n",
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"example.alias-mod\"\nname = \"Alias Mod\"\nversion = \"1.0.0\"\n\n\
+             [[patches]]\ntarget = \"{target}\"\n\
+             [[patches.properties]]\nid = \"{upkeep}\"\ntype = \"float\"\noperation = \"divide\"\nvalue = 0.0\n"
+        ),
     )
     .unwrap();
     assert!(matches!(
@@ -111,10 +149,12 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
 
     fs::write(
         mod_dir.join("mod.toml"),
-        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"simoder.base\"\nname = \"Base\"\nversion = \"1.0.0\"\n\n\
-         [[patches]]\ntarget = \"00B1B104:61EFC000:719436BD\"\n\
-         [[patches.properties]]\nid = \"0x09AE19D7\"\ntype = \"float\"\noperation = \"set\"\nvalue = 1.0\n",
+        format!(
+            "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+             [metadata]\nid = \"simoder.base\"\nname = \"Base\"\nversion = \"1.0.0\"\n\n\
+             [[patches]]\ntarget = \"{target}\"\n\
+             [[patches.properties]]\nid = \"{upkeep}\"\ntype = \"float\"\noperation = \"set\"\nvalue = 1.0\n"
+        ),
     )
     .unwrap();
     assert!(matches!(
@@ -125,7 +165,7 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
     fs::write(
         mod_dir.join("mod.toml"),
         "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.empty-mod\"\nname = \"Empty\"\nversion = \"1.0.0\"\n",
+         [metadata]\nid = \"example.empty-mod\"\nname = \"Empty\"\nversion = \"1.0.0\"\n",
     )
     .unwrap();
     assert!(matches!(
@@ -133,7 +173,7 @@ fn manifest_validates_symbol_aliases_hex_forms_and_rejects_invalid_authoring() {
         Err(ModError::ManifestValidation(_))
     ));
 
-    write_authoring_patch_mod(&mod_dir, "dawid.alias-mod", "Alias Mod", 10.0);
+    write_authoring_patch_mod(&mod_dir, "example.alias-mod", "Alias Mod", 10.0);
     fs::write(mod_dir.join("mod.toon"), "id: legacy\n").unwrap();
     assert!(matches!(
         load_mod_definition(&mod_dir),
@@ -172,7 +212,7 @@ fn new_png_glb_material_and_vanilla_reference_validation_enforces_no_vanilla_cop
 
     let valid_toml = format!(
         "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
-         [metadata]\nid = \"dawid.custom-clinic\"\nname = \"Custom Clinic\"\nversion = \"1.0.0\"\n\n\
+         [metadata]\nid = \"example.custom-clinic\"\nname = \"Custom Clinic\"\nversion = \"1.0.0\"\n\n\
          [[assets.references]]\n\
          alias = \"vanilla_night_glow\"\n\
          target = \"2F7D0004:40E00000:AABBCCDD\"\n\
@@ -245,7 +285,10 @@ fn new_png_glb_material_and_vanilla_reference_validation_enforces_no_vanilla_cop
         let bad_png_toml = valid_toml
             .replace("assets/normal.png", "assets/bad.png")
             .replace(&sha_norm, &bad_png_sha)
-            .replace(&format!("size = {}", png_norm.len()), &format!("size = {}", bad_png.len()));
+            .replace(
+                &format!("size = {}", png_norm.len()),
+                &format!("size = {}", bad_png.len()),
+            );
         fs::write(mod_dir.join("mod.toml"), &bad_png_toml).unwrap();
         assert!(matches!(
             load_mod_definition(&mod_dir),
@@ -283,7 +326,10 @@ fn new_png_glb_material_and_vanilla_reference_validation_enforces_no_vanilla_cop
         let toml_text = valid_toml
             .replace("assets/clinic.glb", "assets/bad.glb")
             .replace(&sha_glb, &sha)
-            .replace(&format!("size = {}", glb_mesh.len()), &format!("size = {}", corrupt_glb.len()));
+            .replace(
+                &format!("size = {}", glb_mesh.len()),
+                &format!("size = {}", corrupt_glb.len()),
+            );
         fs::write(mod_dir.join("mod.toml"), &toml_text).unwrap();
         assert!(matches!(
             load_mod_definition(&mod_dir),
@@ -355,7 +401,7 @@ fn schema3_raw_resources_validates_and_stages_in_memory_without_package_files() 
     let valid_raw = format!(
         "schemaVersion = 3\ncontract = \"simoder.raw-resources\"\n\
          requiredCapabilities = [\"resource.register\"]\n\n\
-         [metadata]\nid = \"dawid.raw-mod\"\nname = \"Raw Mod\"\nversion = \"1.0.0\"\n\n\
+         [metadata]\nid = \"example.raw-mod\"\nname = \"Raw Mod\"\nversion = \"1.0.0\"\n\n\
          [[resources]]\n\
          id = \"00b1b104:09878a01:000000001234abcd\"\n\
          operation = \"add\"\n\
@@ -379,18 +425,22 @@ fn schema3_raw_resources_validates_and_stages_in_memory_without_package_files() 
     );
 
     let registry = Arc::new(PatchRegistry::new());
-    let manager = ModManager::new(&mods_dir, dir.path().join("state.toon"), Arc::clone(&registry));
+    let manager = ModManager::new(
+        &mods_dir,
+        dir.path().join("state.toon"),
+        Arc::clone(&registry),
+    );
     manager.initialize().unwrap();
     let snap = manager.snapshot();
     assert_eq!(snap.len(), 1);
-    assert_eq!(snap[0].id, "dawid.raw-mod");
+    assert_eq!(snap[0].id, "example.raw-mod");
     assert_eq!(snap[0].state, ModState::Inactive);
     assert!(snap[0].can_enable);
     assert_eq!(snap[0].new_asset_count, 1);
     assert!(snap[0].diagnostic.is_none());
 
-    manager.set_enabled("dawid.raw-mod", true).unwrap();
-    assert!(registry.is_active("dawid.raw-mod"));
+    manager.set_enabled("example.raw-mod", true).unwrap();
+    assert!(registry.is_active("example.raw-mod"));
     let active_snap = manager.snapshot();
     assert_eq!(active_snap[0].state, ModState::Active);
     assert!(fs::read_dir(&simcity_data_dir).unwrap().next().is_none());
@@ -404,8 +454,8 @@ fn schema3_raw_resources_validates_and_stages_in_memory_without_package_files() 
         payload
     );
 
-    manager.set_enabled("dawid.raw-mod", false).unwrap();
-    assert!(!registry.is_active("dawid.raw-mod"));
+    manager.set_enabled("example.raw-mod", false).unwrap();
+    assert!(!registry.is_active("example.raw-mod"));
     let inactive_snap = manager.snapshot();
     assert_eq!(inactive_snap[0].state, ModState::Inactive);
     assert!(manager.active_raw_resources().is_empty());
@@ -422,7 +472,10 @@ fn schema3_raw_resources_validates_and_stages_in_memory_without_package_files() 
         Err(ModError::ManifestValidation(_))
     ));
 
-    let bad_tgi = valid_raw.replace("00b1b104:09878a01:000000001234abcd", "00b1b104:09878a01:1234");
+    let bad_tgi = valid_raw.replace(
+        "00b1b104:09878a01:000000001234abcd",
+        "00b1b104:09878a01:1234",
+    );
     fs::write(raw_mod_dir.join("mod.toml"), &bad_tgi).unwrap();
     assert!(matches!(
         load_mod_definition(&raw_mod_dir),
@@ -510,18 +563,291 @@ fn converted_legacy_package_mod_loads_and_verifies_all_resources() {
     }
     fs::write(mod_dir.join("mod.toml"), manifest).unwrap();
 
-    let def = load_mod_definition(&mod_dir).expect("Synthetic 6-entry raw mod should parse cleanly");
+    let def =
+        load_mod_definition(&mod_dir).expect("Synthetic 6-entry raw mod should parse cleanly");
     assert_eq!(def.manifest.id, "synthetic.raw-package");
     assert_eq!(def.manifest.name, "Synthetic Raw Package");
     assert_eq!(def.manifest.version, "1.2.3");
-    let raw = def.raw_resources().expect("Should be raw-resources definition");
+    let raw = def
+        .raw_resources()
+        .expect("Should be raw-resources definition");
     assert_eq!(raw.resources.len(), 6);
-    assert_eq!(raw.required_capabilities, vec![RuntimeCapability::ResourceRegister]);
-    assert!(raw.resources.iter().all(|r| r.operation == simoder_mods::RawResourceOperation::Add));
+    assert_eq!(
+        raw.required_capabilities,
+        vec![RuntimeCapability::ResourceRegister]
+    );
+    assert!(
+        raw.resources
+            .iter()
+            .all(|r| r.operation == simoder_mods::RawResourceOperation::Add)
+    );
 
     let registry = Arc::new(PatchRegistry::new());
     let manager = ModManager::new(&mods_dir, dir.path().join("state.toon"), registry);
     manager.initialize().unwrap();
     manager.set_enabled("synthetic.raw-package", true).unwrap();
     assert_eq!(manager.active_raw_resources().len(), 6);
+}
+
+#[test]
+fn authoring_manifest_accepts_scripts_and_dev_ui_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let mod_dir = dir.path().join("dual.mod");
+    fs::create_dir_all(mod_dir.join("scripts")).unwrap();
+    fs::create_dir_all(mod_dir.join("dev_ui")).unwrap();
+    fs::write(mod_dir.join("scripts/init.luau"), "return {}\n").unwrap();
+    fs::write(
+        mod_dir.join("dev_ui/overlay.js"),
+        "(function () { return \"{}\"; })\n",
+    )
+    .unwrap();
+
+    fs::write(
+        mod_dir.join("mod.toml"),
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"synthetic.dual.mod\"\nname = \"Dual Mod\"\nversion = \"1.0.0\"\n\n\
+         [scripts]\nlanguage = \"luau\"\nentry = \"scripts/init.luau\"\n\n\
+         [dev_ui]\nentry = \"dev_ui/overlay.js\"\n",
+    )
+    .unwrap();
+
+    let def = load_mod_definition(&mod_dir).expect("dual-language mod should parse");
+    assert_eq!(def.scripts().unwrap().language, "luau");
+    assert_eq!(def.scripts().unwrap().entry, "scripts/init.luau");
+    let dev_ui = def.dev_ui().expect("dev_ui entry should be present");
+    assert_eq!(dev_ui.entry, "dev_ui/overlay.js");
+    assert!(dev_ui.resolved_path.ends_with("overlay.js"));
+
+    // A dev_ui entry outside dev_ui/ must be rejected, not silently accepted.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"synthetic.dual.mod\"\nname = \"Dual Mod\"\nversion = \"1.0.0\"\n\n\
+         [dev_ui]\nentry = \"scripts/init.luau\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+
+    // A dev_ui-only mod is a valid authoring payload.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"synthetic.dual.mod\"\nname = \"Dual Mod\"\nversion = \"1.0.0\"\n\n\
+         [dev_ui]\nentry = \"dev_ui/overlay.js\"\n",
+    )
+    .unwrap();
+    let def = load_mod_definition(&mod_dir).expect("dev_ui-only mod should parse");
+    assert!(def.scripts().is_none());
+    assert!(def.dev_ui().is_some());
+}
+
+/// The manifest authorizes native DLL execution and PROP mutation, so an unknown key must fail
+/// loudly at every level instead of loading a mod without its integrity pin.
+#[test]
+fn manifest_rejects_unknown_fields_at_every_level_and_keeps_devtools_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mod_dir = dir.path().join("strict_mod");
+    fs::create_dir_all(&mod_dir).unwrap();
+
+    let target = sanitizer_tgi_string();
+    let upkeep = upkeep_property_string();
+    let root = format!(
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\nkind = \"gameplay\"\n\n\
+         [metadata]\nid = \"example.strict-mod\"\nname = \"Strict\"\nversion = \"1.0.0\"\n\n\
+         [[patches]]\ntarget = \"{target}\"\n\
+         [[patches.properties]]\nid = \"{upkeep}\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n"
+    );
+
+    // Control: the documented manifest shape still loads, and `kind` is accepted.
+    fs::write(mod_dir.join("mod.toml"), &root).unwrap();
+    load_mod_definition(&mod_dir).expect("documented manifest shape must keep loading");
+
+    // Unknown key inside `[metadata]`.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        root.replace(
+            "version = \"1.0.0\"\n",
+            "version = \"1.0.0\"\ndescripton = \"typo\"\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(load_mod_definition(&mod_dir), Err(ModError::TomlParse(_))),
+        "a typo in [metadata] must be a parse error"
+    );
+
+    // Unknown key inside `[native]`: the exact failure the audit found, a misspelled integrity pin.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        format!(
+            "{root}\n[native]\nmodule = \"simoder_mcp.dll\"\ncontractVersion = 2\nsha_256 = \"deadbeef\"\n"
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(load_mod_definition(&mod_dir), Err(ModError::TomlParse(_))),
+        "a misspelled sha256 in [native] must be a parse error"
+    );
+
+    // Unknown top-level key.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        root.replace(
+            "kind = \"gameplay\"\n",
+            "kind = \"gameplay\"\nunknownTopLevel = true\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(load_mod_definition(&mod_dir), Err(ModError::TomlParse(_))),
+        "an unknown top-level key must be a parse error"
+    );
+
+    // DevTools-owned keys stay accepted, but their shape is checked.
+    let service_manifest = root.replace(
+        "kind = \"gameplay\"\n",
+        "kind = \"developer-services\"\nserviceApiVersion = 1\n",
+    ) + "\n[[services]]\nid = \"broker\"\nexecutable = \"Broker/Simoder.DevBridge.exe\"\n";
+    fs::write(mod_dir.join("mod.toml"), &service_manifest).unwrap();
+    load_mod_definition(&mod_dir).expect("documented service-mod metadata must stay accepted");
+
+    fs::write(
+        mod_dir.join("mod.toml"),
+        root.replace(
+            "kind = \"gameplay\"\n",
+            "kind = \"developer-services\"\nserviceApiVersion = 1\nservices = \"not-an-array\"\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            load_mod_definition(&mod_dir),
+            Err(ModError::ManifestValidation(_))
+        ),
+        "'services' must be an array of tables"
+    );
+
+    // The ABI key belongs to the native DevTool format only.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        root.replace(
+            "kind = \"gameplay\"\n",
+            "kind = \"gameplay\"\nhostAbiVersion = 2\n",
+        ),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            load_mod_definition(&mod_dir),
+            Err(ModError::ManifestValidation(_))
+        ),
+        "hostAbiVersion must be rejected outside the native DevTool format"
+    );
+}
+
+/// `kind = "raw"` is the "not otherwise typed above" bucket: a payload that is actually one of the
+/// typed containers must not be packed under `RAW_ASSET_TYPE_ID`, where the engine cannot use it.
+#[test]
+fn raw_asset_kind_rejects_recognized_containers_and_accepts_opaque_bytes() {
+    let png = minimal_valid_png(2, 2);
+    assert!(
+        matches!(
+            validate_asset_format(AssetKind::Raw, &png, "texture.raw"),
+            Err(ModError::AssetValidation(_))
+        ),
+        "PNG bytes declared as raw must be rejected"
+    );
+    assert!(
+        matches!(
+            validate_asset_format(AssetKind::Raw, b"DBPF\x00\x00\x00\x00", "package.raw"),
+            Err(ModError::AssetValidation(_))
+        ),
+        "a DBPF container declared as raw must be rejected"
+    );
+
+    // Opaque bytes and text payloads stay valid: the probe reports any leading '<' as XML and cannot
+    // tell markup apart from a plain text asset, so rejecting Xml here would reject real payloads.
+    assert!(validate_asset_format(AssetKind::Raw, &[0xDE, 0xAD, 0xBE, 0xEF], "blob.raw").is_ok());
+    assert!(validate_asset_format(AssetKind::Raw, b"<config/>", "text.raw").is_ok());
+    assert!(
+        matches!(
+            validate_asset_format(AssetKind::Raw, b"", "empty.raw"),
+            Err(ModError::AssetValidation(_))
+        ),
+        "an empty raw payload stays rejected"
+    );
+}
+
+/// `[localization]` declares the fallback dictionary; a declared fallback must be servable by `locs/`.
+#[test]
+fn localization_block_requires_valid_and_reachable_default_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mod_dir = dir.path().join("loc_mod");
+    fs::create_dir_all(mod_dir.join("locs")).unwrap();
+    fs::write(mod_dir.join("locs/en.toon"), "title: Road\n").unwrap();
+
+    let target = sanitizer_tgi_string();
+    let upkeep = upkeep_property_string();
+    let root = format!(
+        "schemaVersion = 2\nformat = \"simoder.authoring\"\n\n\
+         [metadata]\nid = \"example.loc-mod\"\nname = \"Loc\"\nversion = \"1.0.0\"\n\n\
+         [localization]\ndefaultFallback = \"en-US\"\n\n\
+         [[patches]]\ntarget = \"{target}\"\n\
+         [[patches.properties]]\nid = \"{upkeep}\"\ntype = \"float\"\noperation = \"set\"\nvalue = 10.0\n"
+    );
+
+    // `en-US` is served by `locs/en.toon` through the primary-language rule.
+    fs::write(mod_dir.join("mod.toml"), &root).unwrap();
+    let def =
+        load_mod_definition(&mod_dir).expect("primary-language dictionary must satisfy en-US");
+    assert_eq!(
+        def.localization().map(|l| l.default_fallback.as_str()),
+        Some("en-US")
+    );
+    // The cheap runtime reader used on every locale change sees the same declaration.
+    assert_eq!(
+        simoder_mods::read_localization_fallback(&mod_dir).as_deref(),
+        Some("en-US")
+    );
+
+    // Without the block there is no constraint and no localization metadata.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        root.replace("[localization]\ndefaultFallback = \"en-US\"\n\n", ""),
+    )
+    .unwrap();
+    assert!(
+        load_mod_definition(&mod_dir)
+            .unwrap()
+            .localization()
+            .is_none()
+    );
+
+    // A declared fallback with no dictionary is a manifest error, not a silent marker at runtime.
+    fs::write(mod_dir.join("mod.toml"), root.replace("en-US", "de-DE")).unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+
+    // A malformed tag is rejected before the file check.
+    fs::write(mod_dir.join("mod.toml"), root.replace("en-US", "pl_PL")).unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
+
+    // Declaring the block without `defaultFallback` is rejected rather than defaulted silently.
+    fs::write(
+        mod_dir.join("mod.toml"),
+        root.replace("defaultFallback = \"en-US\"\n", ""),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_mod_definition(&mod_dir),
+        Err(ModError::ManifestValidation(_))
+    ));
 }

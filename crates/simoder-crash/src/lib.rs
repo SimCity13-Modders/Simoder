@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 //! Controlled Beta crash diagnostics, build-verified stack symbolication, full-dump consent gating,
 //! and `Simoder-OpenSCP` Backend <-> Frontend (`bridge_observer`) & GlassBox (`engine_telemetry`) observers.
@@ -17,6 +18,4 @@ pub mod types;
 pub use simoder_core::{
     DiagnosticLogPipeline, DrainedLogBatch, LogConsoleFilter, LogLevel, LogRecord, LogSourceType,
 };
-pub use {
-    bridge_observer::*, config::*, engine_telemetry::*, redaction::*, report::*, types::*,
-};
+pub use {bridge_observer::*, config::*, engine_telemetry::*, redaction::*, report::*, types::*};

@@ -19,6 +19,18 @@ use discovery::scan_mods_directory;
 pub type RuntimeRefreshCallback = Box<dyn Fn(&[Tgi]) -> Result<(), String> + Send + Sync>;
 type SharedRefreshCallback = Arc<dyn Fn(&[Tgi]) -> Result<(), String> + Send + Sync>;
 
+/// Severity of a [`ModManager`] state-persistence diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateLogLevel {
+    /// Routine `state.toon` write record.
+    Info,
+    /// Startup regression warning (persisted state contained mods that could not be restored).
+    Warning,
+}
+
+/// Optional callback receiving `state.toon` save records and startup regression warnings.
+pub type StateLogCallback = Box<dyn Fn(StateLogLevel, &str) + Send + Sync>;
+
 #[derive(Debug, Clone)]
 struct PendingCandidate {
     definition: ModDefinition,
@@ -149,6 +161,9 @@ struct InnerState {
     records: BTreeMap<String, ModRecord>,
     failed_discoveries: Vec<ModUiEntry>,
     enabled_order: Vec<String>,
+    /// Ordered enabled-mod intent mirrored to `state.toon`; includes persisted entries that could
+    /// not be restored this session so a transient load failure never silently drops them.
+    persisted_order: Vec<String>,
     active_raw_resources: BTreeMap<String, Vec<ActiveRawResource>>,
 }
 
@@ -159,6 +174,7 @@ pub struct ModManager {
     state_path: PathBuf,
     registry: Arc<PatchRegistry>,
     refresh_callback: Option<SharedRefreshCallback>,
+    state_log: Option<StateLogCallback>,
     known_vanilla_digests: HashSet<String>,
     stopping: AtomicBool,
     state: Mutex<InnerState>,
@@ -176,6 +192,7 @@ impl ModManager {
             state_path: state_path.into(),
             registry,
             refresh_callback: None,
+            state_log: None,
             known_vanilla_digests: HashSet::new(),
             stopping: AtomicBool::new(false),
             state: Mutex::new(InnerState::default()),
@@ -188,11 +205,15 @@ impl ModManager {
         self
     }
 
+    /// Attach a [`StateLogCallback`] receiving one info line per `state.toon` write
+    /// (`state.toon saved by <component> (<N> entries)`) and one warning per startup shrink.
+    pub fn with_state_log(mut self, callback: StateLogCallback) -> Self {
+        self.state_log = Some(callback);
+        self
+    }
+
     /// Register SHA-256 digests of known vanilla files rejected if bundled under `[[assets.new]]`.
-    pub fn with_known_vanilla_digests(
-        mut self,
-        digests: impl IntoIterator<Item = String>,
-    ) -> Self {
+    pub fn with_known_vanilla_digests(mut self, digests: impl IntoIterator<Item = String>) -> Self {
         let raw: HashSet<String> = digests.into_iter().collect();
         self.known_vanilla_digests = assets::normalized_digest_set(&raw);
         self
@@ -226,7 +247,60 @@ impl ModManager {
         Ok(inner)
     }
 
+    fn emit_state_log(&self, level: StateLogLevel, message: &str) {
+        if let Some(callback) = &self.state_log {
+            callback(level, message);
+        }
+    }
+
+    fn log_state_saved(&self, component: &str, entries: usize) {
+        self.emit_state_log(
+            StateLogLevel::Info,
+            &format!("state.toon saved by {component} ({entries} entries)"),
+        );
+    }
+
+    /// Merge `candidate_enabled` with the on-disk document and in-memory intent (minus `removed`),
+    /// atomically persist it, and return the list that was on disk before this write.
+    ///
+    /// On a load or write error neither `inner.persisted_order` nor the on-disk file is changed.
+    fn persist_merged_state(
+        &self,
+        inner: &mut InnerState,
+        component: &str,
+        candidate_enabled: &[String],
+        removed: &[String],
+    ) -> Result<Vec<String>, ModError> {
+        let previous_disk = state_store::load_enabled_state(&self.state_path)?;
+        let merged = state_store::merge_enabled_order(
+            &previous_disk,
+            candidate_enabled,
+            &inner.persisted_order,
+            removed,
+        );
+        state_store::save_enabled_state(&self.state_path, &merged)?;
+        inner.persisted_order = merged;
+        self.log_state_saved(component, inner.persisted_order.len());
+        Ok(previous_disk)
+    }
+
+    /// Restore an exact pre-write list (used when registry publication fails after persistence).
+    fn restore_persisted_state(
+        &self,
+        inner: &mut InnerState,
+        component: &str,
+        entries: &[String],
+    ) -> Result<(), ModError> {
+        state_store::save_enabled_state(&self.state_path, entries)?;
+        inner.persisted_order = entries.to_vec();
+        self.log_state_saved(component, entries.len());
+        Ok(())
+    }
+
     /// Scan `mods_directory`, restore previously enabled mods from `state.toon`, and commit initial state.
+    ///
+    /// Persisted IDs that are unavailable or fail to activate remain in `state.toon` (intent is never
+    /// shrunk to the restored subset) and are reported once as a startup regression warning.
     pub fn initialize(&self) -> Result<(), ModError> {
         let mut inner = self.lock_state();
         if self.is_stopping() {
@@ -248,25 +322,29 @@ impl ModManager {
         };
 
         inner.enabled_order.clear();
+        inner.persisted_order.clear();
         if let Err(err) = self.refresh_locked(&mut inner) {
             errors.push(err.to_string());
         }
+        if let Some(requested_ids) = &requested {
+            inner.persisted_order = requested_ids.clone();
+        }
 
         let mut pending_notifications = Vec::new();
-        if let Some(requested_ids) = requested {
+        if let Some(requested_ids) = &requested {
             for id in requested_ids {
                 let inactive = inner
                     .records
-                    .get(&id)
+                    .get(id)
                     .is_some_and(|rec| rec.lifecycle.state() == ModState::Inactive);
                 if !inactive {
                     errors.push(format!("Persisted mod '{id}' is unavailable"));
                     continue;
                 }
-                match self.enable_locked(&mut inner, &id, false) {
-                    Ok(affected) => pending_notifications.push((id, affected)),
+                match self.enable_locked(&mut inner, id, false) {
+                    Ok(affected) => pending_notifications.push((id.clone(), affected)),
                     Err(err) => {
-                        if let Some(rec) = inner.records.get_mut(&id) {
+                        if let Some(rec) = inner.records.get_mut(id) {
                             rec.lifecycle = ModLifecycle::Failed {
                                 diagnostic: err.to_string(),
                             };
@@ -277,8 +355,32 @@ impl ModManager {
             }
         }
 
-        if let Err(err) = state_store::save_enabled_state(&self.state_path, &inner.enabled_order) {
-            errors.push(err.to_string());
+        if let Some(requested_ids) = &requested {
+            if requested_ids.len() > inner.enabled_order.len() {
+                let not_restored: Vec<&str> = requested_ids
+                    .iter()
+                    .filter(|id| !inner.enabled_order.contains(id))
+                    .map(String::as_str)
+                    .collect();
+                self.emit_state_log(
+                    StateLogLevel::Warning,
+                    &format!(
+                        "state.toon regression at startup: previous state had {} enabled mod(s), current session restored {}; entries not restored: {}",
+                        requested_ids.len(),
+                        inner.enabled_order.len(),
+                        not_restored.join(", ")
+                    ),
+                );
+            }
+            let candidate_order = inner.enabled_order.clone();
+            if let Err(err) = self.persist_merged_state(
+                &mut inner,
+                "ModManager::initialize",
+                &candidate_order,
+                &[],
+            ) {
+                errors.push(err.to_string());
+            }
         }
         inner.initialized = true;
         drop(inner);
@@ -354,7 +456,8 @@ impl ModManager {
                 Ok(affected) => affected,
                 Err(err) => {
                     if let Some(rec) = inner.records.get_mut(id) {
-                        rec.lifecycle.set_diagnostic(format!("Reload rejected: {err}"));
+                        rec.lifecycle
+                            .set_diagnostic(format!("Reload rejected: {err}"));
                     }
                     return Err(err);
                 }
@@ -397,8 +500,7 @@ impl ModManager {
                 } else {
                     Vec::new()
                 },
-                pending_patches: pending
-                    .map_or_else(Vec::new, |p| p.definition.patches().to_vec()),
+                pending_patches: pending.map_or_else(Vec::new, |p| p.definition.patches().to_vec()),
                 new_asset_count: record.definition.raw_resources().map_or_else(
                     || record.definition.new_assets().len(),
                     |r| r.resources.len(),
@@ -413,6 +515,53 @@ impl ModManager {
     /// Return active mod IDs in deterministic activation order.
     pub fn enabled_order(&self) -> Vec<String> {
         self.lock_state().enabled_order.clone()
+    }
+
+    /// Collect `(mod_id, directory)` for every enabled mod in activation order.
+    ///
+    /// Unlike [`Self::effective_script_mods`], this is not limited to packaged script mods: a startup
+    /// reader that owns a mod-root document (the region declaration loader) must see every enabled
+    /// mod directory, including one whose document stands on its own.
+    pub fn enabled_mod_directories(&self) -> Vec<(String, PathBuf)> {
+        let inner = self.lock_state();
+        inner
+            .enabled_order
+            .iter()
+            .filter_map(|id| {
+                inner
+                    .records
+                    .get(id)
+                    .map(|record| (id.clone(), record.definition.directory.clone()))
+            })
+            .collect()
+    }
+
+    /// Collect `(mod_id, directory)` for every discovered mod record, enabled or not, in stable
+    /// id order.
+    ///
+    /// Callers that must evaluate per-region enablement (`effective_mod_enabled`) use this list
+    /// instead of [`Self::enabled_mod_directories`], so a mod enabled only by a region override or
+    /// disabled for the active region is still considered.
+    pub fn mod_directories(&self) -> Vec<(String, PathBuf)> {
+        let inner = self.lock_state();
+        inner
+            .records
+            .iter()
+            .map(|(id, record)| (id.clone(), record.definition.directory.clone()))
+            .collect()
+    }
+
+    /// Whether the current definition of `mod_id` declares `capability`.
+    ///
+    /// This evaluates the in-memory admitted definition for the mod (including a disabled record
+    /// that is still present), so callers can enforce capability consent on API calls without
+    /// re-reading `mod.toml` from disk. It does not by itself check enablement or region overrides.
+    pub fn mod_has_capability(&self, mod_id: &str, capability: RuntimeCapability) -> bool {
+        let inner = self.lock_state();
+        inner
+            .records
+            .get(mod_id)
+            .is_some_and(|record| record.definition.has_capability(capability))
     }
 
     /// Return property-level override conflicts currently active in [`PatchRegistry`].
@@ -456,10 +605,7 @@ impl ModManager {
         None
     }
 
-    fn effective_ids(
-        inner: &InnerState,
-        region_overrides: &BTreeMap<String, bool>,
-    ) -> Vec<String> {
+    fn effective_ids(inner: &InnerState, region_overrides: &BTreeMap<String, bool>) -> Vec<String> {
         let mut effective_ids: Vec<String> = inner
             .enabled_order
             .iter()
@@ -498,8 +644,10 @@ impl ModManager {
             if let Some(entries) = inner.active_raw_resources.get(owner) {
                 out.extend(entries.iter().cloned());
             } else if let Some(record) = inner.records.get(owner)
-                && let Ok(entries) =
-                    Self::load_raw_resources_into_memory(&record.definition, &self.known_vanilla_digests)
+                && let Ok(entries) = Self::load_raw_resources_into_memory(
+                    &record.definition,
+                    &self.known_vanilla_digests,
+                )
             {
                 out.extend(entries);
             }
@@ -534,13 +682,24 @@ impl ModManager {
         region_overrides: &BTreeMap<String, bool>,
     ) -> Vec<(String, PathBuf, ScriptModConfig, ModFingerprint)> {
         let inner = self.lock_state();
-        Self::effective_ids(&inner, region_overrides).into_iter().filter_map(|id| {
-            let record = inner.records.get(&id)?;
-            let ModPayload::Authoring(data) = &record.definition.payload else { return None };
-            let script = data.scripts.as_ref()?;
-            (id != crate::RESERVED_BASE_MOD_ID && data.native.is_none())
-                .then(|| (id, record.definition.directory.clone(), script.clone(), record.fingerprint))
-        }).collect()
+        Self::effective_ids(&inner, region_overrides)
+            .into_iter()
+            .filter_map(|id| {
+                let record = inner.records.get(&id)?;
+                let ModPayload::Authoring(data) = &record.definition.payload else {
+                    return None;
+                };
+                let script = data.scripts.as_ref()?;
+                (id != crate::RESERVED_BASE_MOD_ID && data.native.is_none()).then(|| {
+                    (
+                        id,
+                        record.definition.directory.clone(),
+                        script.clone(),
+                        record.fingerprint,
+                    )
+                })
+            })
+            .collect()
     }
 
     fn refresh_locked(&self, inner: &mut InnerState) -> Result<(), ModError> {
@@ -551,6 +710,7 @@ impl ModManager {
 
         let mut retained_failed_dirs = HashSet::new();
         let mut persistence_changed = false;
+        let mut removed_missing = Vec::new();
         let mut refresh_errors = Vec::new();
         let mut pending_notifications = Vec::new();
 
@@ -589,7 +749,10 @@ impl ModManager {
                 continue;
             }
 
-            let Some(record_dir) = inner.records.get(&id).map(|rec| rec.definition.directory.clone())
+            let Some(record_dir) = inner
+                .records
+                .get(&id)
+                .map(|rec| rec.definition.directory.clone())
             else {
                 continue;
             };
@@ -617,6 +780,7 @@ impl ModManager {
             match self.disable_locked(inner, &id, false, false) {
                 Ok(affected) => {
                     persistence_changed = true;
+                    removed_missing.push(id.clone());
                     if let Some(record) = inner.records.get_mut(&id) {
                         record.lifecycle = ModLifecycle::Missing {
                             diagnostic: "Active mod directory is missing or no longer valid".into(),
@@ -647,10 +811,16 @@ impl ModManager {
             );
         }
 
-        if persistence_changed
-            && let Err(err) = state_store::save_enabled_state(&self.state_path, &inner.enabled_order)
-        {
-            refresh_errors.push(err.to_string());
+        if persistence_changed {
+            let candidate_order = inner.enabled_order.clone();
+            if let Err(err) = self.persist_merged_state(
+                inner,
+                "ModManager::refresh",
+                &candidate_order,
+                &removed_missing,
+            ) {
+                refresh_errors.push(err.to_string());
+            }
         }
 
         let mut sorted_failed_paths: Vec<PathBuf> = scan
@@ -760,24 +930,30 @@ impl ModManager {
             Vec::new()
         };
 
-        let previous_order = inner.enabled_order.clone();
-        let mut candidate_order = previous_order.clone();
+        let mut candidate_order = inner.enabled_order.clone();
         candidate_order.push(id.to_string());
 
-        if persist && let Err(err) = state_store::save_enabled_state(&self.state_path, &candidate_order) {
-            if let Some(rec) = inner.records.get_mut(id) {
-                rec.lifecycle = ModLifecycle::Inactive;
+        let prior_disk = if persist {
+            match self.persist_merged_state(inner, "ModManager::enable", &candidate_order, &[]) {
+                Ok(prior) => Some(prior),
+                Err(err) => {
+                    if let Some(rec) = inner.records.get_mut(id) {
+                        rec.lifecycle = ModLifecycle::Inactive;
+                    }
+                    return Err(err);
+                }
             }
-            return Err(err);
-        }
+        } else {
+            None
+        };
 
         let affected = match self.registry.activate(id, &patches) {
             Ok(affected) => affected,
             Err(err) => {
                 let mut msg = err.to_string();
-                if persist
+                if let Some(prior) = prior_disk
                     && let Err(rb_err) =
-                        state_store::save_enabled_state(&self.state_path, &previous_order)
+                        self.restore_persisted_state(inner, "ModManager::enable-rollback", &prior)
                 {
                     msg = format!("{msg}; persistence rollback failed: {rb_err}");
                 }
@@ -791,7 +967,9 @@ impl ModManager {
         };
 
         if !raw_entries.is_empty() {
-            inner.active_raw_resources.insert(id.to_string(), raw_entries);
+            inner
+                .active_raw_resources
+                .insert(id.to_string(), raw_entries);
         }
         inner.enabled_order = candidate_order;
         if let Some(record) = inner.records.get_mut(id) {
@@ -817,25 +995,37 @@ impl ModManager {
         }
 
         let previous_lifecycle = std::mem::replace(&mut record.lifecycle, ModLifecycle::Unloading);
-        let previous_order = inner.enabled_order.clone();
-        let mut candidate_order = previous_order.clone();
+        let mut candidate_order = inner.enabled_order.clone();
         candidate_order.retain(|entry| entry != id);
 
-        if persist && let Err(err) = state_store::save_enabled_state(&self.state_path, &candidate_order) {
-            if let Some(rec) = inner.records.get_mut(id) {
-                rec.lifecycle = previous_lifecycle;
-                rec.lifecycle.set_diagnostic(err.to_string());
+        let prior_disk = if persist {
+            let removed = [id.to_string()];
+            match self.persist_merged_state(
+                inner,
+                "ModManager::disable",
+                &candidate_order,
+                &removed,
+            ) {
+                Ok(prior) => Some(prior),
+                Err(err) => {
+                    if let Some(rec) = inner.records.get_mut(id) {
+                        rec.lifecycle = previous_lifecycle;
+                        rec.lifecycle.set_diagnostic(err.to_string());
+                    }
+                    return Err(err);
+                }
             }
-            return Err(err);
-        }
+        } else {
+            None
+        };
 
         let affected = match self.registry.deactivate(id) {
             Ok(affected) => affected,
             Err(err) => {
                 let mut msg = err.to_string();
-                if persist
+                if let Some(prior) = prior_disk
                     && let Err(rb_err) =
-                        state_store::save_enabled_state(&self.state_path, &previous_order)
+                        self.restore_persisted_state(inner, "ModManager::disable-rollback", &prior)
                 {
                     msg = format!("{msg}; persistence rollback failed: {rb_err}");
                 }

@@ -44,9 +44,7 @@ impl KeyChord {
                 "shift" => shift = true,
                 _ => {
                     if key.is_some() {
-                        return Err(format!(
-                            "Key chord '{raw}' contains multiple primary keys"
-                        ));
+                        return Err(format!("Key chord '{raw}' contains multiple primary keys"));
                     }
                     key = Some(normalize_key_token(part)?);
                 }

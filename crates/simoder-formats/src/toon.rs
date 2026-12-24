@@ -47,17 +47,26 @@ pub fn parse_toon_typed<T: DeserializeOwned>(text: &str) -> Result<T, FormatErro
 
 /// Load a `.toon` file from disk within [`TOON_MAX_FILE_BYTES`] and parse it into a [`ToonValue`].
 pub fn load_toon_file(path: &Path) -> Result<ToonValue, FormatError> {
-    let content = read_bounded_toon_file(path)?;
+    let content = read_bounded_toon_text(path)?;
     parse_toon(&content)
 }
 
 /// Load a `.toon` file from disk within [`TOON_MAX_FILE_BYTES`] and deserialize it into `T`.
 pub fn load_toon_file_typed<T: DeserializeOwned>(path: &Path) -> Result<T, FormatError> {
-    let content = read_bounded_toon_file(path)?;
+    let content = read_bounded_toon_text(path)?;
     parse_toon_typed(&content)
 }
 
-fn read_bounded_toon_file(path: &Path) -> Result<String, FormatError> {
+/// Read a `.toon` file from disk as UTF-8 text within [`TOON_MAX_FILE_BYTES`].
+///
+/// This is the byte-side half of [`parse_toon_typed`], shared by every TOON decoder and by callers
+/// that own a non-TOON body inside a `.toon` document (for example the region slot sidecar).
+///
+/// # Errors
+///
+/// Returns [`FormatError`] when the file cannot be read, exceeds [`TOON_MAX_FILE_BYTES`], or is not
+/// valid UTF-8.
+pub fn read_bounded_toon_text(path: &Path) -> Result<String, FormatError> {
     let file = File::open(path)?;
     if file.metadata()?.len() > TOON_MAX_FILE_BYTES as u64 {
         return Err(FormatError::ConfigValidation(format!(

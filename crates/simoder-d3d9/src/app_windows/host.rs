@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -19,24 +19,47 @@ use tao::window::{Window, WindowBuilder, WindowId};
 use wry::{WebContext, WebView, WebViewBuilder, http};
 
 use super::game_assets::{
-    GameUiAssetProvider, configure_shared_game_data_dir, set_shared_game_assets,
-    shared_game_assets,
+    GameUiAssetProvider, configure_shared_game_data_dir, set_shared_game_assets, shared_game_assets,
 };
 use super::shell::render_app_window_html;
 use super::{AppWindowEvent, AppWindowSpec};
+#[cfg(feature = "dev-ui-overlays")]
 use crate::dev_ui_mods::build_dev_ui_packet;
 use crate::proxy_ffi::global_simoder_runtime;
-use crate::ui_patch_host::{applicator_body, prepare_native_ui};
+use crate::ui_patch_host::{
+    GameAssetsRequest, applicator_body, build_game_css_raw, prepare_native_ui,
+};
 use crate::win32_loader::emit_log;
+#[cfg(feature = "dev-ui-overlays")]
+use crate::win32_window_dispatch::eval_dev_ui_on_game_thread;
 use crate::win32_window_dispatch::wake_ui_dispatch;
 
+/// Maximum accepted game-RPC request identifier length.
+const MAX_GAME_RPC_REQUEST_ID: usize = 64;
+/// Maximum accepted game-RPC operation name length.
+const MAX_GAME_RPC_OP: usize = 128;
+/// Maximum accepted serialized game-RPC argument payload.
+const MAX_GAME_RPC_ARGS_BYTES: usize = 256 * 1024;
+/// Maximum concurrent game-RPC evaluations requested by one profile.
+const MAX_GAME_RPC_INFLIGHT: usize = 8;
+/// Evaluations currently waiting on the game UI thread.
+static GAME_RPC_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Debug)]
+#[allow(dead_code)]
 enum WinCmd {
     SyncAll,
     DevUiCommand {
         window_id: String,
         mod_id: String,
         command: String,
+    },
+    /// Result of one window-to-game `dev_ui` operation, delivered back to the WebView.
+    GameRpcReply {
+        window_id: String,
+        request_id: String,
+        result: Result<String, String>,
+        inspector_binding: Option<(WindowId, u64)>,
     },
     FrameReady {
         window_id: WindowId,
@@ -112,6 +135,16 @@ fn shared_state() -> &'static Mutex<SharedWindowState> {
     SHARED_STATE.get_or_init(|| Mutex::new(SharedWindowState::default()))
 }
 
+/// Check the live AppWindow generation backing a privileged Inspector session.
+#[cfg(target_arch = "x86")]
+pub(crate) fn owns_inspector_window(owner: &crate::win32_eawebkit_inspector::Owner) -> bool {
+    shared_state()
+        .lock()
+        .windows
+        .get(&owner.window)
+        .is_some_and(|spec| owner.matches_window(spec))
+}
+
 fn proxy_slot() -> &'static Mutex<Option<EventLoopProxy<WinCmd>>> {
     PROXY_SLOT.get_or_init(|| Mutex::new(None))
 }
@@ -135,10 +168,13 @@ fn asset_provider() -> Arc<GameUiAssetProvider> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct IpcEnvelope {
     window_id: String,
     #[serde(default)]
     events: Vec<UiPatchEvent>,
+    #[serde(default)]
+    game_rpc: Option<GameRpcCall>,
     #[serde(default)]
     clipboard_text: Option<String>,
     #[serde(default)]
@@ -159,21 +195,80 @@ struct IpcEnvelope {
     renderer: u64,
 }
 
-fn build_dev_ui_bootstrap_js() -> String {
+/// One window-to-game request executed against the owning mod's trusted `dev_ui` overlay.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct GameRpcCall {
+    request_id: String,
+    op: String,
+    #[serde(default)]
+    args: serde_json::Value,
+}
+
+impl GameRpcCall {
+    /// Validate the bounded request envelope before it reaches the game UI thread.
+    ///
+    /// @return `Ok` for an admissible request; otherwise a stable diagnostic.
+    fn validate(&self) -> Result<(), String> {
+        if self.request_id.is_empty()
+            || self.request_id.len() > MAX_GAME_RPC_REQUEST_ID
+            || !self
+                .request_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err("invalid game RPC request id".to_string());
+        }
+        if self.op.is_empty()
+            || self.op.len() > MAX_GAME_RPC_OP
+            || !self.op.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return Err("invalid game RPC operation".to_string());
+        }
+        let args_len = serde_json::to_vec(&self.args).map_or(usize::MAX, |bytes| bytes.len());
+        if args_len > MAX_GAME_RPC_ARGS_BYTES {
+            return Err("game RPC arguments exceed the 256 KiB limit".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// Deliver a failed game-RPC reply to the requesting WebView.
+fn send_game_rpc_error(
+    proxy: &EventLoopProxy<WinCmd>,
+    window_id: &str,
+    request_id: &str,
+    message: impl Into<String>,
+) {
+    let _ = proxy.send_event(WinCmd::GameRpcReply {
+        window_id: window_id.to_string(),
+        request_id: request_id.to_string(),
+        result: Err(message.into()),
+        inspector_binding: None,
+    });
+}
+
+/// Build the initial and reload scripts with the authority captured by this WebView.
+#[cfg(feature = "dev-ui-overlays")]
+fn build_dev_ui_bootstrap_js(pin: Option<(&str, &str)>) -> String {
     let bundles = crate::win32_dev_ui::active_dev_ui_bundles();
     let mut out =
         String::from("window.__simoderDevUiRunners = window.__simoderDevUiRunners || {};\n");
     for (mod_id, script, keybinds) in bundles {
-        let mod_id_json =
-            serde_json::to_string(&mod_id).unwrap_or_else(|_| "\"mod\"".to_string());
+        if !super::accepts_overlay(pin, &mod_id, &script) {
+            continue;
+        }
+        let mod_id_json = serde_json::to_string(&mod_id).unwrap_or_else(|_| "\"mod\"".to_string());
         let Ok(init_pkt) = crate::dev_ui_mods::build_dev_ui_packet(
             "init",
             &serde_json::json!({ "modId": mod_id, "keybinds": keybinds }),
         ) else {
             continue;
         };
-        let init_json =
-            serde_json::to_string(&init_pkt).unwrap_or_else(|_| "\"{}\"".to_string());
+        let init_json = serde_json::to_string(&init_pkt).unwrap_or_else(|_| "\"{}\"".to_string());
         let expr = script.trim().trim_end_matches(';');
         out.push_str(&format!(
             "try {{\n  var __fn = {expr};\n  if (typeof __fn === 'function') {{\n    window.__simoderDevUiRunners[{mod_id_json}] = __fn;\n    __fn({init_json});\n  }}\n}} catch (_e) {{}}\n"
@@ -183,6 +278,12 @@ fn build_dev_ui_bootstrap_js() -> String {
         "window.__simoderPollDevUiClipboard = function () {\n  var runners = window.__simoderDevUiRunners;\n  if (!runners) return null;\n  for (var id in runners) {\n    if (!Object.prototype.hasOwnProperty.call(runners, id)) continue;\n    try {\n      var raw = runners[id]('{\"op\":\"poll_clipboard\",\"args\":{}}');\n      var parsed = JSON.parse(raw || '{}');\n      var clip = parsed && parsed.result && parsed.result.clipboardText;\n      if (clip) return String(clip);\n    } catch (_e) {}\n  }\n  return null;\n};\n",
     );
     out
+}
+
+/// Empty Dev UI bootstrap when the release-off developer overlay pipeline is not compiled.
+#[cfg(not(feature = "dev-ui-overlays"))]
+fn build_dev_ui_bootstrap_js(_pin: Option<(&str, &str)>) -> String {
+    String::from("window.__simoderDevUiRunners = window.__simoderDevUiRunners || {};\n")
 }
 
 fn build_window_packet(spec: &AppWindowSpec, state: &SharedWindowState) -> String {
@@ -198,16 +299,15 @@ fn build_window_packet(spec: &AppWindowSpec, state: &SharedWindowState) -> Strin
         node: spec.node.clone(),
     };
     let patches = [patch];
-    let game_layouts = prepare_native_ui(&patches, &state.applicator_script, |r| {
+    let game_layouts_raw = prepare_native_ui(&patches, &state.applicator_script, false, |r| {
         global_simoder_runtime().resolve_game_layout(r)
     });
     serde_json::to_string(&serde_json::json!({
         "op": "sync",
         "revision": spec.revision,
         "reloadGen": state.applicator_revision,
-        "skipIntro": false,
         "patches": patches,
-        "gameLayouts": game_layouts,
+        "gameLayoutsRaw": game_layouts_raw,
         "windowCloseAction": spec.frame.as_ref().map(|frame| &frame.close_action),
         "windowDragTarget": spec.frame.as_ref().and_then(|frame| frame.drag_target.as_deref()),
     }))
@@ -223,7 +323,66 @@ fn http_reply(status: http::StatusCode, mime: &str, body: Vec<u8>) -> http::Resp
         .unwrap_or_else(|_| http::Response::new(Vec::new()))
 }
 
-fn handle_protocol(uri_path: &str) -> http::Response<Vec<u8>> {
+/// Parse the AppWindow raw-asset query string into a Base asset request.
+fn parse_raw_asset_request(query: &str) -> GameAssetsRequest {
+    let mut request = GameAssetsRequest {
+        mode: "rewrite".to_string(),
+        ..GameAssetsRequest::default()
+    };
+    for pair in query.split('&').filter(|part| !part.is_empty()) {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        match key {
+            "mode" => {
+                request.mode = if value == "inline" {
+                    "inline".to_string()
+                } else {
+                    "rewrite".to_string()
+                };
+            }
+            "fonts" => request.fonts = value == "1" || value == "true",
+            "stylesheets" => {
+                request.stylesheets = value
+                    .split(',')
+                    .filter_map(|hex| u32::from_str_radix(hex.trim(), 16).ok())
+                    .collect();
+            }
+            "assets" => {
+                request.assets = value
+                    .split(',')
+                    .map(url_decode_simple)
+                    .filter(|path| !path.is_empty())
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    request
+}
+
+/// Serve the window shell. The URL cannot select the owner of the Dev UI bootstrap.
+fn handle_protocol(uri_path: &str, inspection_owner: Option<&str>) -> http::Response<Vec<u8>> {
+    let (route, query) = uri_path.split_once('?').unwrap_or((uri_path, ""));
+    if route == "/game/raw/assets.json" {
+        let request = parse_raw_asset_request(query);
+        let Some(payload) = build_game_css_raw(&request) else {
+            return http_reply(
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "application/json",
+                b"{}".to_vec(),
+            );
+        };
+        return match serde_json::to_vec(&payload) {
+            Ok(bytes) => http_reply(http::StatusCode::OK, "application/json", bytes),
+            Err(_) => http_reply(
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                "application/json",
+                b"{}".to_vec(),
+            ),
+        };
+    }
+    let uri_path = route;
     if let Some(win_id) = uri_path.strip_prefix("/window/") {
         let decoded = url_decode_simple(win_id);
         let (title, initial_pkt) = {
@@ -267,7 +426,16 @@ fn handle_protocol(uri_path: &str) -> http::Response<Vec<u8>> {
         );
     }
     if uri_path == "/dev_ui/bootstrap.js" {
-        let js = build_dev_ui_bootstrap_js();
+        let js = match inspection_owner {
+            None => build_dev_ui_bootstrap_js(None),
+            #[cfg(target_arch = "x86")]
+            Some(owner) => match crate::win32_dev_ui::inspector_bundle_source(owner) {
+                Ok((_, script, _)) => build_dev_ui_bootstrap_js(Some((owner, &script))),
+                Err(_) => return http_reply(http::StatusCode::FORBIDDEN, "text/plain", Vec::new()),
+            },
+            #[cfg(not(target_arch = "x86"))]
+            Some(_) => return http_reply(http::StatusCode::FORBIDDEN, "text/plain", Vec::new()),
+        };
         return http_reply(
             http::StatusCode::OK,
             "application/javascript; charset=utf-8",
@@ -289,14 +457,6 @@ fn handle_protocol(uri_path: &str) -> http::Response<Vec<u8>> {
             http::StatusCode::NOT_FOUND,
             "application/json",
             b"{}".to_vec(),
-        );
-    }
-    if uri_path == "/game/css/bundle.css" {
-        let css = asset_provider().stylesheet_bundle().to_string();
-        return http_reply(
-            http::StatusCode::OK,
-            "text/css; charset=utf-8",
-            css.into_bytes(),
         );
     }
     if uri_path == "/game/js/scrui.js" {
@@ -329,6 +489,7 @@ fn handle_protocol(uri_path: &str) -> http::Response<Vec<u8>> {
     }
     if uri_path.starts_with("/Layouts/") || uri_path.starts_with("/layouts/") {
         let rel = uri_path.trim_start_matches('/');
+        // Raw declarative layout root; recursive composition is Base-owned.
         if let Ok(json_val) = asset_provider().load_layout(rel)
             && let Ok(bytes) = serde_json::to_vec(&json_val)
         {
@@ -406,7 +567,9 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
             let _ = tx.send(proxy.clone());
 
             let mut web_ctx = WebContext::new(Some(cache_dir));
-            let mut active: HashMap<String, (Window, WebView, (u64, u64), bool)> = HashMap::new();
+            #[allow(clippy::type_complexity)]
+            let mut active: HashMap<String, (Window, WebView, (String, u64, u64, bool), bool)> =
+                HashMap::new();
             let mut loaded_applicator_revision = 0;
             let mut id_map: HashMap<WindowId, String> = HashMap::new();
             struct ActiveWindowDrag {
@@ -452,6 +615,8 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                             active_drag = None;
                         }
                         if let Some(win_key) = id_map.remove(&window_id) {
+                            #[cfg(target_arch = "x86")]
+                            crate::win32_eawebkit_inspector::close_window(&win_key);
                             active.remove(&win_key);
                             global_simoder_runtime().push_app_window_events([AppWindowEvent {
                                 owner_generation: None,
@@ -524,6 +689,7 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                         id_map.clear();
                         *control_flow = ControlFlow::Exit;
                     }
+                    #[cfg(feature = "dev-ui-overlays")]
                     Event::UserEvent(WinCmd::DevUiCommand { window_id, mod_id, command }) => {
                         if let Some((_, wv, _, _)) = active.get(&window_id)
                             && crate::win32_dev_ui::dev_ui_window_command_status(&mod_id, &command) == "approved"
@@ -535,6 +701,28 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                         {
                             let _ = wv.evaluate_script(&format!(
                                 "window.__simoderInvokeDevUi && window.__simoderInvokeDevUi({mod_id_js}, {packet_js});"
+                            ));
+                        }
+                    }
+                    #[cfg(not(feature = "dev-ui-overlays"))]
+                    Event::UserEvent(WinCmd::DevUiCommand { .. }) => {}
+                    Event::UserEvent(WinCmd::GameRpcReply { window_id, request_id, result, inspector_binding }) => {
+                        if let Some((win, wv, _, _)) = active.get(&window_id)
+                            && inspector_binding.is_none_or(|(id, generation)| {
+                                win.id() == id && shared_state().lock().windows.get(&window_id)
+                                    .is_some_and(|spec| spec.inspection && spec.owner_generation == generation)
+                            })
+                            && let (Ok(id_js), Ok(payload_js)) = (
+                                serde_json::to_string(&request_id),
+                                serde_json::to_string(match &result {
+                                    Ok(text) => text.as_str(),
+                                    Err(err) => err.as_str(),
+                                }),
+                            )
+                        {
+                            let ok = result.is_ok();
+                            let _ = wv.evaluate_script(&format!(
+                                "if (window.__simoderGameRpcResolve) window.__simoderGameRpcResolve({id_js}, {ok}, {payload_js});"
                             ));
                         }
                     }
@@ -564,15 +752,25 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                             .cloned()
                             .collect();
                         for k in stale_keys {
+                            #[cfg(target_arch = "x86")]
+                            crate::win32_eawebkit_inspector::close_window(&k);
                             if let Some((win, _wv, _, _)) = active.remove(&k) {
                                 id_map.remove(&win.id());
                             }
                         }
 
                         for (win_key, spec) in desired {
+                            let version = (spec.owner_mod_id.clone(), spec.owner_generation, spec.revision, spec.inspection);
+                            #[cfg(target_arch = "x86")]
+                            if active.get(&win_key).is_some_and(|(_, _, revision, _)| {
+                                revision.0 != version.0 || revision.1 != version.1 || revision.3 != version.3
+                            }) && let Some((win, _webview, _, _)) = active.remove(&win_key) {
+                                id_map.remove(&win.id());
+                                crate::win32_eawebkit_inspector::close_window(&win_key);
+                            }
                             if let Some((win, wv, prev_rev, _)) = active.get_mut(&win_key) {
-                                if *prev_rev != (spec.owner_generation, spec.revision) || reload_applicator {
-                                    *prev_rev = (spec.owner_generation, spec.revision);
+                                if *prev_rev != version || reload_applicator {
+                                    *prev_rev = version;
                                     win.set_title(&spec.title);
                                     if (reload_applicator || spec.frame.is_none()) && !win.is_decorated() {
                                         win.set_decorations(true);
@@ -616,19 +814,113 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                             let ipc_window_id = win.id();
                             let ipc_window_key = win_key.clone();
                             let ipc_proxy = proxy.clone();
-                            let wv_res = WebViewBuilder::new_with_web_context(&mut web_ctx)
+                            let inspection_owner = spec.inspection.then(|| spec.owner_mod_id.clone());
+                            let builder = WebViewBuilder::new_with_web_context(&mut web_ctx)
                                 .with_devtools(true)
-                                .with_custom_protocol("simoder".into(), |_id, req| {
+                                .with_custom_protocol("simoder".into(), move |_id, req| {
                                     let path = req.uri().path().to_string();
-                                    handle_protocol(&path).map(Into::into)
-                                })
+                                    handle_protocol(&path, inspection_owner.as_deref()).map(Into::into)
+                                });
+                            #[cfg(target_arch = "x86")]
+                            let (builder, ipc_owner, ipc_bundle) = {
+                                use super::inspector_bundle::{Bundle, response};
+                                use crate::win32_eawebkit_inspector::Owner;
+                                let owner = Owner { window: win_key.clone(), mod_id: spec.owner_mod_id.clone(),
+                                    generation: spec.owner_generation };
+                                let protocol_owner = owner.clone();
+                                let cache = Arc::new(OnceLock::new());
+                                let protocol_cache = Arc::clone(&cache);
+                                let builder = if !spec.inspection { builder } else {
+                                    builder.with_custom_protocol("simoder-inspector".into(), move |_id, req| {
+                                        if !owns_inspector_window(&protocol_owner)
+                                        {
+                                            return response(http::StatusCode::FORBIDDEN, "text/plain", Vec::new()).map(Into::into);
+                                        }
+                                        match protocol_cache.get_or_init(|| Bundle::load(&protocol_owner.mod_id)) {
+                                            Ok(bundle) if bundle.is_current(&protocol_owner.mod_id) =>
+                                                bundle.respond(req.uri().path()).map(Into::into),
+                                            Ok(_) => response(http::StatusCode::FORBIDDEN, "text/plain", Vec::new()).map(Into::into),
+                                            Err(error) => response(http::StatusCode::FORBIDDEN,
+                                                "text/plain; charset=utf-8", error.as_bytes().to_vec()).map(Into::into),
+                                        }
+                                    })
+                                };
+                                (builder, owner, cache)
+                            };
+                            let wv_res = builder
                                 .with_ipc_handler(move |req| {
+                                    #[cfg(target_arch = "x86")]
+                                    if req.uri().scheme_str() != Some("http")
+                                        || req.uri().authority().map(|value| value.as_str()) != Some("simoder.localhost")
+                                    {
+                                        return;
+                                    }
                                     if let Ok(env) = serde_json::from_str::<IpcEnvelope>(req.body()) {
                                         if env.window_id != ipc_window_key {
                                             return;
                                         }
-                                        let Some((generation, frame)) = shared_state().lock().windows.get(&ipc_window_key)
-                                            .map(|spec| (spec.owner_generation, spec.frame.clone())) else { return };
+                                        let Some((generation, frame, owner_mod_id)) = shared_state().lock().windows.get(&ipc_window_key)
+                                            .map(|spec| (spec.owner_generation, spec.frame.clone(), spec.owner_mod_id.clone())) else { return };
+                                        #[cfg(target_arch = "x86")]
+                                        if generation != ipc_owner.generation || owner_mod_id != ipc_owner.mod_id {
+                                            return;
+                                        }
+                                        if let Some(call) = env.game_rpc {
+                                            let request_id = call.request_id.clone();
+                                            if let Err(err) = call.validate() {
+                                                send_game_rpc_error(&ipc_proxy, &ipc_window_key, &request_id, err);
+                                                return;
+                                            }
+                                            #[cfg(target_arch = "x86")]
+                                            if matches!(call.op.as_str(),
+                                                "inspector_open" | "inspector_poll" | "inspector_send" | "inspector_close")
+                                            {
+                                                use crate::win32_eawebkit_inspector::request;
+                                                let result = if owns_inspector_window(&ipc_owner)
+                                                    && ipc_bundle.get().and_then(|bundle| bundle.as_ref().ok())
+                                                        .is_some_and(|bundle| bundle.is_current(&ipc_owner.mod_id))
+                                                {
+                                                    request(ipc_owner.clone(), &call.op, call.args)
+                                                } else {
+                                                    Err("The approved Web Inspector frontend is not available in this window".to_string())
+                                                };
+                                                let _ = ipc_proxy.send_event(WinCmd::GameRpcReply {
+                                                    window_id: ipc_window_key.clone(), request_id, result,
+                                                    inspector_binding: Some((ipc_window_id, ipc_owner.generation)),
+                                                });
+                                                wake_ui_dispatch();
+                                                return;
+                                            }
+                                            if GAME_RPC_INFLIGHT.load(Ordering::Acquire) >= MAX_GAME_RPC_INFLIGHT {
+                                                send_game_rpc_error(
+                                                    &ipc_proxy,
+                                                    &ipc_window_key,
+                                                    &request_id,
+                                                    "too many concurrent game RPC requests",
+                                                );
+                                                return;
+                                            }
+                                            GAME_RPC_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+                                            let proxy = ipc_proxy.clone();
+                                            let owner = owner_mod_id.clone();
+                                            let reply_window_key = ipc_window_key.clone();
+                                            let op = call.op;
+                                            let args = call.args;
+                                            std::thread::spawn(move || {
+                                                let result = {
+                                                        let _ = (&owner, &op, &args);
+                                                        Err("dev_ui overlay pipeline is disabled in this build (dev-ui-overlays feature off)".to_string())
+                                                    };
+                                                GAME_RPC_INFLIGHT.fetch_sub(1, Ordering::AcqRel);
+                                                let _ = proxy.send_event(WinCmd::GameRpcReply {
+                                                    window_id: reply_window_key,
+                                                    request_id,
+                                                    result,
+                                                    inspector_binding: None,
+                                                });
+                                            });
+                                            return;
+                                        }
                                         if let Some(ready) = env.frame_ready {
                                             let _ = ipc_proxy.send_event(WinCmd::FrameReady {
                                                 window_id: ipc_window_id,
@@ -722,7 +1014,7 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
                                     }
                                     let initial_max = win.is_maximized();
                                     id_map.insert(win.id(), win_key.clone());
-                                    active.insert(win_key, (win, wv, (spec.owner_generation, spec.revision), initial_max));
+                                    active.insert(win_key, (win, wv, version, initial_max));
                                 }
                                 Err(err) => {
                                     emit_log(
@@ -771,6 +1063,7 @@ fn ensure_worker_started() -> Option<EventLoopProxy<WinCmd>> {
     None
 }
 
+/// Set the game data directory and WebView2 cache root used by the app-window host.
 pub fn configure_paths(game_data_dir: &Path, data_root: &Path) {
     let mut st = shared_state().lock();
     st.game_data_dir = Some(game_data_dir.to_path_buf());
@@ -779,6 +1072,9 @@ pub fn configure_paths(game_data_dir: &Path, data_root: &Path) {
     configure_shared_game_data_dir(game_data_dir);
 }
 
+/// Reconcile the standalone app windows with the requested specs and applicator script.
+///
+/// Starts the window worker on demand and is a no-op when nothing changed.
 pub fn sync_windows(windows: &[AppWindowSpec], applicator_script: &str) {
     let windows = if applicator_script.is_empty() {
         &[]
@@ -792,9 +1088,13 @@ pub fn sync_windows(windows: &[AppWindowSpec], applicator_script: &str) {
         let unchanged = st.applicator_script == applicator_script
             && st.windows.len() == windows.len()
             && windows.iter().all(|w| {
-                st.windows
-                    .get(&w.window_id)
-                    .is_some_and(|prev| prev.owner_generation == w.owner_generation && prev.revision == w.revision && prev.title == w.title)
+                st.windows.get(&w.window_id).is_some_and(|prev| {
+                    prev.owner_mod_id == w.owner_mod_id
+                        && prev.owner_generation == w.owner_generation
+                        && prev.revision == w.revision
+                        && prev.title == w.title
+                        && prev.inspection == w.inspection
+                })
             });
         if unchanged && (existing_proxy.is_some() || !has_windows) {
             return;
@@ -850,6 +1150,7 @@ pub(super) fn invoke_dev_ui(
     }
 }
 
+/// Ask the app-window worker to shut down and detach its proxy.
 pub fn shutdown() {
     if let Some(proxy) = proxy_slot().lock().take() {
         let _ = proxy.send_event(WinCmd::Shutdown);

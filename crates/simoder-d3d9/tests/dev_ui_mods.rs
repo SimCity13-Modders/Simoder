@@ -1,3 +1,5 @@
+#![cfg(feature = "dev-ui-overlays")]
+
 use std::collections::BTreeSet;
 use std::fs;
 
@@ -154,7 +156,10 @@ entry = "dev_ui/inspector.js"
     let count = register_dev_ui_keybinds(&mut reg, &mods[0].mod_id, &entries).unwrap();
     assert_eq!(count, 1);
     let map = reg.effective_map_for_mod("simoder.ui_inspector");
-    assert_eq!(map.get("toggle_panel").map(String::as_str), Some("Ctrl+Alt+I"));
+    assert_eq!(
+        map.get("toggle_panel").map(String::as_str),
+        Some("Ctrl+Alt+I")
+    );
 }
 
 #[test]

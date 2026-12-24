@@ -15,13 +15,31 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
-use simoder_core::{DiagnosticLogPipeline, LogConsoleFilter, LogRecord};
+use simoder_core::{ConsoleMuteSink, DiagnosticLogPipeline, LogConsoleFilter, LogRecord};
 use simoder_crash::MAIN_LOG_RELATIVE_PATH;
+use windows_sys::Win32::Foundation::{CloseHandle, SYSTEMTIME};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile};
+use windows_sys::Win32::System::Console::{
+    AllocConsole, FreeConsole, GetConsoleMode, SetConsoleMode, SetConsoleOutputCP, SetConsoleTitleW,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{ExitProcess, GetCurrentThreadId};
+
+use crate::win32_cstr::to_wide_null;
+use crate::win32_hook_util::proc_address;
 
 type Handle = *mut c_void;
 type FarProc = *const c_void;
 
 const INVALID_HANDLE_ADDR: usize = !0usize;
+/// Official Simoder-Base release discovery endpoint used by the interactive bootstrap.
+const BASE_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/SimCity13-Modders/Simoder-Base/releases/latest";
+/// Last-resort archive used only when the release API is unreachable and the user still confirms
+/// the interactive download; the normal path installs the newest release `.zip` asset.
+const BASE_MAIN_ARCHIVE_URL: &str =
+    "https://github.com/SimCity13-Modders/Simoder-Base/archive/refs/heads/main.zip";
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_SHARE_READ_WRITE: u32 = 0x0000_0001 | 0x0000_0002;
@@ -45,59 +63,8 @@ struct AllocConsoleOptions {
 
 const _: () = assert!(size_of::<AllocConsoleOptions>() == 12);
 
-#[repr(C)]
-#[derive(Default)]
-struct SystemTimeWin32 {
-    year: u16,
-    month: u16,
-    day_of_week: u16,
-    day: u16,
-    hour: u16,
-    minute: u16,
-    second: u16,
-    milliseconds: u16,
-}
-
-type FnAllocConsoleWithOptions = unsafe extern "system" fn(*mut AllocConsoleOptions, *mut i32) -> i32;
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetModuleHandleW(lp_module_name: *const u16) -> Handle;
-    fn GetProcAddress(h_module: Handle, lp_proc_name: *const i8) -> FarProc;
-    fn CreateFileW(
-        lp_file_name: *const u16,
-        dw_desired_access: u32,
-        dw_share_mode: u32,
-        lp_security_attributes: *mut c_void,
-        dw_creation_disposition: u32,
-        dw_flags_and_attributes: u32,
-        h_template_file: Handle,
-    ) -> Handle;
-    fn WriteFile(
-        h_file: Handle,
-        lp_buffer: *const u8,
-        n_number_of_bytes_to_write: u32,
-        lp_number_of_bytes_written: *mut u32,
-        lp_overlapped: *mut c_void,
-    ) -> i32;
-    fn CloseHandle(h_object: Handle) -> i32;
-    fn FreeConsole() -> i32;
-    fn SetConsoleTitleW(lp_console_title: *const u16) -> i32;
-    fn SetConsoleOutputCP(w_code_page_id: u32) -> i32;
-    fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut u32) -> i32;
-    fn SetConsoleMode(h_console_handle: Handle, dw_mode: u32) -> i32;
-    fn GetLocalTime(lp_system_time: *mut SystemTimeWin32);
-    fn GetCurrentThreadId() -> u32;
-    fn AllocConsole() -> i32;
-    fn ReadFile(
-        h_file: Handle,
-        lp_buffer: *mut u8,
-        n_number_of_bytes_to_read: u32,
-        lp_number_of_bytes_read: *mut u32,
-        lp_overlapped: *mut c_void,
-    ) -> i32;
-    fn ExitProcess(u_exit_code: u32) -> !;
-}
+type FnAllocConsoleWithOptions =
+    unsafe extern "system" fn(*mut AllocConsoleOptions, *mut i32) -> i32;
 
 struct ConsoleHandle {
     raw_handle: usize,
@@ -118,15 +85,8 @@ impl ConsoleHandle {
             let len = chunk.len().min(u32::MAX as usize) as u32;
             let mut written: u32 = 0;
             // SAFETY: Valid `CONOUT$` handle owned exclusively by this logger worker until `Drop`.
-            let ok = unsafe {
-                WriteFile(
-                    handle,
-                    chunk.as_ptr(),
-                    len,
-                    &mut written,
-                    null_mut(),
-                )
-            };
+            let ok =
+                unsafe { WriteFile(handle, chunk.as_ptr().cast(), len, &mut written, null_mut()) };
             if ok == 0 || written == 0 {
                 break;
             }
@@ -153,15 +113,11 @@ impl Drop for ConsoleHandle {
     }
 }
 
-fn to_wide_null_str(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 fn try_allocate_developer_console() -> Option<ConsoleHandle> {
-    let kernel32_name = to_wide_null_str("kernel32.dll");
+    let kernel32_name = to_wide_null("kernel32.dll").ok()?;
     let proc_name = CString::new("AllocConsoleWithOptions").ok()?;
-    let title = to_wide_null_str("Simoder Developer Console");
-    let conout = to_wide_null_str("CONOUT$");
+    let title = to_wide_null("Simoder Developer Console").ok()?;
+    let conout = to_wide_null("CONOUT$").ok()?;
 
     // SAFETY: Dynamically resolves `AllocConsoleWithOptions` (`kernel32.dll`, Windows 11 24H2+),
     // allocates a non-focus-stealing console (`SW_SHOWNOACTIVATE`), configures UTF-8 + VT100, and opens `CONOUT$`.
@@ -170,11 +126,12 @@ fn try_allocate_developer_console() -> Option<ConsoleHandle> {
         if kernel32.is_null() {
             return None;
         }
-        let proc_ptr = GetProcAddress(kernel32, proc_name.as_ptr());
+        let proc_ptr = proc_address(kernel32, proc_name.as_ptr());
         if proc_ptr.is_null() {
             return None;
         }
-        let alloc_fn: FnAllocConsoleWithOptions = transmute::<FarProc, FnAllocConsoleWithOptions>(proc_ptr);
+        let alloc_fn: FnAllocConsoleWithOptions =
+            transmute::<FarProc, FnAllocConsoleWithOptions>(proc_ptr);
 
         let mut options = AllocConsoleOptions {
             mode: ALLOC_CONSOLE_MODE_NEW_WINDOW,
@@ -199,7 +156,7 @@ fn try_allocate_developer_console() -> Option<ConsoleHandle> {
             conout.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ_WRITE,
-            null_mut(),
+            std::ptr::null(),
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
             null_mut(),
@@ -242,6 +199,7 @@ impl Win32AsyncLogger {
         data_root: &Path,
         pipeline: Arc<DiagnosticLogPipeline>,
         filter: LogConsoleFilter,
+        mute: ConsoleMuteSink,
         allow_console: bool,
     ) -> Self {
         let log_path = data_root.join(MAIN_LOG_RELATIVE_PATH);
@@ -268,7 +226,7 @@ impl Win32AsyncLogger {
         let handle = thread::Builder::new()
             .name("simoder-logger".to_string())
             .spawn(move || {
-                logger_worker_loop(worker_stop, pipeline, filter, file, console);
+                logger_worker_loop(worker_stop, pipeline, filter, mute, file, console);
             })
             .ok();
 
@@ -299,14 +257,31 @@ fn logger_worker_loop(
     stop_flag: Arc<AtomicBool>,
     pipeline: Arc<DiagnosticLogPipeline>,
     filter: LogConsoleFilter,
+    mut mute: ConsoleMuteSink,
     mut file: Option<File>,
     console: Option<ConsoleHandle>,
 ) {
     loop {
-        let drained = drain_once(&pipeline, filter, file.as_mut(), console.as_ref());
+        let drained = drain_once(
+            &pipeline,
+            filter,
+            &mut mute,
+            file.as_mut(),
+            console.as_ref(),
+        );
         if stop_flag.load(Ordering::Acquire) {
             while !pipeline.is_empty() {
-                drain_once(&pipeline, filter, file.as_mut(), console.as_ref());
+                drain_once(
+                    &pipeline,
+                    filter,
+                    &mut mute,
+                    file.as_mut(),
+                    console.as_ref(),
+                );
+            }
+            // One final bounded summary line for matches below the periodic threshold.
+            if let (Some(con), Some(summary)) = (console.as_ref(), mute.take_summary()) {
+                con.write_utf8(&format!("{summary}\r\n"));
             }
             break;
         }
@@ -319,12 +294,16 @@ fn logger_worker_loop(
 fn drain_once(
     pipeline: &DiagnosticLogPipeline,
     filter: LogConsoleFilter,
+    mute: &mut ConsoleMuteSink,
     file: Option<&mut File>,
     console: Option<&ConsoleHandle>,
 ) -> bool {
     let now_ms = unix_time_ms();
-    let batch = pipeline.drain_batch(now_ms, filter);
-    if batch.file_records.is_empty() && batch.console_records.is_empty() {
+    let batch = pipeline.drain_batch_muted(now_ms, filter, mute);
+    // Only the console sink prints summary lines. A worker without a console must not treat a due
+    // summary as drained work it can never consume, or it would spin without parking.
+    let summary_due = console.is_some() && mute.summary_due();
+    if batch.file_records.is_empty() && batch.console_records.is_empty() && !summary_due {
         return false;
     }
 
@@ -341,6 +320,9 @@ fn drain_once(
         for rec in &batch.console_records {
             let line = format_console_record(&ts, rec, con.ansi_enabled);
             con.write_utf8(&line);
+        }
+        if summary_due && let Some(summary) = mute.take_summary() {
+            con.write_utf8(&format!("{summary}\r\n"));
         }
     }
 
@@ -381,14 +363,15 @@ fn format_console_record(ts: &str, rec: &LogRecord, ansi_enabled: bool) -> Strin
 }
 
 fn current_local_timestamp() -> String {
-    let mut st = SystemTimeWin32::default();
+    // SAFETY: `SYSTEMTIME` is a plain Win32 data structure for which all-zero is a valid initial value; `GetLocalTime` overwrites it immediately below.
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
     // SAFETY: Valid mutable stack buffer passed to `GetLocalTime`.
     unsafe {
         GetLocalTime(&mut st);
     }
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
-        st.year, st.month, st.day, st.hour, st.minute, st.second, st.milliseconds
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds
     )
 }
 
@@ -417,13 +400,14 @@ pub fn start_global_logger(
     data_root: &Path,
     pipeline: Arc<DiagnosticLogPipeline>,
     filter: LogConsoleFilter,
+    mute: ConsoleMuteSink,
     allow_console: bool,
 ) -> bool {
     let mut guard = global_logger_slot().lock();
     if let Some(existing) = guard.as_ref() {
         return existing.is_console_active();
     }
-    let logger = Win32AsyncLogger::start(data_root, pipeline, filter, allow_console);
+    let logger = Win32AsyncLogger::start(data_root, pipeline, filter, mute, allow_console);
     let active = logger.is_console_active();
     *guard = Some(logger);
     active
@@ -457,13 +441,14 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
     // SAFETY: Allocates standard console for interactive input.
     unsafe {
         AllocConsole();
-        let title = to_wide_null_str("Simoder - Mandatory Base Module Bootstrap");
+        let title = to_wide_null("Simoder - Mandatory Base Module Bootstrap")
+            .map_err(|err| format!("console title: {err}"))?;
         let _ = SetConsoleTitleW(title.as_ptr());
         let _ = SetConsoleOutputCP(CP_UTF8);
     }
 
-    let conin_name = to_wide_null_str("CONIN$");
-    let conout_name = to_wide_null_str("CONOUT$");
+    let conin_name = to_wide_null("CONIN$").map_err(|err| format!("console stdin: {err}"))?;
+    let conout_name = to_wide_null("CONOUT$").map_err(|err| format!("console stdout: {err}"))?;
 
     // SAFETY: Opening console stdio handles.
     let h_out = unsafe {
@@ -477,6 +462,7 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
             null_mut(),
         )
     };
+    // SAFETY: `conin_name` is a NUL-terminated UTF-16 stack buffer and opening `CONIN$` returns an opaque handle that is checked before use.
     let h_in = unsafe {
         CreateFileW(
             conin_name.as_ptr(),
@@ -514,7 +500,7 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
             let ok = unsafe {
                 ReadFile(
                     h_in,
-                    buf.as_mut_ptr(),
+                    buf.as_mut_ptr().cast(),
                     buf.len() as u32,
                     &mut read_bytes,
                     null_mut(),
@@ -547,8 +533,7 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
 
     write_str("\r\n [SIMODER BOOTSTRAP] Querying latest release from GitHub...\r\n");
 
-    let api_url = "https://api.github.com/repos/SimCity13-Modders/Simoder-Base/releases/latest";
-    let release_info = match crate::net::get_json(api_url) {
+    let release_info = match crate::net::get_json(BASE_RELEASE_API_URL) {
         Ok(json) => json,
         Err(err) => {
             write_str(&format!(
@@ -570,9 +555,9 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
         assets: Vec<GitHubAssetDto>,
     }
 
-    // Parse download URL from typed release DTO or fallback to main branch zipball.
-    let mut download_url =
-        "https://github.com/SimCity13-Modders/Simoder-Base/archive/refs/heads/main.zip".to_string();
+    // Parse the download URL from the typed release DTO; the main archive is only a last-resort
+    // fallback when the release metadata is unavailable or carries no zip asset.
+    let mut download_url = BASE_MAIN_ARCHIVE_URL.to_string();
     if !release_info.is_empty()
         && let Ok(parsed) = serde_json::from_str::<GitHubReleaseDto>(&release_info)
     {
@@ -588,7 +573,10 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
         }
     }
 
-    write_str(&format!(" [SIMODER BOOTSTRAP] Downloading from: {}\r\n", download_url));
+    write_str(&format!(
+        " [SIMODER BOOTSTRAP] Downloading from: {}\r\n",
+        download_url
+    ));
 
     let temp_zip = mods_root.join("simoder.base.bootstrap.zip");
     let dl_res = crate::net::download_file(&download_url, &temp_zip, |downloaded, total| {
@@ -600,12 +588,17 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
                 ));
             }
         } else {
-            write_str(&format!("\r [SIMODER BOOTSTRAP] Downloading: {} bytes...", downloaded));
+            write_str(&format!(
+                "\r [SIMODER BOOTSTRAP] Downloading: {} bytes...",
+                downloaded
+            ));
         }
     });
 
     if let Err(e) = dl_res {
-        write_str(&format!("\r\n [SIMODER BOOTSTRAP] ERROR: Download failed: {e}\r\n Exiting game...\r\n"));
+        write_str(&format!(
+            "\r\n [SIMODER BOOTSTRAP] ERROR: Download failed: {e}\r\n Exiting game...\r\n"
+        ));
         std::thread::sleep(std::time::Duration::from_millis(3000));
         // SAFETY: Exiting on download error.
         unsafe {
@@ -619,13 +612,18 @@ pub fn prompt_and_bootstrap_base(mods_root: &Path) -> Result<(), String> {
 
     match extract_res {
         Ok(count) => {
-            write_str(&format!(" [SIMODER BOOTSTRAP] Successfully extracted {} files.\r\n", count));
+            write_str(&format!(
+                " [SIMODER BOOTSTRAP] Successfully extracted {} files.\r\n",
+                count
+            ));
             write_str(" [SIMODER BOOTSTRAP] Base module ready! Launching SimCity...\r\n\r\n");
             std::thread::sleep(std::time::Duration::from_millis(1000));
             Ok(())
         }
         Err(err) => {
-            write_str(&format!(" [SIMODER BOOTSTRAP] ERROR: Extraction failed: {err}\r\n Exiting game...\r\n"));
+            write_str(&format!(
+                " [SIMODER BOOTSTRAP] ERROR: Extraction failed: {err}\r\n Exiting game...\r\n"
+            ));
             std::thread::sleep(std::time::Duration::from_millis(3000));
             // SAFETY: Exiting on extraction failure.
             unsafe {

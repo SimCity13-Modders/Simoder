@@ -13,7 +13,9 @@ use strum::{EnumString, FromRepr, IntoStaticStr, VariantArray};
 /// variants represent `NONAME` ordinal-only Windows exports).
 #[repr(u16)]
 #[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, FromRepr, IntoStaticStr, VariantArray)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, EnumString, FromRepr, IntoStaticStr, VariantArray,
+)]
 pub enum D3d9Export {
     /// Internal Windows `d3d9.dll` `NONAME` export at ordinal 16.
     Ordinal16 = 16,
@@ -73,11 +75,6 @@ pub const D3D9_ORDINAL_BASE: u16 = D3d9Export::VARIANTS[0].ordinal();
 pub const D3D9_ORDINAL_LAST: u16 = D3d9Export::VARIANTS[D3D9_EXPORT_COUNT - 1].ordinal();
 
 impl D3d9Export {
-    /// Resolve a [`D3d9Export`] variant from its numeric PE ordinal (`16..=38`).
-    pub const fn from_ordinal(ordinal: u16) -> Option<Self> {
-        Self::from_repr(ordinal)
-    }
-
     /// Return the numeric PE export ordinal (`16..=38`).
     pub const fn ordinal(self) -> u16 {
         self as u16

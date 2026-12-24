@@ -8,6 +8,13 @@ use std::io::Write;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
+use windows_sys::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+};
+
+use crate::win32_cstr::to_wide_null;
+
 type HInternet = *mut c_void;
 
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
@@ -17,66 +24,6 @@ const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x20000000;
 const INTERNET_DEFAULT_HTTP_PORT: u16 = 80;
 const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
-
-#[link(name = "winhttp")]
-unsafe extern "system" {
-    fn WinHttpOpen(
-        pszAgentW: *const u16,
-        dwAccessType: u32,
-        pszProxyW: *const u16,
-        pszProxyBypassW: *const u16,
-        dwFlags: u32,
-    ) -> HInternet;
-
-    fn WinHttpConnect(
-        hSession: HInternet,
-        pswzServerName: *const u16,
-        nServerPort: u16,
-        dwReserved: u32,
-    ) -> HInternet;
-
-    fn WinHttpOpenRequest(
-        hConnect: HInternet,
-        pwszVerb: *const u16,
-        pwszObjectName: *const u16,
-        pwszVersion: *const u16,
-        pwszReferrer: *const u16,
-        ppwszAcceptTypes: *const *const u16,
-        dwFlags: u32,
-    ) -> HInternet;
-
-    fn WinHttpSendRequest(
-        hRequest: HInternet,
-        lpszHeaders: *const u16,
-        dwHeadersLength: u32,
-        lpOptional: *mut c_void,
-        dwOptionalLength: u32,
-        dwTotalLength: u32,
-        dwContext: usize,
-    ) -> i32;
-
-    fn WinHttpReceiveResponse(hRequest: HInternet, lpReserved: *mut c_void) -> i32;
-
-    fn WinHttpQueryHeaders(
-        hRequest: HInternet,
-        dwInfoLevel: u32,
-        pwszName: *const u16,
-        lpBuffer: *mut c_void,
-        lpdwBufferLength: *mut u32,
-        lpdwIndex: *mut u32,
-    ) -> i32;
-
-    fn WinHttpQueryDataAvailable(hRequest: HInternet, lpdwNumberOfBytesAvailable: *mut u32) -> i32;
-
-    fn WinHttpReadData(
-        hRequest: HInternet,
-        lpBuffer: *mut c_void,
-        dwNumberOfBytesToRead: u32,
-        lpdwNumberOfBytesRead: *mut u32,
-    ) -> i32;
-
-    fn WinHttpCloseHandle(hInternet: HInternet) -> i32;
-}
 
 struct WinHttpHandle(HInternet);
 
@@ -90,10 +37,6 @@ impl Drop for WinHttpHandle {
             self.0 = null_mut();
         }
     }
-}
-
-fn to_wide_null(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 struct ParsedUrl {
@@ -158,11 +101,13 @@ pub fn get_json(url: &str) -> Result<String, String> {
         }
 
         let parsed = parse_http_url(&current_url)?;
-        let user_agent = to_wide_null("Simoder-Client/0.2.0 (Windows)");
-        let host_wide = to_wide_null(&parsed.host);
-        let path_wide = to_wide_null(&parsed.path_and_query);
-        let verb_wide = to_wide_null("GET");
-        let headers_wide = to_wide_null("Accept: application/vnd.github.v3+json, application/json\r\nUser-Agent: Simoder-Client/0.2.0\r\n");
+        let user_agent = to_wide_null("Simoder-Client/0.2.0 (Windows)")?;
+        let host_wide = to_wide_null(&parsed.host)?;
+        let path_wide = to_wide_null(&parsed.path_and_query)?;
+        let verb_wide = to_wide_null("GET")?;
+        let headers_wide = to_wide_null(
+            "Accept: application/vnd.github.v3+json, application/json\r\nUser-Agent: Simoder-Client/0.2.0\r\n",
+        )?;
 
         // SAFETY: Calling WinHTTP APIs with checked UTF-16 pointers and RAII handle guards.
         unsafe {
@@ -207,7 +152,7 @@ pub fn get_json(url: &str) -> Result<String, String> {
                 request,
                 headers_wide.as_ptr(),
                 headers_wide.len() as u32 - 1,
-                null_mut(),
+                null(),
                 0,
                 0,
                 0,
@@ -234,7 +179,8 @@ pub fn get_json(url: &str) -> Result<String, String> {
                 return Err("Failed querying HTTP status code".into());
             }
 
-            if status_code == 301 || status_code == 302 || status_code == 307 || status_code == 308 {
+            if status_code == 301 || status_code == 302 || status_code == 307 || status_code == 308
+            {
                 let mut loc_len: u32 = 512;
                 let mut loc_buf = vec![0u16; loc_len as usize];
                 let ok_loc = WinHttpQueryHeaders(
@@ -271,12 +217,8 @@ pub fn get_json(url: &str) -> Result<String, String> {
                 }
                 let mut chunk = vec![0u8; avail as usize];
                 let mut read: u32 = 0;
-                if WinHttpReadData(
-                    request,
-                    chunk.as_mut_ptr() as *mut c_void,
-                    avail,
-                    &mut read,
-                ) == 0
+                if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, avail, &mut read)
+                    == 0
                 {
                     return Err("Failed WinHttpReadData".into());
                 }
@@ -284,7 +226,8 @@ pub fn get_json(url: &str) -> Result<String, String> {
                 body_bytes.extend_from_slice(&chunk);
             }
 
-            return String::from_utf8(body_bytes).map_err(|e| format!("Invalid UTF-8 response: {e}"));
+            return String::from_utf8(body_bytes)
+                .map_err(|e| format!("Invalid UTF-8 response: {e}"));
         }
     }
 }
@@ -303,11 +246,13 @@ where
         }
 
         let parsed = parse_http_url(&current_url)?;
-        let user_agent = to_wide_null("Simoder-Client/0.2.0 (Windows)");
-        let host_wide = to_wide_null(&parsed.host);
-        let path_wide = to_wide_null(&parsed.path_and_query);
-        let verb_wide = to_wide_null("GET");
-        let headers_wide = to_wide_null("Accept: application/octet-stream, */*\r\nUser-Agent: Simoder-Client/0.2.0\r\n");
+        let user_agent = to_wide_null("Simoder-Client/0.2.0 (Windows)")?;
+        let host_wide = to_wide_null(&parsed.host)?;
+        let path_wide = to_wide_null(&parsed.path_and_query)?;
+        let verb_wide = to_wide_null("GET")?;
+        let headers_wide = to_wide_null(
+            "Accept: application/octet-stream, */*\r\nUser-Agent: Simoder-Client/0.2.0\r\n",
+        )?;
 
         // SAFETY: Calling WinHTTP APIs with checked UTF-16 pointers and RAII handle guards.
         unsafe {
@@ -379,7 +324,8 @@ where
                 return Err("Failed querying HTTP status code".into());
             }
 
-            if status_code == 301 || status_code == 302 || status_code == 307 || status_code == 308 {
+            if status_code == 301 || status_code == 302 || status_code == 307 || status_code == 308
+            {
                 let mut loc_len: u32 = 1024;
                 let mut loc_buf = vec![0u16; loc_len as usize];
                 let ok_loc = WinHttpQueryHeaders(
@@ -425,8 +371,9 @@ where
                 let _ = std::fs::create_dir_all(parent);
             }
 
-            let mut out_file = File::create(dest_path)
-                .map_err(|e| format!("Failed creating target file '{}': {e}", dest_path.display()))?;
+            let mut out_file = File::create(dest_path).map_err(|e| {
+                format!("Failed creating target file '{}': {e}", dest_path.display())
+            })?;
 
             let mut downloaded: u64 = 0;
             on_progress(downloaded, total_len);
@@ -441,19 +388,15 @@ where
                 }
                 let mut chunk = vec![0u8; avail as usize];
                 let mut read: u32 = 0;
-                if WinHttpReadData(
-                    request,
-                    chunk.as_mut_ptr() as *mut c_void,
-                    avail,
-                    &mut read,
-                ) == 0
+                if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, avail, &mut read)
+                    == 0
                 {
                     return Err("Failed WinHttpReadData during download".into());
                 }
                 chunk.truncate(read as usize);
-                out_file
-                    .write_all(&chunk)
-                    .map_err(|e| format!("Failed writing chunk to '{}': {e}", dest_path.display()))?;
+                out_file.write_all(&chunk).map_err(|e| {
+                    format!("Failed writing chunk to '{}': {e}", dest_path.display())
+                })?;
                 downloaded += read as u64;
                 on_progress(downloaded, total_len);
             }

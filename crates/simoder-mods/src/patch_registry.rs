@@ -1,17 +1,18 @@
 //! Thread-safe generationed patch registry, deterministic TGI conflict reporting,
-//! and verified runtime PROP float sequence application.
+//! typed `PropertyFile` patching, and verified runtime Tier A PROP sequence application.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use simoder_core::{
-    RuntimePropertyRecord, RuntimeTableStatus, SCALAR_FLOAT_METADATA, Tgi, tgi_key,
-    validate_runtime_property_table,
-};
+use simoder_core::{Tgi, tgi_key};
 
 use crate::types::*;
+
+mod apply;
+
+pub use apply::{apply_float_operation, apply_patch_sequence, apply_patches_to_property_file};
 
 /// One active resource patch entry bound to its owning mod and activation order sequence.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +74,7 @@ impl PatchRegistrySnapshot {
 struct OwnedPatchSet {
     sequence: u64,
     patches: Vec<ResourcePatchDefinition>,
+    script_overrides: Vec<ResourcePatchDefinition>,
 }
 
 #[derive(Debug)]
@@ -83,8 +85,8 @@ struct RegistryInner {
     snapshot: Arc<PatchRegistrySnapshot>,
 }
 
-/// Thread-safe ordered registry tracking active declarative patches per mod owner and publishing
-/// immutable [`PatchRegistrySnapshot`] views across mutations.
+/// Thread-safe ordered registry tracking active declarative and scripted patches per mod owner and
+/// publishing immutable [`PatchRegistrySnapshot`] views across mutations.
 #[derive(Debug)]
 pub struct PatchRegistry {
     inner: RwLock<RegistryInner>,
@@ -128,11 +130,7 @@ impl PatchRegistry {
         owner: &str,
         patches: &[ResourcePatchDefinition],
     ) -> Result<Vec<Tgi>, ModError> {
-        if owner.is_empty() {
-            return Err(ModError::PatchValidation(
-                "patch owner must not be empty".into(),
-            ));
-        }
+        validate_owner(owner)?;
         let mut guard = self.write_inner();
         if guard.active.contains_key(owner) {
             return Err(ModError::PatchValidation(format!(
@@ -140,14 +138,8 @@ impl PatchRegistry {
             )));
         }
         let sequence = guard.next_sequence;
-        let next_gen = guard
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| ModError::PatchValidation("patch generation exhausted".into()))?;
-        let next_seq = guard
-            .next_sequence
-            .checked_add(1)
-            .ok_or_else(|| ModError::PatchValidation("patch sequence exhausted".into()))?;
+        let next_gen = next_generation(guard.generation)?;
+        let next_seq = next_sequence_number(guard.next_sequence)?;
 
         let affected = collect_sorted_targets([patches]);
         guard.active.insert(
@@ -155,6 +147,7 @@ impl PatchRegistry {
             OwnedPatchSet {
                 sequence,
                 patches: patches.to_vec(),
+                script_overrides: Vec::new(),
             },
         );
         guard.next_sequence = next_seq;
@@ -163,47 +156,37 @@ impl PatchRegistry {
         Ok(affected)
     }
 
-    /// Deactivate `owner`, removing all of its patches and returning sorted affected TGIs.
+    /// Deactivate `owner`, removing both declarative and scripted patches and returning sorted affected TGIs.
     pub fn deactivate(&self, owner: &str) -> Result<Vec<Tgi>, ModError> {
-        if owner.is_empty() {
-            return Err(ModError::PatchValidation(
-                "patch owner must not be empty".into(),
-            ));
-        }
+        validate_owner(owner)?;
         let mut guard = self.write_inner();
         let Some(removed) = guard.active.remove(owner) else {
             return Err(ModError::PatchValidation(format!(
                 "patch owner '{owner}' is not active"
             )));
         };
-        let next_gen = guard
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| ModError::PatchValidation("patch generation exhausted".into()))?;
-        let affected = collect_sorted_targets([removed.patches.as_slice()]);
+        let next_gen = next_generation(guard.generation)?;
+        let affected = collect_sorted_targets([
+            removed.patches.as_slice(),
+            removed.script_overrides.as_slice(),
+        ]);
         guard.generation = next_gen;
         guard.snapshot = Arc::new(build_snapshot(&guard.active, next_gen));
         Ok(affected)
     }
 
-    /// Replace all patches owned by an active `owner` while preserving its activation sequence.
+    /// Replace all declarative patches owned by an active `owner` while preserving its activation sequence
+    /// and any script override layer.
     ///
-    /// Returns the deduplicated sorted union of previous and replacement target TGIs.
+    /// Returns the deduplicated sorted union of previous and replacement declarative target TGIs.
     pub fn replace(
         &self,
         owner: &str,
         patches: &[ResourcePatchDefinition],
     ) -> Result<Vec<Tgi>, ModError> {
-        if owner.is_empty() {
-            return Err(ModError::PatchValidation(
-                "patch owner must not be empty".into(),
-            ));
-        }
+        validate_owner(owner)?;
         let mut guard = self.write_inner();
-        let next_gen = guard
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| ModError::PatchValidation("patch generation exhausted".into()))?;
+        let next_gen = next_generation(guard.generation)?;
         let affected = {
             let existing = guard.active.get_mut(owner).ok_or_else(|| {
                 ModError::PatchValidation(format!("patch owner '{owner}' is not active"))
@@ -217,6 +200,101 @@ impl PatchRegistry {
         Ok(affected)
     }
 
+    /// Replace the script override layer for an active `owner` while preserving its declarative patches
+    /// and activation sequence.
+    pub fn replace_script_overrides(
+        &self,
+        owner: &str,
+        patches: &[ResourcePatchDefinition],
+    ) -> Result<Vec<Tgi>, ModError> {
+        validate_owner(owner)?;
+        let mut guard = self.write_inner();
+        let next_gen = next_generation(guard.generation)?;
+        let affected = {
+            let existing = guard.active.get_mut(owner).ok_or_else(|| {
+                ModError::PatchValidation(format!("patch owner '{owner}' is not active"))
+            })?;
+            let union = collect_sorted_targets([existing.script_overrides.as_slice(), patches]);
+            existing.script_overrides = patches.to_vec();
+            union
+        };
+        guard.generation = next_gen;
+        guard.snapshot = Arc::new(build_snapshot(&guard.active, next_gen));
+        Ok(affected)
+    }
+
+    /// Publish `owner`'s script override layer even when `owner` was never activated with declarative
+    /// patches (a script-only mod), or replace it when `owner` is already active.
+    pub fn set_script_overrides(
+        &self,
+        owner: &str,
+        patches: &[ResourcePatchDefinition],
+    ) -> Result<Vec<Tgi>, ModError> {
+        validate_owner(owner)?;
+        {
+            let guard = self.read_inner();
+            if guard.active.contains_key(owner) {
+                drop(guard);
+                return self.replace_script_overrides(owner, patches);
+            }
+        }
+        let mut guard = self.write_inner();
+        if guard.active.contains_key(owner) {
+            let next_gen = next_generation(guard.generation)?;
+            let affected = {
+                let existing = guard.active.get_mut(owner).expect("checked above");
+                let union = collect_sorted_targets([existing.script_overrides.as_slice(), patches]);
+                existing.script_overrides = patches.to_vec();
+                union
+            };
+            guard.generation = next_gen;
+            guard.snapshot = Arc::new(build_snapshot(&guard.active, next_gen));
+            return Ok(affected);
+        }
+        let sequence = guard.next_sequence;
+        let next_gen = next_generation(guard.generation)?;
+        let next_seq = next_sequence_number(guard.next_sequence)?;
+        let affected = collect_sorted_targets([patches]);
+        guard.active.insert(
+            owner.to_string(),
+            OwnedPatchSet {
+                sequence,
+                patches: Vec::new(),
+                script_overrides: patches.to_vec(),
+            },
+        );
+        guard.next_sequence = next_seq;
+        guard.generation = next_gen;
+        guard.snapshot = Arc::new(build_snapshot(&guard.active, next_gen));
+        Ok(affected)
+    }
+
+    /// Clear only `owner`'s script override layer, preserving its declarative patches.
+    pub fn clear_script_overrides(&self, owner: &str) -> Result<Vec<Tgi>, ModError> {
+        validate_owner(owner)?;
+        let mut guard = self.write_inner();
+        let next_gen = next_generation(guard.generation)?;
+        let affected = {
+            let existing = guard.active.get_mut(owner).ok_or_else(|| {
+                ModError::PatchValidation(format!("patch owner '{owner}' is not active"))
+            })?;
+            let affected = collect_sorted_targets([existing.script_overrides.as_slice()]);
+            existing.script_overrides.clear();
+            affected
+        };
+        guard.generation = next_gen;
+        guard.snapshot = Arc::new(build_snapshot(&guard.active, next_gen));
+        Ok(affected)
+    }
+
+    /// Borrow a copy of `owner`'s current script override layer.
+    pub fn script_overrides_for_owner(&self, owner: &str) -> Vec<ResourcePatchDefinition> {
+        self.read_inner()
+            .active
+            .get(owner)
+            .map_or_else(Vec::new, |owned| owned.script_overrides.clone())
+    }
+
     /// Obtain a shared handle to the latest committed [`PatchRegistrySnapshot`].
     pub fn current(&self) -> Arc<PatchRegistrySnapshot> {
         Arc::clone(&self.read_inner().snapshot)
@@ -227,13 +305,52 @@ impl PatchRegistry {
         self.read_inner().active.contains_key(owner)
     }
 
+    /// Return the monotonic activation sequence assigned to an active `owner`, if registered.
+    ///
+    /// Snapshot patch lists sort by `(sequence, owner)`, so later-enabled owners always win
+    /// conflicts; callers resolving parallel per-owner state use the same ordering key.
+    pub fn owner_sequence(&self, owner: &str) -> Option<u64> {
+        self.read_inner()
+            .active
+            .get(owner)
+            .map(|owned| owned.sequence)
+    }
+
     /// Return the current committed registry generation.
     pub fn generation(&self) -> u64 {
         self.read_inner().generation
     }
 }
 
-fn collect_sorted_targets<'a>(slices: impl IntoIterator<Item = &'a [ResourcePatchDefinition]>) -> Vec<Tgi> {
+/// Reject empty patch owner identifiers.
+fn validate_owner(owner: &str) -> Result<(), ModError> {
+    if owner.is_empty() {
+        Err(ModError::PatchValidation(
+            "patch owner must not be empty".into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Advance a registry/generation counter with overflow detection.
+fn next_generation(generation: u64) -> Result<u64, ModError> {
+    generation
+        .checked_add(1)
+        .ok_or_else(|| ModError::PatchValidation("patch generation exhausted".into()))
+}
+
+/// Advance an activation sequence counter with overflow detection.
+fn next_sequence_number(sequence: u64) -> Result<u64, ModError> {
+    sequence
+        .checked_add(1)
+        .ok_or_else(|| ModError::PatchValidation("patch sequence exhausted".into()))
+}
+
+/// Collect canonical sorted target TGIs from one or more patch slice groups.
+fn collect_sorted_targets<'a>(
+    slices: impl IntoIterator<Item = &'a [ResourcePatchDefinition]>,
+) -> Vec<Tgi> {
     let mut set = HashSet::new();
     for slice in slices {
         for patch in slice {
@@ -245,10 +362,22 @@ fn collect_sorted_targets<'a>(slices: impl IntoIterator<Item = &'a [ResourcePatc
     out
 }
 
-fn build_snapshot(active: &HashMap<String, OwnedPatchSet>, generation: u64) -> PatchRegistrySnapshot {
+/// Build an immutable snapshot merging each owner's declarative layer followed by its script layer.
+fn build_snapshot(
+    active: &HashMap<String, OwnedPatchSet>,
+    generation: u64,
+) -> PatchRegistrySnapshot {
+    let mut owners: Vec<(&String, &OwnedPatchSet)> = active.iter().collect();
+    owners.sort_by(|left, right| {
+        left.1
+            .sequence
+            .cmp(&right.1.sequence)
+            .then_with(|| left.0.cmp(right.0))
+    });
+
     let mut grouped: BTreeMap<(u32, u32, u32), (Tgi, Vec<RegisteredPatch>)> = BTreeMap::new();
-    for (owner, owned) in active {
-        for patch in &owned.patches {
+    for (owner, owned) in owners {
+        for patch in owned.patches.iter().chain(owned.script_overrides.iter()) {
             grouped
                 .entry(tgi_key(patch.target))
                 .or_insert_with(|| (patch.target, Vec::new()))
@@ -264,7 +393,12 @@ fn build_snapshot(active: &HashMap<String, OwnedPatchSet>, generation: u64) -> P
     let mut patches_by_target = HashMap::with_capacity(grouped.len());
     let mut conflicts = Vec::new();
     for (_, (target, mut list)) in grouped {
-        list.sort_by(|a, b| a.sequence.cmp(&b.sequence).then_with(|| a.owner.cmp(&b.owner)));
+        // Stable sort preserves declarative-before-script order for entries of the same owner.
+        list.sort_by(|a, b| {
+            a.sequence
+                .cmp(&b.sequence)
+                .then_with(|| a.owner.cmp(&b.owner))
+        });
         let mut previous_owners: HashMap<u32, String> = HashMap::new();
         for reg in &list {
             for prop in &reg.patch.properties {
@@ -290,89 +424,4 @@ fn build_snapshot(active: &HashMap<String, OwnedPatchSet>, generation: u64) -> P
         patches_by_target,
         conflicts,
     }
-}
-
-/// Evaluate one arithmetic [`PatchOperation`] over a finite IEEE-754 `f32` value.
-pub fn apply_float_operation(
-    current: f32,
-    operation: PatchOperation,
-    operand: f32,
-) -> Result<f32, ModError> {
-    if !current.is_finite() || !operand.is_finite() {
-        return Err(ModError::PatchValidation(
-            "float patch operands must be finite".into(),
-        ));
-    }
-    let result = match operation {
-        PatchOperation::Set => operand,
-        PatchOperation::Add => current + operand,
-        PatchOperation::Subtract => current - operand,
-        PatchOperation::Multiply => current * operand,
-        PatchOperation::Divide => {
-            if operand == 0.0 {
-                return Err(ModError::PatchValidation(
-                    "divide patch cannot use zero".into(),
-                ));
-            }
-            current / operand
-        }
-    };
-    if !result.is_finite() {
-        return Err(ModError::PatchValidation(
-            "float patch produced non-finite result".into(),
-        ));
-    }
-    Ok(result)
-}
-
-/// Apply an ordered slice of [`RegisteredPatch`] entries against a validated runtime PROP record vector.
-///
-/// Requires `vanilla` to pass [`validate_runtime_property_table`], resolves each patched property via
-/// binary search, checks [`SCALAR_FLOAT_METADATA`], and guarantees finite output bit patterns.
-pub fn apply_patch_sequence(
-    target: Tgi,
-    vanilla: &[RuntimePropertyRecord],
-    patches: &[RegisteredPatch],
-) -> Result<Vec<RuntimePropertyRecord>, ModError> {
-    if validate_runtime_property_table(vanilla, vanilla.len()) != RuntimeTableStatus::Valid {
-        return Err(ModError::PatchValidation(
-            "vanilla runtime property table failed count or strict-sort validation".into(),
-        ));
-    }
-    let mut candidate = vanilla.to_vec();
-    for registered in patches {
-        if registered.owner.is_empty() || registered.patch.target != target {
-            return Err(ModError::PatchValidation(
-                "registered patch ownership or target does not match".into(),
-            ));
-        }
-        for prop_patch in &registered.patch.properties {
-            let idx = candidate
-                .binary_search_by_key(&prop_patch.property_id, |entry| entry.id)
-                .map_err(|_| {
-                    ModError::PatchValidation(format!(
-                        "mod '{}' targets missing property 0x{:08X} on {target}",
-                        registered.owner, prop_patch.property_id
-                    ))
-                })?;
-            let record = &mut candidate[idx];
-            if prop_patch.value_type != PropertyValueType::Float
-                || record.metadata != SCALAR_FLOAT_METADATA
-            {
-                return Err(ModError::PatchValidation(format!(
-                    "mod '{}' targets property 0x{:08X} with incompatible runtime metadata 0x{:08X}",
-                    registered.owner, prop_patch.property_id, record.metadata
-                )));
-            }
-            let current = f32::from_bits(record.value_bits);
-            let updated =
-                apply_float_operation(current, prop_patch.operation, prop_patch.value).map_err(
-                    |err| {
-                        ModError::PatchValidation(format!("mod '{}': {err}", registered.owner))
-                    },
-                )?;
-            record.value_bits = updated.to_bits();
-        }
-    }
-    Ok(candidate)
 }

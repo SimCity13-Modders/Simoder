@@ -25,7 +25,23 @@ pub const SUPPORTED_GAME_VERSION: &str = "10.3.6.0";
 pub const SUPPORTED_GAME_FILE_SHA256: &str =
     "4e5f136a7bf58a52c4b97ed9c9a615a118d4a696e13aa8caa6a0a51fd4516d35";
 
+/// Verified lowercase SHA-256 digest of the retail `SimCity.exe` (`10.3.6.0`) raw on-disk `.text`
+/// section bytes (as stored in the PE file, `0x8EC200` bytes at file offset `0x400`).
+///
+/// [`crate::pe::BuildAssessment::text_sha256`] and `verified_retail_text` compare raw section bytes
+/// against this digest. It is deliberately distinct from [`SUPPORTED_GAME_TEXT_SHA256`], which is
+/// the loaded/relocated in-memory `.text` digest; comparing the raw disk hash to the loaded digest
+/// reports a false mismatch on the genuine retail executable.
+pub const SUPPORTED_GAME_DISK_TEXT_SHA256: &str =
+    "21f990de5c24ccaa6fc0ce14dc8a68f9bc2ddd232b5afcd573bc709b13b62654";
+
 /// Verified lowercase SHA-256 digest of the retail `SimCity.exe` (`10.3.6.0`) loaded `.text` section.
+///
+/// Host-side compatibility pin for the loaded/relocated in-memory `.text` identity, kept equal to
+/// `simoder_scripting::RETAIL_SIMCITY_TEXT_SHA256` by a test. Production host code does not read it:
+/// the build gate uses [`SUPPORTED_GAME_FILE_SHA256`] only, `pe.rs` reports raw on-disk `.text`
+/// against [`SUPPORTED_GAME_DISK_TEXT_SHA256`], and runtime snapshots in `simoder-scripting` use
+/// `RETAIL_SIMCITY_TEXT_SHA256`. It is not comparable to the raw on-disk `.text` digest.
 pub const SUPPORTED_GAME_TEXT_SHA256: &str =
     "d187c19201972abebcaa2fa5d8e38263d7a0b0fc3b6803d646636afb14c49d39";
 

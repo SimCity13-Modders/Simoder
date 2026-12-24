@@ -28,9 +28,7 @@ impl ModuleRange {
 
     /// Report whether `address` falls inside `[base, base + size)` without overflowing `u32`.
     pub const fn contains(self, address: u32) -> bool {
-        self.size > 0
-            && address >= self.base
-            && address.saturating_sub(self.base) < self.size
+        self.size > 0 && address >= self.base && address.saturating_sub(self.base) < self.size
     }
 }
 

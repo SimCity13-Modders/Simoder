@@ -1,4 +1,4 @@
-//! Integration tests for `simoder-core` central bounded logging pipeline (`2048` queue / `64` batch)
+//! Integration tests for `simoder-core` central bounded logging pipeline (`MAX_LOG_QUEUE_CAPACITY` queue / `LOG_DRAIN_BATCH_SIZE` batch)
 //! and `simoder-crash` `Simoder-OpenSCP` Backend <-> Frontend bridge observers (`BridgeTime`,
 //! 14-channel pre-limiter correlation, JSON diffs, `CaptureQualityReport`), `EAWebKitClient::DebugLog`,
 //! retail `SLDelta` v4 outer envelope decoding, `EA::Trace` descriptors, and rule telemetry (`CRASH-005`).
@@ -6,11 +6,12 @@
 use serde_json::json;
 use simoder_core::{
     DiagnosticLogPipeline, LOG_DRAIN_BATCH_SIZE, LogLevel, LogSourceType, MAX_CAPTURED_LOG_BYTES,
+    MAX_LOG_QUEUE_CAPACITY,
 };
 use simoder_crash::{
     BridgeChannel, BridgeCorrelationTracker, BridgeDirection, BridgePairingIssue, BridgeTime,
     CrashError, DEFAULT_BRIDGE_QUERY_QUOTA, EAWEBKIT_ADD_MESSAGE_TO_CONSOLE_RVA,
-    EaWebKitConsoleKind, RETAIL_EAWEBKIT_DLL_SHA256, RETAIL_EATRACE_SERVER_TRACE_VA,
+    EaWebKitConsoleKind, RETAIL_EATRACE_SERVER_TRACE_VA, RETAIL_EAWEBKIT_DLL_SHA256,
     RETAIL_EXE_SHARED_RET4_NOOP_RVA, RuleStreamContext, RuleTelemetryEvent,
     SLDELTA_RECORD_MAGIC_BE, SLDELTA_RETAIL_CONTAINER_VERSION, UI_EVENT_SPEED_CHANGED_ID,
     UI_SPEED_VALUE_PAUSED, capture_eawebkit_to_pipeline, decode_rule_action_header,
@@ -19,7 +20,7 @@ use simoder_crash::{
 use simoder_formats::DeveloperConsoleConfig;
 
 #[test]
-fn pipeline_enforces_2048_capacity_64_batch_drain_overflow_warning_and_console_filters() {
+fn pipeline_enforces_bounded_capacity_batch_drain_overflow_warning_and_console_filters() {
     let pipeline = DiagnosticLogPipeline::new();
     let console_cfg = DeveloperConsoleConfig {
         enabled: true,
@@ -27,9 +28,10 @@ fn pipeline_enforces_2048_capacity_64_batch_drain_overflow_warning_and_console_f
         capture_loader_logs: true,
         capture_mod_logs: true,
         level: LogLevel::Warning,
+        ..DeveloperConsoleConfig::default()
     };
 
-    for i in 0..2048 {
+    for i in 0..MAX_LOG_QUEUE_CAPACITY {
         let level = if i % 2 == 0 {
             LogLevel::Info
         } else {
@@ -46,12 +48,12 @@ fn pipeline_enforces_2048_capacity_64_batch_drain_overflow_warning_and_console_f
             "author.traffic",
             level,
             42,
-            &format!(r"Event {i} from C:\Users\dawid\SimCity")
+            &format!(r"Event {i} from C:\Users\alice\SimCity")
         ));
     }
-    assert_eq!(pipeline.len(), 2048);
+    assert_eq!(pipeline.len(), MAX_LOG_QUEUE_CAPACITY);
 
-    // 5 overflow events beyond 2048 must be dropped without blocking.
+    // 5 overflow events beyond the queue capacity must be dropped without blocking.
     for _ in 0..5 {
         assert!(!pipeline.push(
             9999,
@@ -102,7 +104,7 @@ fn output_debug_string_truncates_4096_bytes_and_eawebkit_parses_console_messages
         &pipeline,
         105,
         77,
-        r"JSError: game://localhost/resource/SCRUI_min.js (412): Uncaught TypeError at C:\Users\dawid\ui.js",
+        r"JSError: game://localhost/resource/SCRUI_min.js (412): Uncaught TypeError at C:\Users\alice\ui.js",
     );
     assert_eq!(js_err.kind, EaWebKitConsoleKind::JsError);
     assert_eq!(
@@ -110,7 +112,7 @@ fn output_debug_string_truncates_4096_bytes_and_eawebkit_parses_console_messages
         Some("game://localhost/resource/SCRUI_min.js")
     );
     assert_eq!(js_err.line, Some(412));
-    assert!(!js_err.message.contains("dawid"));
+    assert!(!js_err.message.contains("alice"));
 
     let js_warn = capture_eawebkit_to_pipeline(
         &pipeline,
@@ -174,13 +176,7 @@ fn bridge_correlation_tracker_routes_14_openscp_channels_and_preserves_mutations
             1000 + i as u64,
         ) {
             admitted_queries += 1;
-            assert!(tracker.record_response(
-                seq,
-                BridgeChannel::Query,
-                1001 + i as u64,
-                150,
-                true
-            ));
+            assert!(tracker.record_response(seq, BridgeChannel::Query, 1001 + i as u64, 150, true));
         }
     }
     assert_eq!(admitted_queries, DEFAULT_BRIDGE_QUERY_QUOTA);
@@ -214,7 +210,7 @@ fn bridge_correlation_tracker_routes_14_openscp_channels_and_preserves_mutations
     let rename_seq = tracker
         .record_request(
             "RequestGameData",
-            r#"UpdateBoxName/8/NoweMiasto/{"secret":"C:\Users\dawid"}"#,
+            r#"UpdateBoxName/8/NoweMiasto/{"secret":"C:\Users\alice"}"#,
             51960,
             Some(("author.ui-helper".into(), 1)),
             2300,
@@ -239,7 +235,7 @@ fn bridge_correlation_tracker_routes_14_openscp_channels_and_preserves_mutations
     assert_eq!(mutations[1].sequence, save_seq);
     assert_eq!(mutations[1].direction, BridgeDirection::NativeToUi);
     assert_eq!(mutations[1].duration_us, Some(205_000));
-    assert!(!mutations[2].operation.contains("dawid"));
+    assert!(!mutations[2].operation.contains("alice"));
     assert_eq!(mutations[2].operation, "UpdateBoxName/8/NoweMiasto");
 
     let quality = tracker.capture_quality();
@@ -362,20 +358,10 @@ fn openscp_bridge_time_distinguishes_stationary_clock_from_pause_and_diffs_conse
     let region_results = tracker.records(BridgeChannel::RegionResult);
     assert_eq!(region_results.len(), 2);
     assert_eq!(region_results[1].pairing_issue, None);
-    assert_eq!(
-        region_results[1].changed_paths,
-        vec!["$.name".to_owned()]
-    );
+    assert_eq!(region_results[1].changed_paths, vec!["$.name".to_owned()]);
 
     // Response with an unknown sequence is flagged as Unpaired.
-    tracker.record_response_with_value(
-        9999,
-        BridgeChannel::Region,
-        5130,
-        5_000,
-        true,
-        None,
-    );
+    tracker.record_response_with_value(9999, BridgeChannel::Region, 5130, 5_000, true, None);
     let region_results = tracker.records(BridgeChannel::RegionResult);
     assert_eq!(
         region_results[2].pairing_issue,

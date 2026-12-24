@@ -6,16 +6,37 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
-use std::sync::mpsc::{self, SyncSender};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{
+    AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
+use std::sync::mpsc::{self, SyncSender};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
+use windows_sys::Win32::Foundation::{GetLastError, POINT, RECT, SetLastError};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::System::Console::GetConsoleWindow;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, EnumWindows, GetClassNameW, GetClientRect, GetCursorPos,
+    GetPropW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    KillTimer, PostMessageW, RemovePropW, SetPropW, SetTimer, SetWindowPos, WNDPROC,
+};
+#[cfg(target_pointer_width = "64")]
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW};
+#[cfg(target_pointer_width = "32")]
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW};
 
 type Handle = *mut c_void;
 type Hwnd = *mut c_void;
+
+use crate::ui_sync_limits::{ui_sync_health_timeout_ms, ui_sync_interval_ms};
 
 const GWLP_WNDPROC: i32 = -4;
 const WM_DESTROY: u32 = 0x0002;
@@ -36,101 +57,20 @@ const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SIMODER_UI_TIMER_ID: usize = 0x534D_0001;
-const UI_SYNC_INTERVAL_MS: u32 = 250;
 /// `DWMWINDOWATTRIBUTE::DWMWA_WINDOW_CORNER_PREFERENCE` from Windows 11 `dwmapi.h`.
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 /// `DWM_WINDOW_CORNER_PREFERENCE::DWMWCP_DEFAULT` (0) and `DWMWCP_DONOTROUND` (1).
 const DWMWCP_DEFAULT: u32 = 0;
 const DWMWCP_DONOTROUND: u32 = 1;
 
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-type EnumWindowsProc = unsafe extern "system" fn(hwnd: Hwnd, lparam: isize) -> i32;
-type WndProcFn = unsafe extern "system" fn(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+type WndProcFn =
+    unsafe extern "system" fn(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
 type UiTickCallback = fn(usize);
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetConsoleWindow() -> Hwnd;
-    fn GetCurrentProcessId() -> u32;
-    fn GetCurrentThreadId() -> u32;
-    fn GetLastError() -> u32;
-    fn SetLastError(err: u32);
-}
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmSetWindowAttribute(
-        hwnd: Hwnd,
-        dw_attribute: u32,
-        pv_attribute: *const c_void,
-        cb_attribute: u32,
-    ) -> i32;
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn EnumWindows(lp_enum_func: EnumWindowsProc, lparam: isize) -> i32;
-    fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
-    fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
-    fn IsWindow(hwnd: Hwnd) -> i32;
-    fn IsWindowVisible(hwnd: Hwnd) -> i32;
-    fn GetWindowRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
-    fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
-    fn GetCursorPos(lp_point: *mut Point) -> i32;
-    fn SetWindowPos(
-        hwnd: Hwnd,
-        hwnd_insert_after: Hwnd,
-        x: i32,
-        y: i32,
-        cx: i32,
-        cy: i32,
-        u_flags: u32,
-    ) -> i32;
-    fn GetAsyncKeyState(v_key: i32) -> i16;
-    fn GetSystemMetrics(n_index: i32) -> i32;
-    fn SetCapture(hwnd: Hwnd) -> Hwnd;
-    fn ReleaseCapture() -> i32;
-    fn CallWindowProcW(
-        lp_prev_wnd_func: isize,
-        hwnd: Hwnd,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> isize;
-    fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-    fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
-    fn SetTimer(hwnd: Hwnd, n_id_event: usize, u_elapse: u32, lp_timer_func: Handle) -> usize;
-    fn KillTimer(hwnd: Hwnd, u_id_event: usize) -> i32;
-    fn SetPropW(hwnd: Hwnd, lp_string: *const u16, h_data: Handle) -> i32;
-    fn GetPropW(hwnd: Hwnd, lp_string: *const u16) -> Handle;
-    fn RemovePropW(hwnd: Hwnd, lp_string: *const u16) -> Handle;
-    #[cfg(target_pointer_width = "32")]
-    fn SetWindowLongW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
-    #[cfg(target_pointer_width = "32")]
-    fn GetWindowLongW(hwnd: Hwnd, n_index: i32) -> isize;
-    #[cfg(target_pointer_width = "64")]
-    fn SetWindowLongPtrW(hwnd: Hwnd, n_index: i32, dw_new_long: isize) -> isize;
-    #[cfg(target_pointer_width = "64")]
-    fn GetWindowLongPtrW(hwnd: Hwnd, n_index: i32) -> isize;
-}
 
 static PROP_NAME_W: OnceLock<Vec<u16>> = OnceLock::new();
 static CURRENT_HWND: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_BINDING_REVISION: AtomicU64 = AtomicU64::new(0);
+static FRAME_GEOMETRY_REVISION: AtomicU64 = AtomicU64::new(0);
 static CURRENT_TID: AtomicU32 = AtomicU32::new(0);
 static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static DISPATCH_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -154,7 +94,7 @@ fn dev_ui_overlay_state() -> &'static Mutex<DevUiOverlayHitState> {
 }
 
 fn client_norm_from_lparam(hwnd: Hwnd, lparam: isize) -> Option<[f32; 2]> {
-    let mut cr = Rect::default();
+    let mut cr = RECT::default();
     // SAFETY: Queries client bounds of the verified attached `HWND`.
     if unsafe { GetClientRect(hwnd, &mut cr) } == 0 {
         return None;
@@ -171,54 +111,196 @@ fn rect_contains(rect: [f32; 4], pos: [f32; 2]) -> bool {
 }
 static UI_TICK_CALLBACK: OnceLock<Mutex<Option<UiTickCallback>>> = OnceLock::new();
 static PENDING_JS_EVALS: OnceLock<Mutex<VecDeque<PendingJsEval>>> = OnceLock::new();
-static PENDING_MOD_ACTIONS: Mutex<VecDeque<PendingModAction>> = Mutex::new(VecDeque::new());
+static PENDING_MOD_ACTIONS: Mutex<VecDeque<PendingGameThreadCall<()>>> =
+    Mutex::new(VecDeque::new());
+static PENDING_GAME_OPERATIONS: Mutex<VecDeque<PendingGameThreadCall<String>>> =
+    Mutex::new(VecDeque::new());
 
-struct PendingModAction {
-    id: String,
-    enabled: bool,
+/// A closure queued to run on the owning game thread with a bounded, cancellable reply.
+struct PendingGameThreadCall<R> {
+    run: Box<dyn FnOnce() -> Result<R, String> + Send>,
     state: Arc<AtomicU8>,
-    reply: SyncSender<Result<(), String>>,
+    reply: SyncSender<Result<R, String>>,
 }
 
-/// Dispatch a host mod toggle to the game thread, canceling it if it has not started on timeout.
-pub(crate) fn set_mod_enabled_on_game_thread(id: &str, enabled: bool) -> Result<(), String> {
+/// Dispatch `run` to the owning game thread, or run it inline when already on that thread.
+fn dispatch_to_game_thread<R: Send + 'static>(
+    queue: &Mutex<VecDeque<PendingGameThreadCall<R>>>,
+    limit: usize,
+    op_name: &str,
+    timeout: Duration,
+    run: impl FnOnce() -> Result<R, String> + Send + 'static,
+) -> Result<R, String> {
     if DISPATCH_CLOSED.load(Ordering::Acquire) || CURRENT_HWND.load(Ordering::Acquire) == 0 {
         return Err("game window dispatch is not ready".into());
     }
     // SAFETY: `GetCurrentThreadId` has no preconditions and is safe to call from any thread.
     if unsafe { GetCurrentThreadId() } == CURRENT_TID.load(Ordering::Acquire) {
-        return crate::win32_ui_sync::set_mod_enabled_from_host(id, enabled);
+        return run();
     }
     let (tx, rx) = mpsc::sync_channel(1);
     let state = Arc::new(AtomicU8::new(0));
     {
-        let mut queue = PENDING_MOD_ACTIONS.lock();
-        if DISPATCH_CLOSED.load(Ordering::Acquire) || queue.len() >= 32 {
+        let mut queue = queue.lock();
+        if DISPATCH_CLOSED.load(Ordering::Acquire) || queue.len() >= limit {
             return Err("game window dispatch is closed or busy".into());
         }
-        queue.push_back(PendingModAction { id: id.into(), enabled, state: Arc::clone(&state), reply: tx });
+        queue.push_back(PendingGameThreadCall {
+            run: Box::new(run),
+            state: Arc::clone(&state),
+            reply: tx,
+        });
     }
     wake_ui_dispatch();
-    match rx.recv_timeout(Duration::from_secs(15)) {
+    match rx.recv_timeout(timeout) {
         Ok(result) => result,
-        Err(_) if state.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire).is_ok() => Err("mod action timed out before execution".into()),
-        Err(_) => Err("mod action timed out after starting; outcome is unknown".into()),
+        Err(_)
+            if state
+                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok() =>
+        {
+            Err(format!("{op_name} timed out before execution"))
+        }
+        Err(_) => Err(format!(
+            "{op_name} timed out after starting; outcome is unknown"
+        )),
     }
 }
 
-fn drain_mod_actions() {
+/// Run every queued [`PendingGameThreadCall`] on the owning game thread.
+fn drain_game_thread_calls<R: Send + 'static>(queue: &Mutex<VecDeque<PendingGameThreadCall<R>>>) {
     loop {
-        let Some(action) = PENDING_MOD_ACTIONS.lock().pop_front() else { break; };
-        if action.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            let result = crate::win32_ui_sync::set_mod_enabled_from_host(&action.id, action.enabled);
-            let _ = action.reply.send(result);
+        let Some(call) = queue.lock().pop_front() else {
+            break;
+        };
+        if call
+            .state
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let result = (call.run)();
+            let _ = call.reply.send(result);
         }
     }
+}
+
+/// Reject every queued call on shutdown without running it.
+fn reject_game_thread_calls<R: Send>(queue: &Mutex<VecDeque<PendingGameThreadCall<R>>>) {
+    for call in queue.lock().drain(..) {
+        let _ = call.reply.send(Err("window dispatch shutting down".into()));
+    }
+}
+
+/// Dispatch a host mod toggle to the game thread, canceling it if it has not started on timeout.
+pub(crate) fn set_mod_enabled_on_game_thread(id: &str, enabled: bool) -> Result<(), String> {
+    let id = id.to_string();
+    dispatch_to_game_thread(
+        &PENDING_MOD_ACTIONS,
+        32,
+        "mod action",
+        Duration::from_secs(15),
+        move || crate::win32_ui_sync::set_mod_enabled_from_host(&id, enabled),
+    )
+}
+
+/// Dispatch a host debug-tool overlay install to the game thread, canceling it if not started on timeout.
+pub(crate) fn install_debug_tool_overlay_on_game_thread(
+    category: u32,
+    ui_category: u32,
+) -> Result<String, String> {
+    dispatch_to_game_thread(
+        &PENDING_GAME_OPERATIONS,
+        8,
+        "debug-tool overlay install",
+        Duration::from_secs(15),
+        move || crate::win32_ui_sync::install_debug_tool_overlay(category, ui_category),
+    )
+}
+
+/// Run a host-owned operation on the bound game thread with cancellation before execution.
+pub(crate) fn run_game_operation(
+    script: &'static str,
+    request: &str,
+    timeout_ms: u32,
+) -> Result<String, String> {
+    let request = request.to_owned();
+    run_game_operation_job(timeout_ms, move |view| view.evaluate(script, &request))
+}
+
+/// Exact game window generation captured by an accepted game-thread job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GameOperationView {
+    window: usize,
+    revision: u64,
+}
+
+impl GameOperationView {
+    /// Capture the current window binding and its revision for a deferred operation.
+    pub(crate) fn snapshot() -> Self {
+        Self {
+            revision: WINDOW_BINDING_REVISION.load(Ordering::Acquire),
+            window: current_bound_window(),
+        }
+    }
+
+    /// Check the exact binding without requiring the caller to own the window thread.
+    pub(crate) fn is_bound(&self) -> bool {
+        self.window != 0
+            && current_bound_window() == self.window
+            && WINDOW_BINDING_REVISION.load(Ordering::Acquire) == self.revision
+            && !DISPATCH_CLOSED.load(Ordering::Acquire)
+    }
+
+    /// Identify the current client geometry, independently of the underlying window lifetime.
+    pub(crate) fn frame_geometry_revision() -> u64 {
+        FRAME_GEOMETRY_REVISION.load(Ordering::Acquire)
+    }
+
+    /// Check that the renderer targets the currently bound window.
+    pub(crate) fn matches_window(&self, window: usize) -> bool {
+        self.window == window && self.is_bound()
+    }
+
+    /// Validate the binding and owning thread before using the live game view.
+    pub(crate) fn is_current(&self) -> bool {
+        self.is_bound()
+            // SAFETY: Reading the calling thread ID has no preconditions.
+            && unsafe { GetCurrentThreadId() } == CURRENT_TID.load(Ordering::Acquire)
+    }
+
+    /// Evaluate on the captured binding without queuing through a replacement window.
+    pub(crate) fn evaluate(&self, script: &str, request: &str) -> Result<String, String> {
+        if !self.is_current() {
+            return Err("game window binding changed before execution".into());
+        }
+        crate::eawebkit_bridge::eval_active_view_script(self.window, script, request)
+    }
+}
+
+/// Submit a bounded game operation against the current window binding.
+pub(crate) fn run_game_operation_job(
+    timeout_ms: u32,
+    run: impl FnOnce(GameOperationView) -> Result<String, String> + Send + 'static,
+) -> Result<String, String> {
+    let view = GameOperationView::snapshot();
+    dispatch_to_game_thread(
+        &PENDING_GAME_OPERATIONS,
+        8,
+        "game operation",
+        Duration::from_millis(u64::from(timeout_ms)),
+        move || {
+            if !view.is_current() {
+                return Err("game window binding changed before execution".into());
+            }
+            run(view)
+        },
+    )
 }
 
 struct PendingJsEval {
     script: String,
     arg: String,
+    cached: bool,
     reply: SyncSender<Result<String, String>>,
 }
 
@@ -232,16 +314,35 @@ fn drain_pending_js_evals(hwnd_val: usize) {
         let Some(req) = next else {
             break;
         };
-        let res = crate::eawebkit_bridge::eval_active_view_script(hwnd_val, &req.script, &req.arg);
+        let res = if req.cached {
+            crate::eawebkit_bridge::eval_active_view_script_cached(hwnd_val, &req.script, &req.arg)
+        } else {
+            crate::eawebkit_bridge::eval_active_view_script(hwnd_val, &req.script, &req.arg)
+        };
         let _ = req.reply.send(res);
     }
 }
 
 /// Evaluate a strict-ES5 JS function on the verified game window owning thread (`WM_APP_SIMODER_SYNC`).
-pub fn eval_js_on_game_thread(
+pub fn eval_js_on_game_thread(script: &str, arg: &str, timeout_ms: u32) -> Result<String, String> {
+    eval_js_on_game_thread_inner(script, arg, timeout_ms, false)
+}
+
+/// Evaluate an approved `dev_ui` overlay with per-page function caching.
+#[allow(dead_code)]
+pub fn eval_dev_ui_on_game_thread(
     script: &str,
     arg: &str,
     timeout_ms: u32,
+) -> Result<String, String> {
+    eval_js_on_game_thread_inner(script, arg, timeout_ms, true)
+}
+
+fn eval_js_on_game_thread_inner(
+    script: &str,
+    arg: &str,
+    timeout_ms: u32,
+    cached: bool,
 ) -> Result<String, String> {
     if DISPATCH_CLOSED.load(Ordering::Acquire) {
         return Err("game window dispatch is closed".into());
@@ -254,12 +355,17 @@ pub fn eval_js_on_game_thread(
     // SAFETY: Queries current Win32 thread ID.
     let current_tid = unsafe { GetCurrentThreadId() };
     if current_tid == tid {
-        return crate::eawebkit_bridge::eval_active_view_script(hwnd_val, script, arg);
+        return if cached {
+            crate::eawebkit_bridge::eval_active_view_script_cached(hwnd_val, script, arg)
+        } else {
+            crate::eawebkit_bridge::eval_active_view_script(hwnd_val, script, arg)
+        };
     }
     let (tx, rx) = mpsc::sync_channel(1);
     pending_js_evals().lock().push_back(PendingJsEval {
         script: script.to_string(),
         arg: arg.to_string(),
+        cached,
         reply: tx,
     });
     wake_ui_dispatch();
@@ -270,10 +376,12 @@ pub fn eval_js_on_game_thread(
 
 fn prop_name() -> &'static [u16] {
     PROP_NAME_W.get_or_init(|| {
-        "Simoder.Core.WindowAttachment.v2"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect()
+        match crate::win32_cstr::to_wide_null("Simoder.Core.WindowAttachment.v2") {
+            Ok(wide) => wide,
+            // The constant property name never contains NUL; an empty buffer keeps the
+            // OnceLock value well-formed if that invariant ever changed.
+            Err(_) => vec![0],
+        }
     })
 }
 
@@ -281,24 +389,28 @@ fn callback_slot() -> &'static Mutex<Option<UiTickCallback>> {
     UI_TICK_CALLBACK.get_or_init(|| Mutex::new(None))
 }
 
+// SAFETY: Caller guarantees `hwnd` is a live window handle and `val` is the appropriate 32-bit `GWLP_WNDPROC` function pointer.
 #[cfg(target_pointer_width = "32")]
 unsafe fn set_wnd_long(hwnd: Hwnd, index: i32, val: isize) -> isize {
     // SAFETY: Caller ensures valid `HWND` and 32-bit `GWLP_WNDPROC` target.
-    unsafe { SetWindowLongW(hwnd, index, val) }
+    unsafe { SetWindowLongW(hwnd, index, val as i32) as isize }
 }
 
+// SAFETY: Caller guarantees `hwnd` is a live window handle and `val` is the appropriate 64-bit `GWLP_WNDPROC` function pointer.
 #[cfg(target_pointer_width = "64")]
 unsafe fn set_wnd_long(hwnd: Hwnd, index: i32, val: isize) -> isize {
     // SAFETY: Caller ensures valid `HWND` and 64-bit `GWLP_WNDPROC` target.
     unsafe { SetWindowLongPtrW(hwnd, index, val) }
 }
 
+// SAFETY: Caller guarantees `hwnd` is a live window handle; `index` selects a valid window-long slot.
 #[cfg(target_pointer_width = "32")]
 unsafe fn get_wnd_long(hwnd: Hwnd, index: i32) -> isize {
     // SAFETY: Caller ensures valid `HWND`.
-    unsafe { GetWindowLongW(hwnd, index) }
+    unsafe { GetWindowLongW(hwnd, index) as isize }
 }
 
+// SAFETY: Caller guarantees `hwnd` is a live window handle; `index` selects a valid window-long slot.
 #[cfg(target_pointer_width = "64")]
 unsafe fn get_wnd_long(hwnd: Hwnd, index: i32) -> isize {
     // SAFETY: Caller ensures valid `HWND`.
@@ -312,6 +424,7 @@ impl Drop for ActiveCallGuard {
     }
 }
 
+// SAFETY: WndProc installed as the subclass router; Windows invokes it with a live `HWND`, message, and arguments on the owning thread, and only validated messages are forwarded.
 unsafe extern "system" fn router_wndproc(
     hwnd: Hwnd,
     msg: u32,
@@ -332,13 +445,20 @@ unsafe extern "system" fn router_wndproc(
         && unsafe { GetCurrentThreadId() } == CURRENT_TID.load(Ordering::Acquire);
 
     if attached {
+        if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_SIZE
+            || msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED
+        {
+            FRAME_GEOMETRY_REVISION.fetch_add(1, Ordering::AcqRel);
+        }
         if msg == WM_DESTROY || msg == WM_NCDESTROY {
             detach_bound_window(hwnd_val);
         } else if msg == WM_APP_SIMODER_SYNC || (msg == WM_TIMER && wparam == SIMODER_UI_TIMER_ID) {
             LAST_TICK_MS.store(crate::win32_console::unix_time_ms(), Ordering::Release);
             drain_pending_js_evals(hwnd_val);
-            drain_mod_actions();
-            if let Some(cb) = *callback_slot().lock() {
+            drain_game_thread_calls(&PENDING_MOD_ACTIONS);
+            drain_game_thread_calls(&PENDING_GAME_OPERATIONS);
+            let callback = *callback_slot().lock();
+            if let Some(cb) = callback {
                 cb(hwnd_val);
             }
             if msg == WM_APP_SIMODER_SYNC {
@@ -416,7 +536,8 @@ unsafe extern "system" fn router_wndproc(
     // SAFETY: Forwards message to captured original `WNDPROC` (or `DefWindowProcW`).
     let result = unsafe {
         if orig != 0 {
-            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+            let previous: WNDPROC = std::mem::transmute(orig);
+            CallWindowProcW(previous, hwnd, msg, wparam, lparam)
         } else {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -436,7 +557,7 @@ unsafe extern "system" fn router_wndproc(
         if let Some(rect) = overlay_rect {
             let sx = (lparam & 0xFFFF) as i16 as i32;
             let sy = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let mut wr = Rect::default();
+            let mut wr = RECT::default();
             // SAFETY: Queries bounding rectangle of the verified attached `HWND`.
             if unsafe { GetWindowRect(hwnd, &mut wr) } != 0 {
                 let w = (wr.right - wr.left).max(1) as f32;
@@ -468,6 +589,7 @@ pub fn set_modal_overlay_active(active: bool) {
 
 /// Track the normalized `[left, top, right, bottom]` rectangles of any active `dev_ui` overlay
 /// and its drag handle so `WM_NCHITTEST` and native Win32 drag capture operate smoothly.
+#[allow(dead_code)]
 pub fn set_dev_ui_overlay_rects(
     overlay_rect: Option<[f32; 4]>,
     drag_handle_rect: Option<[f32; 4]>,
@@ -478,6 +600,7 @@ pub fn set_dev_ui_overlay_rects(
 }
 
 /// Drain any accumulated normalized `(dx, dy)` drag delta produced by Win32 drag-handle capture.
+#[allow(dead_code)]
 pub fn take_dev_ui_drag_delta() -> Option<[f32; 2]> {
     let mut st = dev_ui_overlay_state().lock();
     let [dx, dy] = st.pending_delta;
@@ -536,6 +659,7 @@ pub fn find_primary_game_window() -> Option<usize> {
         best_area: i64,
     }
 
+    // SAFETY: `EnumWindows` callback invoked synchronously with the live `HWND` and the stack `Search` pointer passed as `lparam`.
     unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> i32 {
         // SAFETY: Stack pointer `&mut search` valid during synchronous `EnumWindows`.
         let search = unsafe { &mut *(lparam as *mut Search) };
@@ -569,7 +693,7 @@ pub fn find_primary_game_window() -> Option<usize> {
                 return 1;
             }
         }
-        let mut rc = Rect::default();
+        let mut rc = RECT::default();
         // SAFETY: Read outer window bounds.
         if unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
             return 1;
@@ -595,7 +719,7 @@ pub fn find_primary_game_window() -> Option<usize> {
     };
     // SAFETY: Synchronous `EnumWindows` over stack `Search`.
     unsafe {
-        let _ = EnumWindows(enum_cb, &mut search as *mut Search as isize);
+        let _ = EnumWindows(Some(enum_cb), &mut search as *mut Search as isize);
     }
     (search.best_hwnd != 0).then_some(search.best_hwnd)
 }
@@ -603,6 +727,17 @@ pub fn find_primary_game_window() -> Option<usize> {
 /// Return the currently bound primary game window `HWND`, or `0` when none is bound.
 pub fn current_bound_window() -> usize {
     CURRENT_HWND.load(Ordering::Acquire)
+}
+
+/// Whether the bound game window is currently minimized.
+///
+/// A minimized window cannot deliver a fresh presentation to the renderer capture path, so the
+/// capture reports `no_frame` instead of waiting for a frame the minimized game will not present.
+/// An obscured or occluded window is *not* minimized and keeps capturing normally.
+pub(crate) fn game_window_minimized() -> bool {
+    let window = current_bound_window();
+    // SAFETY: `IsIconic` only inspects the window state; an invalid or unused handle returns zero.
+    window != 0 && unsafe { IsIconic(window as Hwnd) } != 0
 }
 
 fn detach_bound_window(hwnd_val: usize) {
@@ -633,7 +768,7 @@ fn detach_bound_window(hwnd_val: usize) {
     }
 }
 
-/// Safely subclass `hwnd_val` once, stamp chain marker property, and start a 250ms UI sync timer.
+/// Safely subclass `hwnd_val` once, stamp chain marker property, and start the configured UI sync timer.
 pub fn bind_game_window(hwnd_val: usize) -> bool {
     if hwnd_val == 0 || DISPATCH_CLOSED.load(Ordering::Acquire) {
         return false;
@@ -675,9 +810,10 @@ pub fn bind_game_window(hwnd_val: usize) -> bool {
         }
         ORIGINAL_WNDPROC.store(prev, Ordering::Release);
         CURRENT_TID.store(tid, Ordering::Release);
+        WINDOW_BINDING_REVISION.fetch_add(1, Ordering::AcqRel);
         CURRENT_HWND.store(hwnd_val, Ordering::Release);
         LAST_TICK_MS.store(crate::win32_console::unix_time_ms(), Ordering::Release);
-        let _ = SetTimer(hwnd, SIMODER_UI_TIMER_ID, UI_SYNC_INTERVAL_MS, null_mut());
+        let _ = SetTimer(hwnd, SIMODER_UI_TIMER_ID, ui_sync_interval_ms(), None);
         let _ = PostMessageW(hwnd, WM_APP_SIMODER_SYNC, 0, 0);
         true
     }
@@ -698,7 +834,7 @@ pub fn ensure_window_dispatch_healthy(hwnd_val: usize) -> Option<&'static str> {
     }
     let now_ms = crate::win32_console::unix_time_ms();
     let last_ms = LAST_TICK_MS.load(Ordering::Acquire);
-    if now_ms.saturating_sub(last_ms) < 1500 {
+    if now_ms.saturating_sub(last_ms) < u64::from(ui_sync_health_timeout_ms()) {
         return None;
     }
     // SAFETY: Queries current `GWLP_WNDPROC` on a verified live `HWND`.
@@ -715,11 +851,21 @@ pub fn ensure_window_dispatch_healthy(hwnd_val: usize) -> Option<&'static str> {
     }
     // SAFETY: Re-arms `SIMODER_UI_TIMER_ID` and posts an immediate wake on the verified `HWND`.
     unsafe {
-        let _ = SetTimer(hwnd, SIMODER_UI_TIMER_ID, UI_SYNC_INTERVAL_MS, null_mut());
+        let _ = SetTimer(hwnd, SIMODER_UI_TIMER_ID, ui_sync_interval_ms(), None);
         let _ = PostMessageW(hwnd, WM_APP_SIMODER_SYNC, 0, 0);
     }
     LAST_TICK_MS.store(now_ms, Ordering::Release);
-    Some("timer re-armed")
+    static LAST_REARM_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    let prev_log = LAST_REARM_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_log) >= 15_000
+        && LAST_REARM_LOG_MS
+            .compare_exchange(prev_log, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        Some("timer re-armed")
+    } else {
+        None
+    }
 }
 
 /// Enqueue an immediate UI sync message onto the subclassed game window thread.
@@ -733,14 +879,18 @@ pub fn wake_ui_dispatch() {
     }
 }
 
-/// Detach our window hook if topmost, stop timers, and reject further UI callbacks.
-pub fn shutdown_window_dispatch() {
+/// Prevent further game dispatch without waiting on locks that the faulting thread may hold.
+pub(crate) fn stop_window_dispatch_after_fault() {
     DISPATCH_CLOSED.store(true, Ordering::Release);
     MODAL_OVERLAY_ACTIVE.store(false, Ordering::Release);
+}
+
+/// Detach our window hook if topmost, stop timers, and reject further UI callbacks.
+pub fn shutdown_window_dispatch() {
+    stop_window_dispatch_after_fault();
     *callback_slot().lock() = None;
-    for action in PENDING_MOD_ACTIONS.lock().drain(..) {
-        let _ = action.reply.send(Err("window dispatch shutting down".into()));
-    }
+    reject_game_thread_calls(&PENDING_MOD_ACTIONS);
+    reject_game_thread_calls(&PENDING_GAME_OPERATIONS);
     {
         let mut queue = pending_js_evals().lock();
         while let Some(req) = queue.pop_front() {
@@ -772,7 +922,11 @@ pub(crate) fn set_window_sharp_corners(hwnd: usize, sharp: bool) {
         return;
     }
     let raw = hwnd as Hwnd;
-    let pref = if sharp { DWMWCP_DONOTROUND } else { DWMWCP_DEFAULT };
+    let pref = if sharp {
+        DWMWCP_DONOTROUND
+    } else {
+        DWMWCP_DEFAULT
+    };
     // SAFETY: `raw` is verified to be a live window via `IsWindow` before passing a valid 4-byte `u32` attribute.
     unsafe {
         if IsWindow(raw) != 0 {
@@ -801,7 +955,7 @@ pub(crate) fn is_primary_mouse_button_down() -> bool {
 
 /// Return the current cursor position in screen coordinates.
 pub(crate) fn query_cursor_screen_pos() -> Option<(i32, i32)> {
-    let mut pt = Point::default();
+    let mut pt = POINT::default();
     // SAFETY: `pt` is a valid stack-allocated `POINT` struct.
     if unsafe { GetCursorPos(&mut pt) } != 0 {
         Some((pt.x, pt.y))
@@ -816,7 +970,7 @@ pub(crate) fn query_window_outer_pos(hwnd_val: usize) -> Option<(i32, i32)> {
         return None;
     }
     let raw = hwnd_val as Hwnd;
-    let mut rect = Rect::default();
+    let mut rect = RECT::default();
     // SAFETY: `raw` is verified to be a live window via `IsWindow` before querying `GetWindowRect`.
     unsafe {
         if IsWindow(raw) != 0 && GetWindowRect(raw, &mut rect) != 0 {

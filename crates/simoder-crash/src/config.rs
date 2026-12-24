@@ -1,6 +1,8 @@
 //! Verified retail `SimCity.exe` and `EAWebKit.dll` diagnostic constants, bridge sampling quotas,
 //! and crash-report retention bounds.
 
+use std::sync::OnceLock;
+
 pub use simoder_core::{LOG_DRAIN_BATCH_SIZE, MAX_CAPTURED_LOG_BYTES, MAX_LOG_QUEUE_CAPACITY};
 
 /// Maximum number of stack frames recorded in a single [`crate::CrashReport`].
@@ -25,7 +27,10 @@ pub const BOOTSTRAP_LOG_RELATIVE_PATH: &str = "logs/proxy-bootstrap.log";
 pub const CRASH_REPORTS_RELATIVE_DIR: &str = "crashes";
 
 /// Per-channel capacity for bounded UI/native bridge correlation queues (`Simoder-OpenSCP` `native_agent.js`).
-pub const MAX_BRIDGE_CHANNEL_QUEUE: usize = 128;
+///
+/// A memory-safety bound on the retained correlation records; 1 024 records leave ample headroom
+/// for burst traffic while the underlying bridge still reports dropped counts on overflow.
+pub const MAX_BRIDGE_CHANNEL_QUEUE: usize = 1024;
 
 /// Default per-window admission quota for ordinary `PostGameCommand` and general bridge channels (`80/s`).
 pub const DEFAULT_BRIDGE_COMMAND_QUOTA: usize = 80;
@@ -54,6 +59,85 @@ pub const BRIDGE_CLOCK_MAX_AGE_MS: u64 = 5_000;
 
 /// Minimum stationary duration in milliseconds (`3000 ms`) before `BridgeTime::advancing` reports `Some(false)`.
 pub const BRIDGE_CLOCK_STALL_MS: i64 = 3_000;
+
+/// Environment override for [`BridgeObserverLimits::clock_max_age_ms`] (`100..=120000`).
+pub const BRIDGE_CLOCK_MAX_AGE_MS_ENV: &str = "SIMODER_BRIDGE_CLOCK_MAX_AGE_MS";
+/// Environment override for [`BridgeObserverLimits::clock_stall_ms`] (`50..=120000`).
+pub const BRIDGE_CLOCK_STALL_MS_ENV: &str = "SIMODER_BRIDGE_CLOCK_STALL_MS";
+/// Environment override for [`BridgeObserverLimits::channel_queue`] (`16..=65536`).
+pub const MAX_BRIDGE_CHANNEL_QUEUE_ENV: &str = "SIMODER_BRIDGE_CHANNEL_QUEUE";
+/// Safety floor for the configured clock sample age (`100 ms`).
+pub const MIN_BRIDGE_CLOCK_MAX_AGE_MS: u64 = 100;
+/// Safety ceiling for the configured clock sample age (`120 s`).
+pub const MAX_BRIDGE_CLOCK_MAX_AGE_MS: u64 = 120_000;
+/// Safety floor for the configured stationary stall window (`50 ms`).
+pub const MIN_BRIDGE_CLOCK_STALL_MS: i64 = 50;
+/// Safety ceiling for the configured stationary stall window (`120 s`).
+pub const MAX_BRIDGE_CLOCK_STALL_MS: i64 = 120_000;
+/// Safety floor for the configured per-channel correlation queue (`16` records).
+pub const MIN_BRIDGE_CHANNEL_QUEUE: usize = 16;
+/// Safety ceiling for the configured per-channel correlation queue (`65 536` records).
+pub const MAX_BRIDGE_CHANNEL_QUEUE_SAFETY: usize = 65_536;
+
+/// Effective bridge-observer timing and queue limits for this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeObserverLimits {
+    /// Maximum age of a `periodTimes/0` sample used to annotate bridge rows.
+    pub clock_max_age_ms: u64,
+    /// Minimum stationary duration before the clock reports paused.
+    pub clock_stall_ms: i64,
+    /// Per-channel retained correlation record capacity.
+    pub channel_queue: usize,
+}
+
+impl Default for BridgeObserverLimits {
+    fn default() -> Self {
+        Self {
+            clock_max_age_ms: BRIDGE_CLOCK_MAX_AGE_MS,
+            clock_stall_ms: BRIDGE_CLOCK_STALL_MS,
+            channel_queue: MAX_BRIDGE_CHANNEL_QUEUE,
+        }
+    }
+}
+
+impl BridgeObserverLimits {
+    /// Resolve limits from explicit override strings; absent or invalid values use the defaults
+    /// and accepted values clamp to the documented safety ranges.
+    pub fn from_values(max_age: Option<&str>, stall: Option<&str>, queue: Option<&str>) -> Self {
+        let defaults = Self::default();
+        Self {
+            clock_max_age_ms: max_age
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .map_or(defaults.clock_max_age_ms, |value| {
+                    value.clamp(MIN_BRIDGE_CLOCK_MAX_AGE_MS, MAX_BRIDGE_CLOCK_MAX_AGE_MS)
+                }),
+            clock_stall_ms: stall
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+                .map_or(defaults.clock_stall_ms, |value| {
+                    value.clamp(MIN_BRIDGE_CLOCK_STALL_MS, MAX_BRIDGE_CLOCK_STALL_MS)
+                }),
+            channel_queue: queue
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .map_or(defaults.channel_queue, |value| {
+                    value.clamp(MIN_BRIDGE_CHANNEL_QUEUE, MAX_BRIDGE_CHANNEL_QUEUE_SAFETY)
+                }),
+        }
+    }
+
+    /// Resolve limits from the process environment.
+    pub fn from_env() -> Self {
+        let max_age = std::env::var(BRIDGE_CLOCK_MAX_AGE_MS_ENV).ok();
+        let stall = std::env::var(BRIDGE_CLOCK_STALL_MS_ENV).ok();
+        let queue = std::env::var(MAX_BRIDGE_CHANNEL_QUEUE_ENV).ok();
+        Self::from_values(max_age.as_deref(), stall.as_deref(), queue.as_deref())
+    }
+}
+
+/// Effective process-lifetime bridge observer limits (environment read once).
+pub fn bridge_observer_limits() -> BridgeObserverLimits {
+    static LIMITS: OnceLock<BridgeObserverLimits> = OnceLock::new();
+    *LIMITS.get_or_init(BridgeObserverLimits::from_env)
+}
 
 /// Retail UI event ID (`182429322`) emitted on simulation speed / pause state changes (`BridgeTime`).
 pub const UI_EVENT_SPEED_CHANGED_ID: u64 = 182_429_322;
@@ -154,3 +238,25 @@ pub const SLDELTA_RETAIL_CONTAINER_VERSION: u32 = 4;
 
 /// Retail `SLDelta` record header magic (`0xFF020300`, big-endian `u32` at each record boundary).
 pub const SLDELTA_RECORD_MAGIC_BE: u32 = 0xFF02_0300;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_observer_limits_default_and_clamp() {
+        assert_eq!(
+            BridgeObserverLimits::from_values(None, None, None),
+            BridgeObserverLimits::default()
+        );
+        let raised = BridgeObserverLimits::from_values(Some("9000"), Some("4000"), Some("4096"));
+        assert_eq!(raised.clock_max_age_ms, 9_000);
+        assert_eq!(raised.clock_stall_ms, 4_000);
+        assert_eq!(raised.channel_queue, 4_096);
+        let clamped =
+            BridgeObserverLimits::from_values(Some("0"), Some("999999999"), Some("invalid"));
+        assert_eq!(clamped.clock_max_age_ms, MIN_BRIDGE_CLOCK_MAX_AGE_MS);
+        assert_eq!(clamped.clock_stall_ms, MAX_BRIDGE_CLOCK_STALL_MS);
+        assert_eq!(clamped.channel_queue, MAX_BRIDGE_CHANNEL_QUEUE);
+    }
+}

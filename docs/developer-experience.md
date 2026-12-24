@@ -7,16 +7,20 @@ OpenSCP fork. The retired standalone CLIs/importers and alpha migration workflow
 are no longer distributed. Its README documents current builds and installation.
 
 Simoder owns the integrated DLL, overlay, mod lifecycle, name resolver, package
-parsers and runtime diagnostics. `src/dev/runtime_diagnostics.*`
-publishes runtime evidence and stays in the loader. No developer executables or
-.NET payload are built or installed by this repository.
+parsers, and runtime crash/diagnostics reporting. It builds exactly one artifact, from the Cargo
+workspace, for the production target:
 
-`SC13_CORE_ONLY=ON` exposes the internal `Simoder::Core` source target with source API version 1.
-DevTools pins a clean Authoring checkout in `cmake/simoder-authoring.lock.cmake`.
-Authoring requires explicit prepared Simoder and Luau sources when loading Core.
-Core sources are compiled directly and are never copied into developer packages.
-The internal source target does not fetch ImGui/MinHook or install runtime files.
-Public script declarations have a separate canonical Simoder-SDK repository.
+First build needs network access or a populated Cargo git cache for the pinned OpenSCP
+revision shared by `dbpf`, `sc-properties`, `rw4` and `sc-map`; later `--offline` builds use
+that cache. The pin is temporary until OpenSCP publishes its map/transport crate on crates.io.
+
+```powershell
+cargo build -p simoder-d3d9 --target i686-pc-windows-msvc --offline
+```
+
+No developer executables.NET payload or separate build-system project is built or installed by this repository. The
+DevTools repositories own those artifacts and document their own builds. Public script declarations have
+a separate canonical Simoder-SDK repository.
 
 Runtime JSON retains `schemaVersion: 1`, atomic snapshots, verified PID,
 generation consistency and five-second freshness. Sharing an SDK version does

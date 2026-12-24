@@ -114,8 +114,8 @@ Full existing host regressions and production/fixture symbol segregation remain
 mandatory. Build/test success is not actual manager, native context, permission or
 gameplay acceptance. Runtime code/configuration/active instructions outside capture,
 shared byte-parser seams, build membership and isolated tests remain unchanged.
-Evidence and independent exact-candidate audit belong in `.analysis/u3fk-2026-10-16/`.
-VM, crash trials and PR #7 remain parked.
+Evidence and independent exact-candidate audit belong in ignored investigation evidence.
+VM, crash trials and pull request 7 remain parked.
 
 Filesystem qualification in this isolated unit is local NTFS on the tested Windows
 host. The legacy 64-bit file-information identity used here does not establish

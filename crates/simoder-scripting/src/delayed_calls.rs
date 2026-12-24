@@ -110,8 +110,13 @@ pub struct DueDelayedCall {
 
 #[derive(Debug, Clone)]
 enum TimerDeadline {
-    Real { due_at: Instant },
-    Simulation { remaining_ms: u64, on_no_city: DelayedCallPolicyOnNoCity },
+    Real {
+        due_at: Instant,
+    },
+    Simulation {
+        remaining_ms: u64,
+        on_no_city: DelayedCallPolicyOnNoCity,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -154,7 +159,9 @@ impl DelayedCallQueue {
         req: DelayedCallScheduleRequest,
     ) -> Result<(), ScriptError> {
         if req.call_id.is_empty() {
-            return Err(ScriptError::DelayedCallError("delayed call ID must not be empty".into()));
+            return Err(ScriptError::DelayedCallError(
+                "delayed call ID must not be empty".into(),
+            ));
         }
         if !req.delay_seconds.is_finite() || req.delay_seconds < 0.0 {
             return Err(ScriptError::DelayedCallError(format!(
@@ -176,7 +183,9 @@ impl DelayedCallQueue {
             DelayClock::Real => TimerDeadline::Real {
                 due_at: now_real
                     .checked_add(Duration::from_millis(delay_ms))
-                    .ok_or_else(|| ScriptError::DelayedCallError("real-time deadline overflow".into()))?,
+                    .ok_or_else(|| {
+                        ScriptError::DelayedCallError("real-time deadline overflow".into())
+                    })?,
             },
             DelayClock::Simulation => {
                 if matches!(sim_sample, SimulationClockSample::NoCity)
@@ -197,7 +206,11 @@ impl DelayedCallQueue {
 
         let key = (req.owner.mod_id.clone(), req.call_id.clone());
         if !self.entries.contains_key(&key) {
-            let owned = self.entries.keys().filter(|(o, _)| o == &req.owner.mod_id).count();
+            let owned = self
+                .entries
+                .keys()
+                .filter(|(o, _)| o == &req.owner.mod_id)
+                .count();
             if owned >= MAX_DELAYED_CALLS_PER_OWNER {
                 return Err(ScriptError::DelayedCallError(format!(
                     "owner '{}' reached maximum {} concurrent delayed calls",
@@ -247,9 +260,8 @@ impl DelayedCallQueue {
         sim_sample: SimulationClockSample,
         active_generations: &BTreeMap<String, VmGeneration>,
     ) -> Vec<DueDelayedCall> {
-        self.entries.retain(|_, e| {
-            active_generations.get(&e.owner.mod_id) == Some(&e.owner.generation)
-        });
+        self.entries
+            .retain(|_, e| active_generations.get(&e.owner.mod_id) == Some(&e.owner.generation));
         self.advance_simulation_timers(sim_sample);
 
         let mut due = Vec::new();
@@ -316,7 +328,8 @@ impl DelayedCallQueue {
                 self.last_sim_elapsed_ms = Some(sim_elapsed_ms);
                 if delta_ms > 0 {
                     for entry in self.entries.values_mut() {
-                        if let TimerDeadline::Simulation { remaining_ms, .. } = &mut entry.deadline {
+                        if let TimerDeadline::Simulation { remaining_ms, .. } = &mut entry.deadline
+                        {
                             *remaining_ms = remaining_ms.saturating_sub(delta_ms);
                         }
                     }

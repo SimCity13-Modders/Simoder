@@ -1,290 +1,291 @@
-# Roadmapa Simodera
+# Simoder Roadmap
 
-Aktualizacja zakresu Bety, 25 października 2026 r.:
-[rozszerzenia API skryptowego](architecture/beta-script-extensions.md) są wymaganym
-strumieniem funkcjonalnym. Obejmują PreHook/PostHook, OverrideFunction, GetFunction,
-GetReturn, własne zdarzenia, kontrolowane referencje/proxy między modami za zgodą
-użytkownika, DelayedCalls z dwoma zegarami, Utils i lokalizację z jawnymi fallbackami.
-Dokument zawiera rejestr decyzji H-001–H-014, plan implementacji i kryteria odbioru.
-To rozszerzenie celu Bety, bez automatycznej zmiany zakresu trwających U4/U5 ani
-stwierdzenia gotowości tych API. Nowy synchroniczny mechanizm między VM wymaga
-izolowanego PoC oraz niezależnego audytu przed implementacją produkcyjną.
-Pozostałe datowane stany poniżej zachowują swój historyczny zakres.
+Beta scope update, 25 October 2026:
+[script API extensions](architecture/beta-script-extensions.md) are a required
+functional stream. They cover PreHook/PostHook, OverrideFunction, GetFunction,
+GetReturn, custom events, user-approved controlled references/proxies between mods,
+DelayedCalls with two clocks, Utils and localization with explicit fallbacks.
+The document contains the H-001–H-014 decision register, the implementation plan and
+the acceptance criteria. This extends the Beta goal without automatically changing the
+scope of ongoing U4/U5 work or claiming that those APIs are ready. The new synchronous
+cross-VM mechanism requires an isolated PoC and an independent audit before production
+implementation. The other dated statuses below keep their historical scope.
 
-Stan odniesienia: **15 października 2026 r.**
+Reference state: **15 October 2026.**
 
-Celem jest publiczna Beta obejmująca loader, wymagany `base`, OpenSCP/ModStudio,
-opcjonalne DevTools oraz udokumentowany proces tworzenia i testowania modów.
-Roadmapa porządkuje uzgodnione cele i zależności. Nie jest zgodą na wdrożenie,
-publikację, zmianę uprawnień ani rozpoczęcie wszystkich wymienionych prac.
+The goal is a public Beta covering the loader, the required `base`, OpenSCP/ModStudio,
+optional DevTools and a documented mod authoring and testing process. The roadmap
+organizes agreed goals and dependencies. It is not approval to implement, publish,
+change permissions or start all the listed work.
 
-Nie ustalamy dat wydania przed kwalifikacją kluczowych możliwości silnika gry.
-Postęp mierzymy zamkniętymi kryteriami, dowodami, audytem i akceptacją człowieka.
+We do not set release dates before qualifying the key game-engine capabilities.
+Progress is measured by closed criteria, evidence, audit and human acceptance.
 
-## Stan obecny
+## Current state
 
-| Obszar | Stan |
+| Area | State |
 | --- | --- |
-| Refaktor i separacja repozytoriów | Wiele podetapów zaakceptowanych; dalsza integracja i weryfikacja pozostają częścią planu. |
-| U1 — fundament runtime | Zaimplementowany i zaakceptowany po audycie R21; checkpoint `97e5d66`. |
-| U2a — wspólny kontrakt DLL/base/SDK | Bieżący etap; przygotowanie i niezależny audyt zostały zatwierdzone. |
-| U3 — base w Luau | Aktualizacja U3: 19 października 2026 r.; pozostałe pierwotne wpisy zachowują stan odniesienia z 15 października 2026 r. Kwalifikacja izolowanego [profilu hosta U3](architecture/u3-host-profile.md): Core41, SDK5, pełne DevTools13, oba kompletne pakiety instalacyjne, osiem kontroli klonów i końcowy etap dowodowy mają niezależnie potwierdzone PASS. Końcowy przegląd całości, checkpointy/rebind i jawna akceptacja całego U3 przez użytkownika pozostają otwarte; nie jest to kwalifikacja gry ani wdrożenie produkcyjne. |
-| Architektura managerów `base` | Uzgodniona; nie oznacza wdrożenia managerów, tasków ani transportu między VM. |
-| Natywny MCP jako mod DevTool | Architektura przyjęta; migracja istniejącej implementacji pozostaje do wykonania. |
-| OpenSCP PR #7 | Zaparkowany w oczekiwaniu na decyzję właściciela upstreamu. |
-| Publiczna Beta | Cel; nie jest obecnie gotowa do wydania. |
+| Refactor and repository separation | Many sub-stages accepted; further integration and verification remain part of the plan. |
+| U1 — runtime foundation | Implemented and accepted after the R21 audit; checkpoint `97e5d66`. |
+| U2a — shared DLL/base/SDK contract | Current stage; preparation and independent audit have been approved. |
+| U3 — Base in Luau | U3 update: 19 October 2026; the remaining original entries keep the reference state of 15 October 2026. Qualification of the isolated [U3 host profile](architecture/u3-host-profile.md): Core 41, SDK 5, full DevTools 13, both complete installation packages, eight clone checks and the final evidence stage have independently confirmed PASS. The final whole-U3 review, checkpoints/rebind and explicit user acceptance of all of U3 remain open; this is not game qualification or production deployment. |
+| `base` manager architecture | Agreed; it does not imply implemented managers, tasks or cross-VM transport. |
+| Native MCP as a DevTool mod | Architecture accepted; migration of the existing implementation remains to be done. |
+| OpenSCP upstream pull request 7 | Parked pending an upstream owner decision. |
+| Public Beta | Goal; not currently ready for release. |
 
-U1 daje wewnętrzne mechanizmy własności, generacji, uprawnień, zatrzymania i dispatchu.
-Nie stanowi publicznego SDK, gotowego `base`, produkcyjnego dostawcy uwierzytelniania
-ani potwierdzenia pełnej migracji MCP i działania w rzeczywistej grze.
+U1 provides the internal ownership, generation, permission, stop and dispatch
+mechanisms. It is not a public SDK, a ready `base`, a production authentication
+provider or confirmation that the full MCP migration works in a real game.
 
-## Granice odpowiedzialności
+## Responsibility boundaries
 
-| Komponent | Docelowa odpowiedzialność |
+| Component | Target responsibility |
 | --- | --- |
-| Simoder | Jeden zintegrowany x86 `d3d9.dll`: zweryfikowane operacje niskopoziomowe, egzekwowanie tożsamości, uprawnień, wątków i czasu życia. |
-| Simoder-Base | W całości autorski Luau: semantyczne API, singletony managerów, fasady przypisane modom, taski, zdarzenia, UI i współpraca modów. |
-| Simoder-SDK | Kanoniczne deklaracje i dokumentacja publicznych kontraktów oraz testy zgodności z implementacją. |
-| DevTools | Opcjonalne mody developerskie. MCP jest właścicielem protokołu, transportu i katalogu narzędzi; REA pozostaje osobnym narzędziem hosta. |
-| OpenSCP / ModStudio | Konwersja `.package`, inspekcja zasobów i edycja projektów modów, zgodnie z zasadami upstreamu. |
-| Workspace / Authoring | Składanie środowiska, zewnętrzne kompilatory, build i integracje IDE; narzędzia workstation nie stają się zależnościami instalacji gry. |
+| Simoder | One integrated x86 `d3d9.dll`: verified low-level operations, identity/permission/thread/lifetime enforcement. |
+| Simoder-Base | Entirely original Luau: semantic APIs, manager singletons, mod-bound facades, tasks, events, UI and mod cooperation. |
+| Simoder-SDK | Canonical declarations and documentation for public contracts, plus conformance tests against the implementation. |
+| DevTools | Optional developer mods. MCP owns the protocol, transport and tool catalogue; REA remains a separate host tool. |
+| OpenSCP / ModStudio | `.package` conversion, resource inspection and mod project editing, following upstream rules. |
+| Workspace / Authoring | Environment assembly, external compilers, builds and IDE integrations; workstation tools do not become game-installation dependencies. |
 
-Natywne DLL modów są osobną kategorią zaufania i nie mają izolacji sandboxa skryptów.
-Opcjonalny mod DLL nie zmienia zasady pojedynczej biblioteki stanowiącej sam loader.
+Native mod DLLs are a separate trust category and have no script sandbox isolation.
+An optional DLL mod does not change the single-loader-library principle.
 
-## Główna ścieżka wdrożenia
+## Main implementation path
 
 ```mermaid
 flowchart LR
-    U1[U1: zaakceptowany fundament] --> U2a[U2a: kontrakty i audyt]
-    U2a --> U2b[U2b: moduły natywne]
-    U2b --> U3[U3: base w Luau]
-    U3 --> U4[U4: natywny MCP]
-    U4 --> U5[U5: instalacja i cutover]
-    U5 --> U6[U6: kwalifikacja w grze]
-    U6 --> B[Pełne kryteria Bety]
-    F[Format modów, zasoby, OpenSCP, UI, języki] --> B
-    D[Dokumentacja, workspace, CI/CD i aktualizacje] --> B
-    B --> S[Beta Stabilization: NO Legacy i pelny audyt]
-    S --> RC[Release Candidate: zamrozenie funkcji i regresje]
-    RC --> G[GitHub i publiczna Beta]
+    U1[U1: accepted foundation] --> U2a[U2a: contracts and audit]
+    U2a --> U2b[U2b: native modules]
+    U2b --> U3[U3: Base in Luau]
+    U3 --> U4[U4: native MCP]
+    U4 --> U5[U5: installation and cutover]
+    U5 --> U6[U6: in-game qualification]
+    U6 --> B[Full Beta criteria]
+    F[Mod format, resources, OpenSCP, UI, languages] --> B
+    D[Documentation, workspace, CI/CD and updates] --> B
+    B --> S[Beta Stabilization: NO Legacy and full audit]
+    S --> RC[Release Candidate: feature freeze and regressions]
+    RC --> G[GitHub and public Beta]
 ```
 
-Etapy U2–U6 opisują migrację fundamentów i MCP. Same nie wyczerpują zakresu Bety:
-strumienie funkcjonalne opisane dalej również muszą spełnić kryteria odbioru.
-Prace równoległe wymagają osobno zatwierdzonego zakresu i właścicieli plików.
+Stages U2–U6 describe the foundation and MCP migration. They alone do not cover the
+Beta scope: the functional streams described below must also meet their acceptance
+criteria. Parallel work requires separately approved scope and file owners.
 
-### U2a — wspólny kontrakt DLL/base/SDK
+### U2a — shared DLL/base/SDK contract
 
-- Zweryfikować obecne VM, scheduler, lifecycle i miejsca bezpiecznego wykonywania operacji.
-- Rozstrzygnąć umiejscowienie autorytatywnego `base` i transport między izolowanymi VM.
-- Zdefiniować fasady związane z modem, snapshoty, taski, callbacki, `await` i ich sprzątanie.
-- Uzgodnić tożsamość wywołującego, generacje, odwoływanie uprawnień i wygasanie kontekstu regionu/miasta.
-- Zdefiniować graf zależności oraz zachowanie modułów krytycznych i opcjonalnych.
-- Dopasować minimalny ABI do tych wymagań bez kopiowania Core do modów.
+- Verify the current VM, scheduler, lifecycle and safe operation-execution sites.
+- Resolve where the authoritative `base` lives and the transport between isolated VMs.
+- Define mod-bound facades, snapshots, tasks, callbacks, `await` and their cleanup.
+- Agree caller identity, generations, permission revocation and region/city context expiry.
+- Define the dependency graph and the behavior of critical and optional modules.
+- Fit the minimal ABI to these requirements without copying Core into mods.
 
-**Warunek ukończenia:** spójny kontrakt, mapa istniejących możliwości i luk,
-przypadki zgodności/negatywne, niezależny audyt oraz jawna akceptacja przed implementacją.
+**Completion condition:** a coherent contract, a map of existing capabilities and gaps,
+conformance/negative cases, independent audit and explicit acceptance before implementation.
 
-### U2b — kontrakt i obsługa natywnych modułów
+### U2b — native module contract and support
 
-- Wdrożyć zatwierdzony ABI, rejestrację właściciela, prepare/admit/stop/drain i obsługę błędów.
-- Egzekwować zaufanie do DLL, architekturę x86, wersje, integralność i bezpieczne wyszukiwanie zależności.
-- Zweryfikować podmianę ścieżek/zależności, niezgodne eksporty, reload i retencję wykonywanego kodu.
-- Użyć syntetycznych DLL testowych; nie dodawać jeszcze serwera MCP ani nowych operacji gry.
+- Implement the approved ABI, owner registration, prepare/admit/stop/drain and error handling.
+- Enforce DLL trust, x86 architecture, versions, integrity and safe dependency resolution.
+- Verify path/dependency replacement, incompatible exports, reload and retention of executing code.
+- Use synthetic test DLLs; do not add an MCP server or new game operations yet.
 
-**Warunek ukończenia:** testy pozytywne i negatywne, zachowane regresje U1,
-audyt oraz akceptacja. Brak gotowego `base` lub dostawcy autoryzacji nie może być
-obchodzony produkcyjnym przełącznikiem testowym.
+**Completion condition:** positive and negative tests, preserved U1 regressions,
+audit and acceptance. A missing ready `base` or authorization provider must not be
+bypassed by a production test switch.
 
-### U3 — implementacja `base` w Luau
+### U3 — Base implementation in Luau
 
-- Utworzyć właściwy pakiet/repozytorium i autorski rejestr singletonów managerów.
-- Zapewnić lokalne fasady modów bez współdzielonych mutowalnych globali i wskaźników między VM.
-- Wdrożyć taski, zdarzenia, snapshoty, przekazywanie kontekstu i właściwe planowanie callbacków.
-- Zapewnić automatyczne sprzątanie generacji, nieważność starych uchwytów i kontrolowany startup/rollback.
-- Powiązać deklaracje SDK, dokumentację i przykłady z faktycznym zachowaniem.
+- Create the proper package/repository and an original singleton manager registry.
+- Provide local mod facades without shared mutable globals or cross-VM pointers.
+- Implement tasks, events, snapshots, context propagation and proper callback scheduling.
+- Provide automatic generation cleanup, stale-handle invalidation and controlled startup/rollback.
+- Tie SDK declarations, documentation and examples to actual behavior.
 
-**Warunek ukończenia:** dowody zgodności API i izolacji, testy reloadu oraz błędów
-zależności, audyt i akceptacja. Pokrycie poszczególnych domen gry rośnie w osobnych
-podetapach; istnienie rejestru nie oznacza kompletnego API gry.
+**Completion condition:** API and isolation conformance evidence, reload and dependency-failure
+tests, audit and acceptance. Coverage of individual game domains grows in separate
+sub-stages; the existence of a registry does not mean a complete game API.
 
-### U4 — migracja istniejącego MCP do moda DevTool
+### U4 — migrate the existing MCP into a DevTool mod
 
-- Przenieść odpowiedzialność za MCP do opcjonalnego natywnego moda, korzystającego z `base` i właściwych prymitywów DLL.
-- Zachować i zweryfikować dotychczasowe narzędzia, ich schematy, wyniki i ograniczenia.
-- Zapewnić singleton, lifecycle związany z grą oraz brak callable MCP przy wyłączonej grze.
-- Zakwalifikować uwierzytelnianie, zgodę agentową, odwoływanie dostępu i interoperacyjność klienta.
-- Udostępnić konfigurację adresu/portu; nasłuch poza loopbackiem wymaga jawnego opt-in, TLS i osobnych dowodów bezpieczeństwa.
-- Uzgodnić rozszerzalność katalogu narzędzi przez mody z egzekwowaniem ich tożsamości i uprawnień.
+- Move MCP responsibility into an optional native mod that uses `base` and the proper DLL primitives.
+- Preserve and verify existing tools, their schemas, results and limits.
+- Provide a singleton, game-bound lifecycle and no callable MCP when the game is off.
+- Qualify authentication, agent consent, access revocation and client interoperability.
+- MCP transport selection: [ADR 0003](architecture/decisions/0003-mcp-transport-selection.md) — loopback HTTP now (the only implemented transport); CLI after ModSettings, Hybrid later (proposed, not implemented).
+- Expose address/port configuration; non-loopback listening requires explicit opt-in, TLS and separate security evidence.
+- Agree tool-catalogue extensibility through mods while enforcing their identity and permissions.
 
-**Warunek ukończenia:** udokumentowana macierz zgodności istniejących narzędzi,
-kwalifikacja transportu i klienta, pomiary zależności/rozmiaru oraz audyt. Test
-schematu nie zastępuje potwierdzenia wyniku operacji w grze. Interfejs rozszerzeń
-wymaga własnego kontraktu; nie może ominąć autoryzacji.
+**Completion condition:** a documented compatibility matrix for existing tools,
+transport and client qualification, dependency/size measurements and audit. A schema
+test does not replace confirmation of the operation result in the game. The extension
+interface requires its own contract; it must not bypass authorization.
 
-### U5 — pakietowanie, instalacja i przełączenie na nową architekturę
+### U5 — packaging, installation and cutover to the new architecture
 
-- Oddzielić instalowalne mody od narzędzi hosta i opcjonalnego authoringu.
-- Zachować obsługę zewnętrznych kompilatorów bez pakowania ich do loadera, MCP lub OpenSCP.
-- Zapewnić bootstrap wymaganego `base`: brak zależności wymusza widoczną konsolę i proces instalacji za zgodą użytkownika.
-- Przełączyć konfigurację klientów i pakiety dopiero po potwierdzeniu zgodności.
-- Usunąć zastąpione ścieżki wykonywalnych usług MCP/DevBridge i offline bootstrapu; nie utrzymywać ukrytego fallbacku.
+- Separate installable mods from host tools and optional authoring tooling.
+- Keep external compiler support without bundling compilers into the loader, MCP or OpenSCP.
+- Provide the required `base` bootstrap: a missing dependency forces a visible console and an installation process with user consent.
+- Switch client configuration and packages only after compatibility is confirmed.
+- Remove superseded executable MCP/DevBridge service paths and offline bootstrap; do not keep a hidden fallback.
 
-**Warunek ukończenia:** instalacja, odinstalowanie, aktualizacja i odtwarzanie
-działają na kontrolowanym środowisku; authoring nie traci funkcjonalności;
-stary i nowy serwer nie działają równolegle. Aktywna konfiguracja wymaga właściwej zgody.
+**Completion condition:** installation, uninstallation, update and recovery work in a
+controlled environment; authoring loses no functionality; old and new servers do not
+run in parallel. Active configuration requires the proper consent.
 
-### U6 — kwalifikacja rzeczywistej gry i autonomii MCP
+### U6 — real-game qualification and MCP autonomy
 
-- Potwierdzić menu/miasto, pracę w tle, reload, zamknięcie, restart i awarię gry.
-- Przeprowadzić testy narzędzi na wybranym sandboxie SinglePlayer, zachowując wyniki i kopie zapisów.
-- Egzekwować rozpoznawanie SP/MP; nie zakładać możliwości przywracania regionu Multiplayer.
-- Zweryfikować rzeczywistą procedurę backupu, przywrócenia i ponownego wczytania regionu.
-- Wykonać instalację od czystej gry i dokumentacji, łącznie z podłączeniem klienta MCP.
+- Confirm menu/city, background operation, reload, close, restart and game failure.
+- Run tool tests in the selected SinglePlayer sandbox, preserving results and save copies.
+- Enforce SP/MP detection; do not assume Multiplayer region restoration is possible.
+- Verify the real backup, restore and region reload procedure.
+- Perform a clean-game installation and documentation walkthrough, including MCP client connection.
 
-**Warunek ukończenia:** powtarzalne dowody działania z dokładnie wskazanymi wersjami
-gry i komponentów. Usunięcie sandboxa oraz pełny dump wymagają osobnych zgód.
-EA App dopuszcza jedną instancję gry — CI i agent muszą rezerwować ten sam zasób.
+**Completion condition:** repeatable evidence of operation with exactly identified game
+and component versions. Sandbox removal and full dumps require separate consent.
+The EA App allows one game instance — CI and agents must reserve the same resource.
 
-## Równoległe strumienie wymagane do Bety
+## Parallel streams required for Beta
 
-| Strumień | Zakres i kryterium ukończenia | Główne zależności |
+| Stream | Scope and completion criterion | Main dependencies |
 | --- | --- | --- |
-| Format modów i zasoby | Czytelny format, referencje do vanilla i osobne zmiany; standardowe assety `.png`/`.glb`; zweryfikowane dodawanie nowych zasobów, nie tylko override wartości. | Discovery silnika, DLL, SDK, OpenSCP. |
-| Konwersja `.package` | Diff wielu modów względem właściwej vanilla, wybór konfliktów i edycja pól przed eksportem; eksport do `SimCity/mods` i pytanie o włączenie; projekt autorski poza publikowaną zawartością. | Format, referencje, OpenSCP zgodny z upstreamem. |
-| Pełność konwersji | Reprezentatywne mody: override, nowe zachowanie, nowe assety i konflikty. Każdy format/typ dopuszczony do eksportu musi mieć działające wsparcie loadera. | Inwentaryzacja kategorii i testy w grze. |
-| ModStudio i reloading | Domyślnie `SimCity/mods`, także inne lokalizacje; edycja przy działającej grze; ręczny reload i HotReload/FileWatcher; override bez przeładowania regionu, gdy technicznie bezpieczny; odświeżanie UI gry po zmianie moda, obejmujące refetch danych oraz automatyczne odświeżenie warstwy wizualnej po zapisie pliku, w tym dodawanie i referencjonowanie obrazów. | Loader, API zasobów, wspólna kolejka i wersjonowanie stanu, kontrakt UI oraz bezpieczna rekonstrukcja/invalidacja widoków i zasobów wizualnych. |
-| Konflikty i profile | Szybka kolejność ładowania oraz selektywny wybór zmian; wspólna konfiguracja gry i ModStudio; profile domyślne i zestawy przypisane regionom. | `base`, format, synchronizacja i jawne rozstrzyganie konfliktów. |
-| Zgodność zapisów | Dokładne wersje i identyfikatory zawartości w snapshotach regionów; blokada brakujących zależności; zatwierdzona migracja na kopii, backup i zweryfikowany rollback. | Katalog zawartości, profile, kwalifikacja przywracania. |
-| Luau, JavaScript i TypeScript | Pełne udokumentowane API; kwalifikacja silnika JS oraz kompilacji TS → JS bez instalowania Node.js. | SDK, `base`, izolacja i pomiary rozmiaru DLL. |
-| UI i konfiguracja modów | Kompozycyjne API UI; sekcja modów w trzech menu gry i ustawienia regionów; konfiguracja modów przez API; zastąpienie i usunięcie overlayu z produkcyjnej Bety. | Zweryfikowane prymitywy UI, `base`, testy interakcji przez MCP. |
-| Współpraca modów | Jawne wykrywanie zależności i rejestracja integracji, np. BusLine w RoadBuilderze; brak podszywania się przez przekazywanie cudzej fasady. | Tożsamość, managerowie i kontrakt współpracy w `base`. |
-| Bezpieczeństwo i diagnostyka | Uprawnienia wymagane/opcjonalne, tryb ograniczony, osobne zaufanie do DLL, generacyjna izolacja błędów DEV/REGULAR; ograniczona diagnostyka domyślna, pełny dump wyłącznie za osobną zgodą. | DLL, `base`, MCP, testy odmów i odwołania dostępu. |
-| Aktualizacje | Wersjonowanie Simodera/modów, abstrakcyjny aktualizator i adapter GitHub na Betę; systemowy magazyn poświadczeń; podpisany wydawca niezależny od zaufania do źródła. | Manifesty, zaufanie, procedura aktualizacji/rollbacku i walidacja regionu. |
-| Workspace, przykłady i dokumentacja | Osobny CLI składający środowisko z artefaktów lub źródeł dev, proste szablony przez clone, działające DevTools i authoring; indeksowane API/skills i zgodność deklaracji z kodem. | Wydzielone repozytoria, przypięte wersje i kanoniczny SDK. |
+| Mod format and resources | Readable format, vanilla references and separate changes; standard `.png`/`.glb` assets; verified addition of new resources, not just value overrides. | Engine discovery, DLL, SDK, OpenSCP. |
+| `.package` conversion | Multi-mod diff against the correct vanilla, conflict selection and field editing before export; export to `SimCity/mods` and a prompt to enable; authoring project outside published content. | Format, references, upstream-compatible OpenSCP. |
+| Conversion completeness | Representative mods: overrides, new behavior, new assets and conflicts. Every format/type allowed for export must have working loader support. | Category inventory and in-game tests. |
+| ModStudio and reloading | `SimCity/mods` by default, other locations too; editing while the game runs; manual reload and HotReload/FileWatcher; override without reloading the region where technically safe; game-UI refresh after a mod change, including data refetch and automatic visual-layer refresh after a file save, including adding and referencing images. | Loader, resource API, shared queue and state versioning, UI contract and safe reconstruction/invalidation of views and visual resources. |
+| Conflicts and profiles | Fast load ordering and selective choice of changes; shared game and ModStudio configuration; default profiles and region-bound sets. | `base`, format, synchronization and explicit conflict resolution. |
+| Save compatibility | Exact content versions and identifiers in region snapshots; missing-dependency blocking; approved copy-based migration, backup and verified rollback. | Content catalogue, profiles, restore qualification. |
+| Luau, JavaScript and TypeScript | Complete documented APIs; qualification of the JS engine and TS → JS compilation without installing Node.js. | SDK, `base`, isolation and DLL size measurements. |
+| Mod UI and configuration | Compositional UI API; mod section in the three game menus and region settings; mod configuration through API; replacement and removal of the overlay from production Beta. | Verified UI primitives, `base`, interaction tests through MCP. |
+| Mod cooperation | Explicit dependency discovery and integration registration, e.g. BusLine in RoadBuilder; no impersonation by passing another mod's facade. | Identity, managers and cooperation contract in `base`. |
+| Security and diagnostics | Required/optional permissions, restricted mode, separate DLL trust, generation-based DEV/REGULAR error isolation; bounded default diagnostics, full dump only with separate consent. | DLL, `base`, MCP, denial and access-revocation tests. |
+| Updates | Simoder/mod versioning, abstract updater and GitHub adapter for Beta; system credential store; publisher signature independent of source trust. | Manifests, trust, update/rollback procedure and region validation. |
+| Workspace, examples and documentation | Separate CLI composing the environment from artifacts or dev sources, simple cloneable templates, working DevTools and authoring; indexed APIs/skills and declaration-to-code conformance. | Extracted repositories, pinned versions and canonical SDK. |
 
-Nie eksportujemy niezmienionych assetów EA. Zasoby vanilla są referencjami.
-Konwersja, której nie da się wykonać zgodnie z tym ograniczeniem, kończy się jasną
-odmową; samo takie wykluczenie nie blokuje Bety. Nie jest to zwolnienie z budowy
-mechanizmu referencji ani z obsługi technicznie wspieranych kategorii modów.
+We do not export unchanged EA assets. Vanilla resources are references.
+Conversion that cannot be done under this restriction ends with a clear refusal;
+that exclusion alone does not block Beta. It is not a waiver from building the
+reference mechanism or supporting technically supported mod categories.
 
-Pełne API UI, dowolne drogi/proceduralne assety, sandbox JS i odtwarzanie regionu
-wymagają dowodów z silnika. Nie są gotowe tylko dlatego, że znalazły się w roadmapie.
+Complete UI APIs, arbitrary roads/procedural assets, a JS sandbox and region
+restoration require engine evidence. They are not ready merely because they appear
+in the roadmap.
 
-## Demonstrator odbiorowy: RoadBuilder + BusLine
+## Acceptance demonstrator: RoadBuilder + BusLine
 
-To test integracyjny całego ekosystemu, nie osobny pokaz UI:
+This is an integration test of the whole ecosystem, not a separate UI demo:
 
-1. Agent tworzy RoadBuildera w Luau i integrację BusLine w TS/JS przez publiczne API.
-2. Mod generuje niestandardową drogę: pasy, kierunki, szerokości, prędkości i elementy otoczenia.
-3. Wykorzystuje nowe modele/tekstury oraz współdziałające rozszerzenia UI.
-4. MCP potwierdza interakcje, budowę, zapis presetów i rzeczywiste użycie drogi przez symulację.
-5. Zapis i ponowne wczytanie zachowują wymagane zasoby, wersje i konfigurację.
-6. Zmiany oraz wyłączenie/reload mają udokumentowane skutki i bezpieczne ograniczenia.
+1. The agent creates RoadBuilder in Luau and the BusLine integration in TS/JS through public APIs.
+2. The mod generates a custom road: lanes, directions, widths, speeds and surroundings.
+3. It uses new models/textures and cooperating UI extensions.
+4. MCP confirms interactions, construction, preset saving and actual road use by the simulation.
+5. Save and reload preserve the required resources, versions and configuration.
+6. Changes and disable/reload have documented effects and safe limits.
 
-### Kryterium HotReload UI
+### UI HotReload acceptance criterion
 
-HotReload obejmuje nie tylko kod i dane moda, ale także obserwowalne UI gry. Po
-zaakceptowaniu zmiany i zapisaniu pliku wymagane są:
+HotReload covers not only mod code and data, but also the observable game UI. After a
+change is accepted and a file is saved, the following are required:
 
-- ponowne pobranie aktualnych danych używanych przez widok (refetch), bez
-  pozostawienia starego snapshotu jako pozornie aktualnego;
-- odświeżenie struktury i stanu widoku bez restartu gry, a gdy wymaga tego
-  zweryfikowany kontrakt silnika — bez przeładowania regionu;
-- przeładowanie zmienionych stylów, layoutów, materiałów i innych elementów
-  wizualnych w modelu zbliżonym do Vite + React: zapis pliku uruchamia zmianę
-  widoczną w działającym UI;
-- dodanie nowego obrazu/tekstury, jego poprawne załadowanie oraz użycie przez
-  referencję w UI lub zasobie moda;
-- jawny wynik odświeżenia i bezpieczny fallback: błąd, nieobsługiwany typ lub
-  nieaktualna referencja nie może pozostawić częściowo zastosowanego widoku ani
-  uszkodzić aktywnej generacji.
+- refetch current data used by the view, without leaving an old snapshot looking current;
+- refresh the view structure and state without restarting the game, and where a verified engine contract requires it, without reloading the region;
+- reload changed styles, layouts, materials and other visual elements in a Vite + React-like model: saving a file triggers a change visible in the running UI;
+- add a new image/texture, load it correctly and use it by reference in the UI or mod resource;
+- an explicit refresh result and safe fallback: an error, unsupported type or stale reference must not leave a partially applied view or corrupt the active generation.
 
-Zakres nie oznacza bezwarunkowego odświeżania dowolnego stanu skopiowanego przez
-grę. Każda taka granica musi być wykrywalna, udokumentowana i zweryfikowana;
-jeżeli bezpieczne odświeżenie wymaga rekonstrukcji konkretnego panelu lub obiektu,
-HotReload musi wykonać tę rekonstrukcję albo jawnie zgłosić ograniczenie.
+The scope does not mean unconditional refresh of any state copied by the game. Every such
+boundary must be detectable, documented and verified; if safe refresh requires rebuilding
+a specific panel or object, HotReload must perform that rebuild or explicitly report the
+limitation.
 
-Agent pracuje autonomicznie przez MCP po otrzymaniu właściwej zgody. Zbędna
-interwencja gracza jest blokerem przebiegu. Computer Use może niezależnie potwierdzać
-wynik, lecz nie zastępuje brakujących narzędzi MCP. Audyt człowieka ocenia również
-jakość moda i problemy runtime przeoczone przez agenta.
+The agent works autonomously through MCP after receiving the proper consent. Unnecessary
+player intervention is a run blocker. Computer Use may independently confirm the result,
+but does not replace missing MCP tools. Human audit also evaluates mod quality and runtime
+problems missed by the agent.
 
-## Infrastruktura i publiczne wydanie
+## Infrastructure and public release
 
-Do zamknięcia zakresu Bety używamy prywatnego Gitea/Karpiera i runnera działającego
-na tym samym komputerze co gra. Publikowane artefakty kanału głównego oraz możliwość
-zbudowania wersji dev ze źródeł mają tworzyć powtarzalny workspace. Po przygotowaniu
-środowiska zwykła praca musi być możliwa offline; instalacja i aktualizacje mogą wymagać sieci.
+To close the Beta scope we use a private working repository and a runner on the same
+computer as the game. Published main-channel artifacts and the ability to build a dev
+version from sources must form a reproducible workspace. After the environment is set up,
+ordinary work must be possible offline; installation and updates may require network access.
 
-Przed publiczną Betą:
+Before public Beta:
 
-- zakończyć i zaakceptować refaktor oraz regresje repozytoriów;
-- zamknąć wszystkie obowiązkowe funkcjonalności i blokery Bety;
-- przygotować podpisane manifesty, zaufanie wydawcy i bezpieczne aktualizacje;
-- zweryfikować limity CI/artifactów/Releases i rozmiar dystrybucji, bez Git LFS;
-- odtworzyć czysty workspace i instalację według dokumentacji;
-- przenieść stabilny przepływ na GitHub/GitHub Actions i sprawdzić go tam;
-- zapewnić automatyczny review PR, przy zachowaniu lokalnego audytu i jawnej akceptacji L2/L3;
-- opublikować wersjonowane API, formaty, przykłady, instrukcje natywnych modów i wymagania środowiska.
+- finish and accept the repository refactor and regressions;
+- close all mandatory Beta functionality and blockers;
+- prepare signed manifests, publisher trust and secure updates;
+- verify CI/artifact/Release limits and distribution size, without Git LFS;
+- reproduce a clean workspace and installation following the documentation;
+- move the stable workflow to GitHub/GitHub Actions and verify it there;
+- provide automatic PR review while keeping local audit and explicit L2/L3 acceptance;
+- publish versioned APIs, formats, examples, native-mod instructions and environment requirements.
 
-Windows jest platformą docelową gry/runtime; obsługiwane konfiguracje wymagają
-rzeczywistych testów. Proton/Linux pozostają osobną kwalifikacją eksperymentalną.
-Prywatny SimCity Launch Fix nie wchodzi do publicznej dystrybucji.
+Windows is the game/runtime target platform; supported configurations require real tests.
+Proton/Linux remains a separate experimental qualification. The private SimCity Launch Fix
+is not part of the public distribution.
 
-**Publiczna Beta rozpoczyna zobowiązanie do kompatybilności API i formatów.**
-Prototyp/alpha nie wymagają utrzymywania migracji przestarzałych formatów, ale
-nie zwalnia to z bieżącej walidacji, bezpieczeństwa ani ochrony zapisów.
+**Public Beta starts the API and format compatibility commitment.**
+The prototype/alpha does not need to maintain migrations for obsolete formats, but that
+does not waive current validation, security or save protection.
 
-## Beta Stabilization / Legacy Elimination i Release Candidate
+## Beta Stabilization / Legacy Elimination and Release Candidate
 
-Uzgodnienie z 17 października 2026 r.: cleanup trwa w każdym etapie migracji;
-zastąpiony kod usuwamy w etapie przejmującym jego odpowiedzialność. Tymczasowe
-pozostałości wymagają wskazania właściciela, powodu i etapu usunięcia w `.analysis/`.
+Agreement of 17 October 2026: cleanup runs in every migration stage; superseded code is
+removed in the stage that takes over its responsibility. Temporary remnants require the
+owner, reason and removal stage to be recorded in ignored investigation evidence.
 
-Po potwierdzeniu zakresu **i implementacji wymaganych funkcjonalności Bety**, przed
-utworzeniem Release Candidate, wykonujemy zbiorczy cleanup i niezależny pełny audyt:
-DRY/SOLID, granice repozytoriów, martwy kod, bezpieczeństwo, lifecycle, zależności,
-konfiguracje, dokumentacja i faktyczna zawartość dystrybucji.
+After the scope **and the implementation of required Beta functionality** are confirmed,
+before creating a Release Candidate we perform a consolidated cleanup and an independent
+full audit: DRY/SOLID, repository boundaries, dead code, security, lifecycle, dependencies,
+configurations, documentation and actual distribution contents.
 
-**Strictly NO Legacy jest warunkiem wejścia do RC.** Samo wyłączenie starej ścieżki
-flagą lub usunięcie jej z paczki nie wystarcza. U3 nie zamyka tej bramki za U4/U5
-ani za zastąpienie overlayu. Szczegółowy zakres i zasady klasyfikacji określa
-[kontrakt release hygiene](architecture/release-hygiene.md).
+**Strictly NO Legacy is a condition for entering RC.** Merely disabling an old path with a
+flag or removing it from the package is not enough. U3 does not close this gate for U4/U5
+or for overlay replacement. The detailed scope and classification rules are defined in the
+[release hygiene contract](architecture/release-hygiene.md).
 
-Po audycie i akceptacji zamrażamy funkcje RC i wykonujemy pełną regresję, czystą
-instalację oraz demonstrator autonomii na dokładnym kandydacie. Istotne poprawki
-wymagają odpowiednich testów, ponownego niezależnego audytu i aktualizacji dowodów.
-Publikacja nadal wymaga osobnej autoryzacji; zaparkowane prace nie są odblokowane.
+After the audit and acceptance we freeze RC features and run the full regression, clean
+installation and autonomy demonstrator against the exact candidate. Material fixes require
+appropriate tests, another independent audit and updated evidence. Publication still
+requires separate authorization; parked work is not unblocked.
 
-## Bramka ukończenia Bety
+## Beta completion gate
 
-- [ ] U2a–U6 mają wymagane dowody, audyty i akceptacje; nie pozostał niejawny fallback starej architektury MCP.
-- [ ] Przed RC zamknięto Beta Stabilization / Legacy Elimination: Strictly NO Legacy i niezależny pełny audyt dokładnego zestawu źródeł, zależności oraz dystrybucji, z wymaganą akceptacją człowieka.
-- [ ] Dokładny Release Candidate po zamrożeniu funkcji przeszedł regresje; istotne poprawki mają aktualne testy i niezależny audyt.
-- [ ] Wymagany `base`, skrypty Luau/JS/TS i natywne DLL mają działające, zgodne z SDK kontrakty.
-- [ ] OpenSCP/ModStudio, konwersja, nowe zasoby, UI, HotReload, konflikty i profile spełniają opisane kryteria.
-- [ ] Wersjonowanie regionów, zależności, backup i właściwe procedury migracji/rollbacku są zweryfikowane.
-- [ ] RoadBuilder + BusLine przechodzi test autonomii, symulacji i zapisu/odczytu.
-- [ ] Czysta instalacja, workspace, dokumentacja, diagnostyka, zgody i aktualizacje przechodzą kwalifikację.
-- [ ] GitHub/Actions i publiczne artefakty mają potwierdzoną integralność oraz właściwy zakres dystrybucji.
-- [ ] Właściciel projektu jawnie akceptuje wydanie; publikacja ma osobną autoryzację.
+- [ ] U2a–U6 have the required evidence, audits and acceptance; no hidden old MCP architecture fallback remains.
+- [ ] Before RC, Beta Stabilization / Legacy Elimination is closed: Strictly NO Legacy and an independent full audit of the exact source set, dependencies and distribution, with the required human acceptance.
+- [ ] The exact Release Candidate after feature freeze passed regressions; material fixes have current tests and independent audit.
+- [ ] The required `base`, Luau/JS/TS scripts and native DLLs have working SDK-conformant contracts.
+- [ ] OpenSCP/ModStudio, conversion, new resources, UI, HotReload, conflicts and profiles meet the described criteria.
+- [ ] Region versioning, dependencies, backup and proper migration/rollback procedures are verified.
+- [ ] RoadBuilder + BusLine pass the autonomy, simulation and save/load test.
+- [ ] Clean installation, workspace, documentation, diagnostics, consent and updates pass qualification.
+- [ ] GitHub/Actions and public artifacts have confirmed integrity and the proper distribution scope.
+- [ ] The project owner explicitly accepts the release; publication has separate authorization.
 
-## Utrzymanie roadmapy
+## Roadmap maintenance
 
-Po każdym zaakceptowanym etapie aktualizujemy status i odnośnik do dowodów.
-Nie odhaczamy projektu na podstawie samego buildu, deklaracji API lub syntetycznego
-testu. Zmiany zakresu i terminu pozostają jawnymi decyzjami; audyty i surowe dowody
-trzymamy w `.analysis/`, a utrzymywany plan w tym dokumencie.
+After every accepted stage we update the status and the evidence link. We do not check
+off an item based on a build, API declaration or synthetic test alone. Scope and schedule
+changes remain explicit decisions; audits and raw evidence are kept in ignored investigation
+evidence, and the maintained plan is in this document.
 
-Dokumenty źródłowe: [granice repozytoriów](architecture/repository-ownership.md),
-[architektura base](architecture/base.md), [migracja MCP](architecture/mcp-devtool.md),
-[fundament U1](architecture/runtime-foundation.md),
-[kompatybilność](architecture/compatibility.md).
+Source documents: [repository ownership](architecture/repository-ownership.md),
+[Base architecture](architecture/base.md), [MCP migration](architecture/mcp-devtool.md),
+[U1 foundation](architecture/runtime-foundation.md),
+[compatibility](architecture/compatibility.md).
 
-## Crash Handler i rozszerzona diagnostyka Bety
+## Beta crash handler and extended diagnostics
 
-Dodatkowy wymagany zakres Bety: okno awarii z raportem, call stackiem, redakcją danych wrażliwych oraz przyciskami kopiowania raportu i otwierania katalogów raportów/logów. Rozszerzyć logowanie o zweryfikowane kanały silnika (w tym stderr, jeśli używany) i bridge frontend/silnik.
+Additional required Beta scope: a crash window with a report, call stack, sensitive-data
+redaction and buttons to copy the report and open the report/log directories. Extend logging
+with verified engine channels (including stderr, if used) and the frontend/engine bridge.
 
-[Zakres, decyzje i plan diagnostyki](architecture/crash-diagnostics.md). Osobne discovery porówna wariant bez dodatkowego EXE i proces pomocniczy; wyjątek od dystrybucji DLL nie jest jeszcze zatwierdzony. Zaplanować osobny audytowany etap przed kwalifikacją U6, a wymagania diagnostyczne uwzględnić już w planowaniu U3. Bramka Bety obejmuje testy okna awarii, stosów, redakcji danych oraz kanałów logowania.
+[Diagnostics scope, decisions and plan](architecture/crash-diagnostics.md). Separate discovery
+will compare a variant without an additional EXE against a helper process; an exception to the
+DLL distribution rule is not yet approved. Plan a separate audited stage before U6
+qualification, and include diagnostic requirements in U3 planning already. The Beta gate
+covers tests of the crash window, stacks, data redaction and logging channels.

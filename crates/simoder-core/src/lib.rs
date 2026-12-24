@@ -1,23 +1,26 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
-//! Core identifiers, hashing re-exports, filters, runtime PROP table helpers, signature scanner, and logging primitives for Simoder.
+//! Core identifiers, hashing re-exports, runtime PROP table helpers, signature scanner, and logging
+//! primitives for Simoder.
 
 pub mod binary_resolver;
-pub mod filter;
 pub mod hash;
+pub mod locale;
 pub mod logging;
 pub mod redaction;
 pub mod runtime_table;
+pub mod safe_path;
 pub mod signature;
 
 pub use dbpf::ResourceId;
 pub use dbpf::ResourceId as Tgi;
-pub use {
-    binary_resolver::*, filter::*, hash::*, logging::*, redaction::*, runtime_table::*,
-    signature::*,
-};
 pub use hex;
 pub use sha2::{Digest, Sha256};
+pub use {
+    binary_resolver::*, hash::*, locale::*, logging::*, redaction::*, runtime_table::*,
+    safe_path::*, signature::*,
+};
 
 /// Errors returned when parsing or validating core Simoder primitives.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -69,6 +72,5 @@ fn parse_hex_u32(raw: &str) -> Result<u32, CoreError> {
     {
         return Err(CoreError::InvalidHexComponent(raw.to_string()));
     }
-    u32::from_str_radix(hex_digits, 16)
-        .map_err(|_| CoreError::InvalidHexComponent(raw.to_string()))
+    u32::from_str_radix(hex_digits, 16).map_err(|_| CoreError::InvalidHexComponent(raw.to_string()))
 }

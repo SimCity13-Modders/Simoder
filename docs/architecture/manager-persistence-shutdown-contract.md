@@ -6,7 +6,7 @@ This refines [MCUT-06/07](manager-cutover-plan.md),
 [scheduler publication contract](scheduler-publication-contract.md).
 Private native concepts below are not public SDK signatures, manifest fields,
 new permissions or end-user dependencies. Exact discovery and plan audit belong
-in ignored `.analysis/u3fm5a-2026-10-17/`. Human plan acceptance and approval of
+in ignored ignored investigation evidence. Human plan acceptance and approval of
 each implementation unit remain separate.
 
 ## MPS-01 — Verified baseline and distinct outcomes
@@ -15,12 +15,17 @@ At the accepted m4b baseline:
 
 | Area | Observed implementation | Remaining gate |
 | --- | --- | --- |
-| Requested order | [state store](../../src/mods/mod_state_store.cpp) stores ordered enabled IDs; absent file means empty intent | IDs do not encode content, installation identity, consent or activation success |
+| Requested order | `mod_state_store` stored ordered enabled IDs; absent file means empty intent | IDs do not encode content, installation identity, consent or activation success |
 | Disk replacement | Shared `.tmp`, stream flush, unconditional Win32 replacement, bounded retry policy | No conditional receipt, external-writer exclusion, disk/RAM transaction or guaranteed power-loss durability |
-| Legacy lifecycle | [manager](../../src/mods/mod_manager.cpp) writes candidate order and can unconditionally restore previous order | Canonical coordination cannot inherit this rollback |
-| Canonical lifecycle | [joint publication](../../src/mods/owned_publication.cpp) updates actual order/stamp/registry in memory | Canonical disk intent is not integrated |
-| Commands | [typed consumer](../../src/mods/manager_commands.cpp) returns Indeterminate after committed cache failure | Result is volatile; no retained repair obligation, and later no-op success is not repair |
+| Legacy lifecycle | `mod_manager` wrote candidate order and could unconditionally restore previous order | Canonical coordination cannot inherit this rollback |
+| Canonical lifecycle | `owned_publication` updated actual order/stamp/registry in memory | Canonical disk intent is not integrated |
+| Commands | `manager_commands` returned Indeterminate after committed cache failure | Result is volatile; no retained repair obligation, and later no-op success is not repair |
 | Closure | Manager destructor waits for native users; scope drain observes only scoped running work | No complete bounded manager/lane/control/retirement completion certificate |
+
+The `src/mods/*.cpp` sources this table was observed on were retired under the **Strictly NO Legacy**
+contract ([release hygiene](release-hygiene.md)); the rows are kept as the migration baseline that the
+canonical contract is measured against. The live implementation lives in
+`crates/simoder-mods/src/manager/` and `crates/simoder-mods/src/state_store.rs`.
 
 Report independent dimensions: requested disk intent, actual logical commit,
 cache settlement, live game effects and closure. A diagnostic may be superseded,
@@ -337,7 +342,7 @@ releases the exact owner nonce without waiting or reopening admission; a fresh
 token restarts scanning. Poll retains safe native lifetime while borrowing actual
 objects, uses only try acquisitions and no callbacks, and never frees resources.
 Exact tests/artifacts and independently reviewed limits belong in ignored
-`.analysis/u3fm5b1-2026-10-17/`.
+ignored investigation evidence.
 
 Win32 Release build and the complete 31-test host suite passed at ordinary
 priority in 36.10 seconds. The new target passed 565 checks in that run; a focused
@@ -386,7 +391,7 @@ only a later try-Q join can confirm completed disposal. No manager Lease is
 invented, no caller is subtracted from native users, and a partial ScopeReady
 observation is never ManagerClosed or permission to free VM/cache/registry/Base.
 Exact implementation results and independent candidate audit are recorded under
-ignored `.analysis/u3fm5b2a-2026-10-17/`; successful tests do not replace that audit.
+ignored ignored investigation evidence; successful tests do not replace that audit.
 
 The existing fixture preparation boundary distinguishes actual final-witness
 Busy from stale rejection. Busy is still rejection, never successful preparation.
@@ -458,7 +463,7 @@ borrow before the hook returns, while Plan/Base/capture/native Lease remain aliv
 The hook is absent from production and creates no public lifecycle phase or issuer.
 
 This is an implementation qualification profile; executed results and exact audit
-are recorded separately under ignored `.analysis/u3fm5b2b1-2026-10-17/`. It cannot
+are recorded separately under ignored ignored investigation evidence. It cannot
 certify VM Stop/Close completion, scope/mailbox settlement, cache/writer work,
 manager destruction, production loader routing or final full-U3 acceptance.
 
@@ -469,7 +474,7 @@ symbol segregation: all 13 groups absent. DLL remains x86, 1,930,240 bytes.
 Audit V1-AUD-001 required the fixture to distinguish clean unbound, stale and
 partial association. The corrected oracle and all regressions were re-executed;
 production binding behavior is unchanged. Exact source/artifact pins and
-independent audit are retained in `.analysis/u3fm5b2b1-2026-10-17/`. Enrollment
+independent audit are retained in ignored investigation evidence. Enrollment
 is inventory only; no VM retirement or manager finalization certificate follows.
 
 ## MPS-13 — Explicit current-record VM retirement profile
@@ -513,7 +518,7 @@ slot return is never whole-manager Finalizable/Closed.
 
 The proposed added native metadata and action-holder aggregates are separately
 bounded to 128/256 bytes; actual compiled sizes and execution belong in ignored
-`.analysis/u3fm5b2b2-2026-10-17/`. Actual execution is recorded below; the exact independent candidate audit
+ignored investigation evidence. Actual execution is recorded below; the exact independent candidate audit
 is a separate gate. No game installation or production activation follows.
 
 
@@ -522,7 +527,7 @@ Actual retirement checks: 519 (poll-count dependent). Native retirement metadata
 80 bytes and fixture action-holder aggregate 72 bytes, within separate
 128/256-byte bounds. All fourteen fixture symbol groups are absent from production.
 Integrated DLL remains x86, 1,930,240 bytes. Exact source/artifact/evidence and
-independent audit reside in `.analysis/u3fm5b2b2-2026-10-17/`. This is isolated
+independent audit reside in ignored investigation evidence. This is isolated
 current-record VM/slot qualification, not whole-manager Finalizable/Closed.
 
 ## MPS-14 — Original Plan retirement and lifecycle reservation ownership
@@ -633,7 +638,7 @@ metadata; actual compiled sizes and execution remain separate qualification.
 This unit does not integrate manager publication or enable legacy/production
 writer cutover. Actual native profile, regression, size and symbol qualification
 and independent candidate audit are recorded separately under
-`.analysis/u3fm5c1-2026-10-17/`; source authorship alone is not runtime acceptance.
+ignored investigation evidence; source authorship alone is not runtime acceptance.
 
 ## MPS-16 — Original cache witnesses and bounded eviction obligations
 

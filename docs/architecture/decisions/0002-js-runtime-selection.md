@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-21
-- **Tracks:** `MiamiCenter/Simoder#2` (JS Runtime Selection & PoC Qualification), `MiamiCenter/Simoder#10`
+- **Tracks:** JS runtime selection and PoC qualification.
 
 ## Context
 
@@ -60,4 +60,4 @@ All PoC assertions live in [`crates/simoder-scripting/tests/vm_js.rs`](../../../
 - **Re-evaluate if**:
   1. CI/contributor Windows environments fail x86 builds due to missing `libclang.dll`.
   2. Final linked `d3d9.dll` size under `strip = true`, `lto = true` exceeds release footprint budgets.
-  3. Cross-VM synchronous `CrossVmHookHub` proxy marshalling (currently exercised across isolated Luau VMs in [`crates/simoder-scripting/tests/cross_vm_hooks.rs`](../../../crates/simoder-scripting/tests/cross_vm_hooks.rs)) must add direct JS object `Proxy` / `UserData` interop when exposing cross-language JS<->Luau hooks.
+  3. Cross-language JS<->Luau hook interop must be revisited if a future hook model needs direct JS object `Proxy` / `UserData` interop. The unwired `CrossVmHookHub` was removed by [ADR-0012](0012-host-built-mod-api-surface.md) (BND-06); cross-mod interfaces/proxies are covered by [`crates/simoder-scripting/tests/cross_mod_collab.rs`](../../../crates/simoder-scripting/tests/cross_mod_collab.rs).

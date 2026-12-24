@@ -13,7 +13,7 @@ use crate::{assets, config, types::*};
 use super::{MetadataDto, check_bounded_non_empty};
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawResourcesManifestDto {
     schema_version: i64,
     contract: String,
@@ -23,6 +23,7 @@ struct RawResourcesManifestDto {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawResourceEntryDto {
     id: String,
     operation: String,
@@ -51,9 +52,7 @@ pub(super) fn parse(directory: &Path, raw_toml: &str) -> Result<ModDefinition, M
     let mut cap_set = HashSet::new();
     for raw_cap in dto.required_capabilities {
         let cap = RuntimeCapability::from_str(&raw_cap).map_err(|_| {
-            ModError::ManifestValidation(format!(
-                "unknown required runtime capability '{raw_cap}'"
-            ))
+            ModError::ManifestValidation(format!("unknown required runtime capability '{raw_cap}'"))
         })?;
         if cap_set.insert(cap) {
             capabilities.push(cap);
@@ -134,6 +133,7 @@ pub(super) fn parse(directory: &Path, raw_toml: &str) -> Result<ModDefinition, M
     Ok(ModDefinition {
         directory: directory.to_path_buf(),
         manifest,
+        localization: None,
         payload: ModPayload::RawResources(RawResourcesModData {
             resources,
             required_capabilities: capabilities,

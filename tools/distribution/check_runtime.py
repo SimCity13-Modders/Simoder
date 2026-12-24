@@ -8,7 +8,8 @@ import sys
 
 def verify(root):
     """@summary Require one x86 DLL and complete legal notices without developer payloads.
-    @param root Fresh CMake installation staging directory.
+    @param root Fresh production distribution staging directory (one x86 d3d9.dll
+        and the legal notices produced by the Cargo release build).
     @return SHA-256 digest of the production DLL.
     """
     root = Path(root)

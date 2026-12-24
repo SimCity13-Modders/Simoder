@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::Arc;
 
-use relative_path::RelativePath;
 use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
 use simoder_core::{CoreError, Tgi};
@@ -18,36 +16,9 @@ use crate::config::{
     MIN_VM_MEMORY_BYTES, RESERVED_BASE_MOD_ID,
 };
 
-/// Normalize a POSIX relative path with `relative-path` and enforce strict containment under `required_prefix`.
-pub(crate) fn normalize_contained_posix_path(
-    base_dir: &str,
-    requested: &str,
-    required_prefix: &str,
-) -> Result<String, String> {
-    if requested.is_empty()
-        || requested.ends_with('/')
-        || requested.starts_with('/')
-        || requested.contains('\\')
-        || requested.contains(':')
-        || requested.as_bytes().contains(&0)
-    {
-        return Err(format!(
-            "path '{requested}' must be a relative POSIX path without '\\', ':', leading '/', or NUL"
-        ));
-    }
-    let normalized = if base_dir.is_empty() {
-        RelativePath::new(requested).normalize()
-    } else {
-        RelativePath::new(base_dir).join_normalized(requested)
-    };
-    let text = normalized.as_str();
-    if text == ".." || text.starts_with("../") || !text.starts_with(required_prefix) {
-        return Err(format!(
-            "normalized path '{text}' escapes required prefix '{required_prefix}'"
-        ));
-    }
-    Ok(text.to_string())
-}
+mod prop;
+
+pub use prop::*;
 
 /// Errors raised across script VM initialization, sandbox enforcement, host APIs, scheduling,
 /// and Beta script extensions.
@@ -63,7 +34,9 @@ pub enum ScriptError {
     #[error("script memory limit exceeded: {0}")]
     MemoryLimitExceeded(String),
     /// Callback execution exceeded its monotonic wall-clock interrupt budget.
-    #[error("script callback execution budget exceeded (budget_ms={budget_ms}, elapsed_us={elapsed_us})")]
+    #[error(
+        "script callback execution budget exceeded (budget_ms={budget_ms}, elapsed_us={elapsed_us})"
+    )]
     BudgetExceeded {
         /// Configured callback timeout budget in milliseconds.
         budget_ms: u32,
@@ -79,6 +52,9 @@ pub enum ScriptError {
     /// Host `simoder.props` query, alias lookup, type validation, or command write was rejected.
     #[error("script PROP API error: {0}")]
     PropApiError(String),
+    /// Host `simoder.symbols` / `api.symbols` lookup or argument validation failed.
+    #[error("script symbol API error: {0}")]
+    SymbolApiError(String),
     /// Script patch reducer exceeded [`crate::config::MAX_PROP_OVERRIDES_PER_SCRIPT`].
     #[error("persistent script override limit exceeded: {actual} overrides exceed max {limit}")]
     PatchLimitExceeded {
@@ -198,6 +174,22 @@ pub enum ScriptCapability {
     #[strum(to_string = "game.props.float")]
     #[serde(rename = "game.props.float")]
     GamePropsFloat,
+    /// Typed PROP read access (`"game.props.read"`).
+    #[strum(to_string = "game.props.read")]
+    #[serde(rename = "game.props.read")]
+    GamePropsRead,
+    /// Typed PROP override write access (`"game.props.write"`).
+    #[strum(to_string = "game.props.write")]
+    #[serde(rename = "game.props.write")]
+    GamePropsWrite,
+    /// Live placed-building instance feed (`"game.props.instance"`).
+    #[strum(to_string = "game.props.instance")]
+    #[serde(rename = "game.props.instance")]
+    GamePropsInstance,
+    /// Owner-bound renderer shader-pack control (`"renderer.shader"`), gated by the mod manifest.
+    #[strum(to_string = "renderer.shader")]
+    #[serde(rename = "renderer.shader")]
+    RendererShader,
 }
 
 impl ScriptCapability {
@@ -306,7 +298,9 @@ impl ModIdentity {
     pub fn new(mod_id: impl Into<String>, generation: VmGeneration) -> Result<Self, ScriptError> {
         let mod_id = mod_id.into();
         if mod_id.is_empty() {
-            return Err(ScriptError::InvalidConfig("mod_id must not be empty".into()));
+            return Err(ScriptError::InvalidConfig(
+                "mod_id must not be empty".into(),
+            ));
         }
         Ok(Self { mod_id, generation })
     }
@@ -367,17 +361,6 @@ pub struct ScriptModuleSource {
     pub code: String,
 }
 
-/// Validated manifest property symbol alias exposed to `simoder.props`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PropertyAlias {
-    /// Alias key declared in `mod.toml` `[symbols.properties]`.
-    pub name: String,
-    /// Resolved 32-bit FNV-1 PROP property hash.
-    pub property_id: u32,
-    /// Author-declared provenance source tag.
-    pub source: String,
-}
-
 /// Validated package resources captured for the lifetime of one script generation.
 #[derive(Debug, Clone, Default)]
 pub struct ScriptAssets {
@@ -416,7 +399,9 @@ impl ScriptDefinition {
     /// Validate definition limits, non-empty entry code, and reserved base identity constraints.
     pub fn validate(&self) -> Result<(), ScriptError> {
         if self.mod_id.is_empty() {
-            return Err(ScriptError::InvalidConfig("mod_id must not be empty".into()));
+            return Err(ScriptError::InvalidConfig(
+                "mod_id must not be empty".into(),
+            ));
         }
         if self.mod_id == RESERVED_BASE_MOD_ID && !self.bootstrap_base {
             return Err(ScriptError::InvalidConfig(format!(
@@ -424,8 +409,8 @@ impl ScriptDefinition {
             )));
         }
         self.limits.validate()?;
-        normalize_contained_posix_path("", &self.entry, "scripts/")
-            .map_err(ScriptError::InvalidConfig)?;
+        simoder_core::normalize_contained_posix_path("", &self.entry, "scripts/")
+            .map_err(|err| ScriptError::InvalidConfig(err.to_string()))?;
         if self.entry == "scripts/" {
             return Err(ScriptError::InvalidConfig(
                 "entry module path must name a file under 'scripts/'".into(),
@@ -439,8 +424,8 @@ impl ScriptDefinition {
             )));
         }
         for module in &self.modules {
-            normalize_contained_posix_path("", &module.path, "scripts/")
-                .map_err(ScriptError::ModuleError)?;
+            simoder_core::normalize_contained_posix_path("", &module.path, "scripts/")
+                .map_err(|err| ScriptError::ModuleError(err.to_string()))?;
             if module.path == "scripts/" {
                 return Err(ScriptError::ModuleError(
                     "module path must name a file under 'scripts/'".into(),
@@ -454,75 +439,6 @@ impl ScriptDefinition {
             }
         }
         Ok(())
-    }
-}
-
-/// Discriminated mutation action queued by `simoder.props.setFloat` or `clearFloat`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PropCommandAction {
-    /// Queue an absolute finite IEEE-754 `f32` override.
-    SetFloat(f32),
-    /// Queue removal of this script's previous dynamic override on `(target, property_id)`.
-    ClearFloat,
-}
-
-/// Buffered PROP mutation emitted by one successful script callback before transaction commit.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ScriptPatchCommand {
-    /// Target `0x00B1B104` PROP resource TGI.
-    pub target: Tgi,
-    /// Target 32-bit FNV-1 property identifier.
-    pub property_id: u32,
-    /// Queued mutation action (`SetFloat` or `ClearFloat`).
-    pub action: PropCommandAction,
-    /// Resolved symbol alias metadata when addressed through `[symbols.properties]`.
-    pub symbol_origin: Option<PropertyAlias>,
-    /// Default provenance source when no explicit alias source is bound.
-    pub default_source: &'static str,
-}
-
-/// Immutable copied observation snapshot returned by `simoder.props.getFloat`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FloatObservation {
-    /// Effective observed float value.
-    pub value: f32,
-    /// Original base-game float value before active mod patches.
-    pub vanilla: f32,
-    /// Observation timestamp in milliseconds since Unix epoch.
-    pub observed_at_unix_ms: u64,
-    /// Host registry generation when the snapshot was captured.
-    pub generation: u64,
-    /// Count of consistent game instances sharing this observed field value.
-    pub instances: u32,
-    /// Human-readable host observation status label (for example `"active"`).
-    pub status: String,
-}
-
-/// Thread-safe host observation bridge supplying retained historical `PROP` values.
-pub trait PropObserver: Send + Sync {
-    /// Read one retained float observation for `(target, property_id)`, or `None` if unobserved.
-    fn read_float(&self, target: Tgi, property_id: u32) -> Result<Option<FloatObservation>, ScriptError>;
-}
-
-/// Strongly typed host binding determining which `simoder.props` operations are admitted.
-#[derive(Clone, Default)]
-pub enum PropHostAccess {
-    /// Standalone mode with no game PROP host; `hasCapability("game.props.float")` is `false`.
-    #[default]
-    Detached,
-    /// Preparation staging mode; writes validate aliases/limits offline, reads are rejected.
-    Preparation,
-    /// Full attached runtime host backed by an authoritative [`PropObserver`].
-    Attached(Arc<dyn PropObserver>),
-}
-
-impl fmt::Debug for PropHostAccess {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Detached => f.write_str("Detached"),
-            Self::Preparation => f.write_str("Preparation"),
-            Self::Attached(_) => f.write_str("Attached(<PropObserver>)"),
-        }
     }
 }
 

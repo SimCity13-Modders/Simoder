@@ -7,7 +7,8 @@
 //! `ValueScope` wrappers, and compiles/invokes ES5 scripts safely.
 
 #[cfg(target_pointer_width = "32")]
-use std::ffi::{CString, c_void};
+use std::ffi::{CStr, CString, c_void};
+use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(target_pointer_width = "32")]
 use std::mem::{size_of, transmute, zeroed};
 #[cfg(target_pointer_width = "32")]
@@ -18,8 +19,16 @@ use parking_lot::Mutex;
 #[cfg(target_pointer_width = "32")]
 use simoder_core::{ResolutionStrategy, resolve_symbol};
 
+#[cfg(target_arch = "x86")]
+use crate::win32_hook_util::read_struct;
 #[cfg(target_pointer_width = "32")]
 use crate::win32_hook_util::{read_bytes_exact, snapshot_loaded_module};
+#[cfg(target_pointer_width = "32")]
+use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+#[cfg(target_pointer_width = "32")]
+use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetThreadId};
+#[cfg(target_pointer_width = "32")]
+use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 #[cfg(target_pointer_width = "32")]
 #[derive(Clone, Copy)]
@@ -45,20 +54,10 @@ const PAGE_NOACCESS: u32 = 0x01;
 #[cfg(target_pointer_width = "32")]
 const PAGE_GUARD: u32 = 0x100;
 
+// The binding family's `MEMORY_BASIC_INFORMATION` is the single layout source; the assert pins
+// the x86 28-byte ABI handed to `VirtualQuery`.
 #[cfg(target_pointer_width = "32")]
-#[repr(C)]
-struct MemoryBasicInformation {
-    base_address: usize,
-    allocation_base: usize,
-    allocation_protect: u32,
-    region_size: usize,
-    state: u32,
-    protect: u32,
-    type_: u32,
-}
-
-#[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<MemoryBasicInformation>() == 28);
+const _: () = assert!(size_of::<MEMORY_BASIC_INFORMATION>() == 28);
 
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
@@ -71,24 +70,6 @@ struct ValueScopeStorage {
 
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(size_of::<ValueScopeStorage>() == 12);
-
-#[cfg(target_pointer_width = "32")]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn GetCurrentThreadId() -> u32;
-    fn GetThreadId(h_thread: *mut c_void) -> u32;
-    fn VirtualQuery(
-        lp_address: *const c_void,
-        lp_buffer: *mut MemoryBasicInformation,
-        dw_length: usize,
-    ) -> usize;
-}
-
-#[cfg(target_pointer_width = "32")]
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
-}
 
 /// Resolve retail `SimCity.exe` `EAWebKit` bridge entrypoints via [`simoder_core::binary_resolver`].
 pub fn initialize_eawebkit_bridge(verified_retail_file: bool) -> Result<(), String> {
@@ -295,6 +276,38 @@ pub fn eval_active_view_script(
     eval_active_view_inner(hwnd_val, Some(VIEW_PROBE_ES5), script_fn, arg_json)
 }
 
+/// Evaluate an approved `dev_ui` overlay while caching its compiled function per view.
+///
+/// The overlay function is installed once per page and script revision, then invoked
+/// through a small dispatcher. This keeps packet-heavy overlays (for example a DOM
+/// inspector polled from a DevTools window) from re-parsing their full source on
+/// every call, while page reloads transparently reinstall the function.
+///
+/// @param hwnd_val Verified game window handle.
+/// @param script_fn Overlay function expression `(function (packetText) { ... })`.
+/// @param arg_json Packet JSON passed to the overlay.
+/// @return The overlay's JSON reply.
+pub fn eval_active_view_script_cached(
+    hwnd_val: usize,
+    script_fn: &str,
+    arg_json: &str,
+) -> Result<String, String> {
+    let mut hasher = DefaultHasher::new();
+    script_fn.hash(&mut hasher);
+    let cache_id = hasher.finish();
+    let run = format!(
+        "(function(p){{var c=window.__simoderDevUiCache;var f=c&&c[\"{cache_id}\"];return (typeof f===\"function\")?f(p):\"simoder:dev-ui-missing\";}})"
+    );
+    let reply = eval_active_view_script(hwnd_val, &run, arg_json)?;
+    if reply != "simoder:dev-ui-missing" {
+        return Ok(reply);
+    }
+    let install = format!(
+        "(function(p){{var fn={script_fn}\n;var c=window.__simoderDevUiCache||{{}};c[\"{cache_id}\"]=fn;window.__simoderDevUiCache=c;return fn(p);}})"
+    );
+    eval_active_view_script(hwnd_val, &install, arg_json)
+}
+
 #[cfg(target_pointer_width = "32")]
 const VIEW_PROBE_ES5: &str = "(function(){try{var g=window.simcity,c=window.Client;var ok=!!(g&&c);var r=0;if(ok){if(g.gGlobalUIHandler)r=4;else if(g.cLauncher3D)r=3;else if(g.gUpdater)r=2;else r=1;}return JSON.stringify({ok:ok,rank:r});}catch(e){return '{\"ok\":false,\"rank\":0}';}})";
 #[cfg(not(target_pointer_width = "32"))]
@@ -331,19 +344,19 @@ fn is_readable(address: usize, len: usize) -> bool {
     let mut cursor = address;
     while cursor < end {
         // SAFETY: Valid `VirtualQuery` inspection without dereferencing caller memory.
-        let mut mbi: MemoryBasicInformation = unsafe { zeroed() };
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { zeroed() };
         // SAFETY: Valid output buffer.
         let n = unsafe {
             VirtualQuery(
                 cursor as *const c_void,
                 &mut mbi,
-                size_of::<MemoryBasicInformation>(),
+                size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
-        if n == 0 || mbi.state != MEM_COMMIT || (mbi.protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+        if n == 0 || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
             return false;
         }
-        let next = mbi.base_address.saturating_add(mbi.region_size);
+        let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
         if next <= cursor {
             return false;
         }
@@ -426,7 +439,9 @@ fn copy_value_utf8(value: *mut c_void) -> Result<String, String> {
         f(value)
     };
     if val_type != 4 {
-        return Err(format!("EAWebKit UI script returned non-string type {val_type}"));
+        return Err(format!(
+            "EAWebKit UI script returned non-string type {val_type}"
+        ));
     }
     let str_addr = vtable_method(value, 0x38, 0)?;
     let mut len: u32 = 0;
@@ -452,6 +467,50 @@ fn copy_value_utf8(value: *mut c_void) -> Result<String, String> {
     String::from_utf16(&units).map_err(|_| "Invalid UTF-16 returned by EAWebKit UI script".into())
 }
 
+/// Compile and invoke a script in one verified view, releasing all native values before returning.
+#[cfg(target_pointer_width = "32")]
+fn invoke_view(
+    bridge: &ResolvedEaWebKitBridge,
+    ctx: *mut c_void,
+    source: &CStr,
+    argument: &CStr,
+) -> Result<String, String> {
+    type FnCompile =
+        unsafe extern "thiscall" fn(*mut c_void, *const i8, *mut ValueScopeStorage) -> bool;
+    type FnInvoke = unsafe extern "thiscall" fn(
+        *mut c_void,
+        *mut ValueScopeStorage,
+        *mut ValueScopeStorage,
+        *mut ValueScopeStorage,
+    ) -> bool;
+    type FnText = unsafe extern "C" fn(*const i8, *mut ValueScopeStorage);
+    let compile_addr = vtable_method(ctx, 0x58, bridge.compile)?;
+    let invoke_addr = vtable_method(ctx, 0x50, bridge.invoke)?;
+    let mut function = ValueScope::new(bridge, ctx);
+    let mut input = ValueScope::new(bridge, ctx);
+    let mut output = ValueScope::new(bridge, ctx);
+    // SAFETY: The caller selected a readable view on the verified owning thread. The vtable
+    // targets match the bridge signatures and each value scope lives through the invocation.
+    unsafe {
+        let compile: FnCompile = transmute(compile_addr);
+        let invoke: FnInvoke = transmute(invoke_addr);
+        let text: FnText = transmute(bridge.text_assign);
+        if !compile(ctx, source.as_ptr(), &mut function.storage) {
+            return Err("EAWebKit UI script compilation failed".into());
+        }
+        text(argument.as_ptr(), &mut input.storage);
+        if !invoke(
+            ctx,
+            &mut function.storage,
+            &mut output.storage,
+            &mut input.storage,
+        ) {
+            return Err("EAWebKit UI script invocation failed".into());
+        }
+    }
+    copy_value_utf8(output.storage.value)
+}
+
 #[cfg(target_pointer_width = "32")]
 fn execute_packet_x86(
     bridge: &ResolvedEaWebKitBridge,
@@ -460,16 +519,118 @@ fn execute_packet_x86(
     script_source: &str,
     packet_json: &str,
 ) -> Result<String, String> {
-    if packet_json.len() > 131_072 {
+    // Raw game CSS/layout bootstrap packets can exceed the historical 128 KiB cap; keep a
+    // bounded safety ceiling large enough for the raw-asset handshake while still rejecting
+    // unbounded payloads.
+    if packet_json.len() > crate::ui_patch_host::MAX_UI_BOOTSTRAP_PACKET_BYTES {
         return Err("UI packet size out of bounds".into());
     }
-    let script_c = CString::new(script_source).map_err(|_| "script contains NUL".to_string())?;
     let packet_c = CString::new(packet_json).map_err(|_| "packet contains NUL".to_string())?;
-    let probe_source = probe_script.unwrap_or(script_source);
-    let probe_c = CString::new(probe_source).map_err(|_| "probe script contains NUL".to_string())?;
+    let uncached = probe_script
+        .map(|probe| {
+            Ok::<_, std::ffi::NulError>((CString::new(probe)?, CString::new(script_source)?))
+        })
+        .transpose()
+        .map_err(|_| "uncached script contains NUL".to_owned())?;
     let observe_c = CString::new(crate::ui_patch_host::UI_OBSERVE_PACKET_JSON)
         .map_err(|_| "observe packet NUL".to_string())?;
+    // Keep the compiled Base renderer in its own document. The owning thread can keep using
+    // the same renderer while game views transition, without retaining native JS values.
+    let mut hasher = DefaultHasher::new();
+    if probe_script.is_none() {
+        script_source.hash(&mut hasher);
+    }
+    let cache_id = hasher.finish();
+    let run_cached = CString::new(format!(
+        r#"(function(p){{var c=window.__simoderApplicatorV1;return c&&c.id==="{cache_id}"&&typeof c.run==="function"?c.run(p):"simoder:applicator-missing";}})"#
+    )).map_err(|_| "cached applicator probe contains NUL".to_owned())?;
+    let run_applicator = |ctx, arg: &CStr| {
+        let response = invoke_view(bridge, ctx, &run_cached, arg)?;
+        if response != "simoder:applicator-missing" {
+            return Ok(response);
+        }
+        let install = CString::new(format!(
+            "(function(p){{var renderer={script_source}\n;window.__simoderApplicatorV1={{id:\"{cache_id}\",run:renderer}};return renderer(p);}})"
+        )).map_err(|_| "applicator installer contains NUL".to_owned())?;
+        invoke_view(bridge, ctx, &install, arg)
+    };
 
+    let selected_ctx = select_game_context(bridge, hwnd_val, true, |ctx| {
+        let probe = if let Some((probe, _)) = &uncached {
+            invoke_view(bridge, ctx, probe, &observe_c)
+        } else {
+            run_applicator(ctx, &observe_c)
+        };
+        let obs_json = probe.ok()?;
+        if !obs_json.contains("\"ok\":true") {
+            return None;
+        }
+        Some(if probe_script.is_some() {
+            probe_rank(&obs_json)
+        } else if obs_json.contains("\"ingame.options\"") {
+            4
+        } else if obs_json.contains("\"main.menu\"") {
+            3
+        } else if obs_json.contains("\"launcher.menu\"") {
+            2
+        } else {
+            1
+        })
+    })?;
+    if let Some((_, script)) = &uncached {
+        invoke_view(bridge, selected_ctx, script, &packet_c)
+    } else {
+        run_applicator(selected_ctx, &packet_c)
+    }
+}
+
+/// Read the rank emitted by the active-view probe.
+#[cfg(target_pointer_width = "32")]
+fn probe_rank(observation: &str) -> i32 {
+    serde_json::from_str::<serde_json::Value>(observation)
+        .ok()
+        .and_then(|value| value.get("rank").and_then(serde_json::Value::as_i64))
+        .unwrap_or(1) as i32
+}
+
+/// Borrow the active SDK view immediately from the verified game UI context.
+#[cfg(target_arch = "x86")]
+pub(crate) fn active_inspector_view(hwnd_val: usize) -> Result<usize, String> {
+    let bridge = (*RESOLVED_BRIDGE.lock()).ok_or("EAWebKit bridge is not initialized")?;
+    let probe = CString::new(VIEW_PROBE_ES5).map_err(|error| error.to_string())?;
+    let context = select_game_context(&bridge, hwnd_val, true, |ctx| {
+        let observation = invoke_view(&bridge, ctx, &probe, c"").ok()?;
+        observation
+            .contains("\"ok\":true")
+            .then(|| probe_rank(&observation))
+    })?;
+    // The verified retail game context stores its View at this member offset.
+    // The consumer checks the full EAWebKit vtable profile before calling a method.
+    read_struct::<usize>(context as usize + 0xB0)
+        .filter(|&view| view != 0)
+        .ok_or_else(|| "The selected game context has no EAWebKit View".into())
+}
+
+/// Check whether the exact Inspector target is still indexed by the live game UI.
+#[cfg(target_arch = "x86")]
+pub(crate) fn contains_inspector_view(hwnd_val: usize, view: usize) -> bool {
+    let Some(bridge) = *RESOLVED_BRIDGE.lock() else {
+        return false;
+    };
+    select_game_context(&bridge, hwnd_val, false, |ctx| {
+        (read_struct::<usize>(ctx as usize + 0xB0) == Some(view)).then_some(0)
+    })
+    .is_ok()
+}
+
+/// Select the highest-ranked eligible game context on EAWebKit's owning UI thread.
+#[cfg(target_pointer_width = "32")]
+fn select_game_context(
+    bridge: &ResolvedEaWebKitBridge,
+    hwnd_val: usize,
+    active_only: bool,
+    mut rank: impl FnMut(*mut c_void) -> Option<i32>,
+) -> Result<*mut c_void, String> {
     // SAFETY: Verify owning thread affinity against resolved `native_thread_slot` and `hwnd_val`.
     let (current_tid, native_tid, window_tid) = unsafe {
         let cur = GetCurrentThreadId();
@@ -504,9 +665,6 @@ fn execute_packet_x86(
 
     type FnCount = unsafe extern "thiscall" fn(*mut c_void) -> i32;
     type FnContext = unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void;
-    type FnCompile = unsafe extern "thiscall" fn(*mut c_void, *const i8, *mut ValueScopeStorage) -> bool;
-    type FnInvoke = unsafe extern "thiscall" fn(*mut c_void, *mut ValueScopeStorage, *mut ValueScopeStorage, *mut ValueScopeStorage) -> bool;
-    type FnText = unsafe extern "C" fn(*const i8, *mut ValueScopeStorage);
 
     let count_addr = vtable_method(root, 0x54, bridge.view_count)?;
     // SAFETY: Verified `GetViewCount`.
@@ -517,8 +675,8 @@ fn execute_packet_x86(
     if count <= 0 || count > 16 {
         return Err(format!("Native UI view count {count} out of range"));
     }
+    // SAFETY: `vtable_method(root, 0x4C, ...)` returned the verified `context_at` function address from the resolved EAWebKit vtable, and the `thiscall` signature matches `FnContext`.
     let ctx_fn: FnContext = unsafe { transmute(vtable_method(root, 0x4C, bridge.context_at)?) };
-    let text_fn: FnText = unsafe { transmute(bridge.text_assign) };
 
     let mut selected_ctx: *mut c_void = null_mut();
     let mut selected_rank: i32 = -1;
@@ -529,73 +687,30 @@ fn execute_packet_x86(
         if !is_readable(ctx as usize, 0x15c) {
             continue;
         }
-        let frames_slot = (root as usize) + 0x40;
-        if !is_readable(frames_slot, 4) {
-            continue;
-        }
-        // SAFETY: Reads active frame flag at `frames[idx] + 8` matching verified C++ bridge.
-        let skip = unsafe {
-            let frames = (frames_slot as *const *const *const u8).read_unaligned();
-            let frame_entry_addr = (frames as usize).saturating_add((idx as usize) * size_of::<usize>());
-            if !is_readable(frame_entry_addr, size_of::<usize>()) {
-                true
-            } else {
-                let frame = (frame_entry_addr as *const *const u8).read_unaligned();
-                !is_readable((frame as usize).saturating_add(8), 1) || *frame.add(8) != 0
+        if active_only {
+            let frames_slot = (root as usize) + 0x40;
+            if !is_readable(frames_slot, 4) {
+                continue;
             }
-        };
-        if skip {
-            continue;
-        }
-
-        let Ok(compile_addr) = vtable_method(ctx, 0x58, bridge.compile) else {
-            continue;
-        };
-        let Ok(invoke_addr) = vtable_method(ctx, 0x50, bridge.invoke) else {
-            continue;
-        };
-        let compile: FnCompile = unsafe { transmute(compile_addr) };
-        let invoke: FnInvoke = unsafe { transmute(invoke_addr) };
-
-        let mut func_scope = ValueScope::new(bridge, ctx);
-        // SAFETY: Verified `Compile` on active EAWebKit view context.
-        if !unsafe { compile(ctx, probe_c.as_ptr(), &mut func_scope.storage) } {
-            continue;
-        }
-        let mut arg_scope = ValueScope::new(bridge, ctx);
-        let mut res_scope = ValueScope::new(bridge, ctx);
-        // SAFETY: Verified `Text` assign + `Invoke`.
-        unsafe {
-            text_fn(observe_c.as_ptr(), &mut arg_scope.storage);
-            if !invoke(
-                ctx,
-                &mut func_scope.storage,
-                &mut res_scope.storage,
-                &mut arg_scope.storage,
-            ) {
+            // SAFETY: Reads active frame flag at `frames[idx] + 8` matching verified C++ bridge.
+            let skip = unsafe {
+                let frames = (frames_slot as *const *const *const u8).read_unaligned();
+                let frame_entry_addr =
+                    (frames as usize).saturating_add((idx as usize) * size_of::<usize>());
+                if !is_readable(frame_entry_addr, size_of::<usize>()) {
+                    true
+                } else {
+                    let frame = (frame_entry_addr as *const *const u8).read_unaligned();
+                    !is_readable((frame as usize).saturating_add(8), 1) || *frame.add(8) != 0
+                }
+            };
+            if skip {
                 continue;
             }
         }
-        let Ok(obs_json) = copy_value_utf8(res_scope.storage.value) else {
+
+        let Some(rank) = rank(ctx) else {
             continue;
-        };
-        if !obs_json.contains("\"ok\":true") {
-            continue;
-        }
-        let rank = if probe_script.is_some() {
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&obs_json) {
-                parsed.get("rank").and_then(|v| v.as_i64()).unwrap_or(1) as i32
-            } else {
-                1
-            }
-        } else if obs_json.contains("\"ingame.options\"") {
-            4
-        } else if obs_json.contains("\"main.menu\"") {
-            3
-        } else if obs_json.contains("\"launcher.menu\"") {
-            2
-        } else {
-            1
         };
         if rank > selected_rank {
             selected_rank = rank;
@@ -607,26 +722,5 @@ fn execute_packet_x86(
         return Err("No active EAWebKit view accepted UI patch script".into());
     }
 
-    let compile: FnCompile = unsafe { transmute(vtable_method(selected_ctx, 0x58, bridge.compile)?) };
-    let invoke: FnInvoke = unsafe { transmute(vtable_method(selected_ctx, 0x50, bridge.invoke)?) };
-    let mut func_scope = ValueScope::new(bridge, selected_ctx);
-    // SAFETY: Verified `Compile` for final sync packet.
-    if !unsafe { compile(selected_ctx, script_c.as_ptr(), &mut func_scope.storage) } {
-        return Err("Selected EAWebKit view failed compiling UI patch applicator".into());
-    }
-    let mut arg_scope = ValueScope::new(bridge, selected_ctx);
-    let mut res_scope = ValueScope::new(bridge, selected_ctx);
-    // SAFETY: Verified `Text` assign + `Invoke`.
-    unsafe {
-        text_fn(packet_c.as_ptr(), &mut arg_scope.storage);
-        if !invoke(
-            selected_ctx,
-            &mut func_scope.storage,
-            &mut res_scope.storage,
-            &mut arg_scope.storage,
-        ) {
-            return Err("EAWebKit UI patch invoke failed".into());
-        }
-    }
-    copy_value_utf8(res_scope.storage.value)
+    Ok(selected_ctx)
 }

@@ -61,7 +61,10 @@ fn redact_windows_user_paths(input: &str) -> String {
             out.push_str("<USERPROFILE>");
             i = drive_idx + 9;
             while i < bytes.len()
-                && !matches!(bytes[i], b'\\' | b'/' | b'"' | b'\'' | b',' | b')' | b';' | b'}')
+                && !matches!(
+                    bytes[i],
+                    b'\\' | b'/' | b'"' | b'\'' | b',' | b')' | b';' | b'}'
+                )
                 && !bytes[i].is_ascii_whitespace()
             {
                 i += 1;
@@ -93,7 +96,10 @@ fn redact_posix_home_paths(input: &str) -> String {
             out.push_str("<USERPROFILE>");
             i += 6;
             while i < bytes.len()
-                && !matches!(bytes[i], b'/' | b'\\' | b'"' | b'\'' | b',' | b')' | b';' | b'}')
+                && !matches!(
+                    bytes[i],
+                    b'/' | b'\\' | b'"' | b'\'' | b',' | b')' | b';' | b'}'
+                )
                 && !bytes[i].is_ascii_whitespace()
             {
                 i += 1;

@@ -32,10 +32,17 @@ nonempty `source` documenting the mapping. Property symbols can also include
 `type`, `description`, `unit` and `origin`. Use `name` in the patch target or
 property table to resolve an alias; if numeric identity is also provided, it
 must match. Names do not resolve game addresses or create unsupported runtime
-capabilities.
+capabilities. Canonical dictionary symbols also resolve directly in
+`target`/`name` without declaring `[symbols.*]`, for example
+`target = "building.sanitizer"` and `name = "prop.upkeep_cost"`; a manifest
+alias may not shadow a canonical symbol or reserved canonical prefix (ADR-0010).
 
-Supported scalar float operations are `set`, `add`, `subtract`, `multiply` and
-`divide`. Duplicate operations on the same TGI/property, unknown names,
+Typed property patches support all fifteen PROP types and homogeneous arrays via
+`array = true` on the property entry; structured inline tables carry `key`, `text`,
+vectors, colours, `transform` and `bbox` values. `set` applies to every scalar type
+and array; `add`, `subtract`, `multiply` and `divide` are limited to numeric
+`float`, `int32` and `uint32` scalars with finite/checked-overflow and zero-divisor
+validation. Duplicate operations on the same TGI/property, unknown names,
 incompatible symbol types, non-finite values and invalid divide operations reject
 the candidate. A rejected candidate does not replace an active generation.
 
