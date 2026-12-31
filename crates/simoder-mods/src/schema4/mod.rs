@@ -137,10 +137,10 @@
 //! # Global allocation and conflicts
 //!
 //! A Schema 4 mod declares names and geometry only; `allocation` is the pure Simoder-owned
-//! allocator: region-list slots from `15` up (retail `0..=14` reserved; `region_slots.toon` stays
+//! allocator: region-list slots (retail `0..=14` reserved; `region_slots.toon` stays
 //! the slot owner via [`AllocationState::region_slots`] / [`RegionFrameworkReport::allocated_region_slots`]),
-//! per-city environments/uids and per-region box slots from `1042` up (retail `1026..=1041`
-//! reserved), deterministic order (activation, manifest id, region name; cities by name), and
+//! per-city environments/uids and per-region box slots (retail `1026..=1041` reserved), which
+//! normally follow from the names of the region and its cities, deterministic order (activation, manifest id, region name; cities by name), and
 //! independent per-region allocations. Conflicts are first-wins with a typed [`AllocationConflict`]
 //! (winner, loser, contested id, both resolutions) plus the `region-framework regions=… slots=…
 //! conflicts=…` line; retail-name/retail-slot collisions have no winner. It also owns
@@ -261,15 +261,16 @@ pub use allocation::{
     AllocatedCity, AllocatedRegion, AllocationConflict, AllocationSpace, AllocationState,
     CityAllocationRequest, Claimant, ConflictKind, FIRST_CUSTOM_BOX_SLOT, FIRST_CUSTOM_REGION_SLOT,
     INTERNAL_UNIT_UID_BASE, INTERNAL_UNIT_UID_CITY_OFFSET, INTERNAL_UNIT_UID_STRIDE,
-    MAX_ALLOCATABLE_SITE_UID, MAX_CUSTOM_REGION_SLOT, MAX_SITE_UID, REGION_UNIT_SLOT_UID_BASE,
-    REGION_VIEW_BOX_UID_BASE, REGION_VIEW_BOX_UID_LIMIT, RETAIL_BOX_SLOT_FIRST,
-    RETAIL_BOX_SLOT_LAST, RETAIL_REGION_NAMES, RETAIL_REGION_SLOT_COUNT, RegionAllocationRequest,
-    RegionFrameworkReport, SHARED_PLOT_LOW_UID_BLOCK_END, SIMODER_CITY_UID_BASE,
-    SIMODER_ENVIRONMENT_BASE, allocate_regions, city_internal_unit_uid_base, great_work_site_uid,
-    great_work_site_uids, is_allocatable_site_uid, is_internal_unit_uid,
-    is_region_internal_unit_uid_base, is_region_view_box_uid, is_representable_site_uid,
-    is_reserved_id, is_retail_box_slot, is_retail_region_slot, is_shared_plot_anchor_low_uid,
-    region_internal_unit_uid_base, retail_name_collision, shared_plot_great_work_slot_uid,
+    MAX_ALLOCATABLE_SITE_UID, MAX_CUSTOM_REGION_SLOT, MAX_SITE_UID, NAME_ENVIRONMENT_BASE,
+    NAME_REGION_SLOT_BASE, NAME_UID_BASE, REGION_UNIT_SLOT_UID_BASE, REGION_VIEW_BOX_UID_BASE,
+    REGION_VIEW_BOX_UID_LIMIT, RETAIL_BOX_SLOT_FIRST, RETAIL_BOX_SLOT_LAST, RETAIL_REGION_NAMES,
+    RETAIL_REGION_SLOT_COUNT, RegionAllocationRequest, RegionFrameworkReport,
+    SHARED_PLOT_LOW_UID_BLOCK_END, SIMODER_CITY_UID_BASE, SIMODER_ENVIRONMENT_BASE,
+    allocate_regions, city_internal_unit_uid_base, great_work_site_uid, great_work_site_uids,
+    is_allocatable_site_uid, is_internal_unit_uid, is_region_internal_unit_uid_base,
+    is_region_view_box_uid, is_representable_site_uid, is_reserved_id, is_retail_box_slot,
+    is_retail_region_slot, is_shared_plot_anchor_low_uid, region_internal_unit_uid_base,
+    retail_name_collision, shared_plot_great_work_slot_uid,
 };
 pub use allocation_store::{
     ALLOCATION_STATE_FILE_NAME, ALLOCATION_STATE_SCHEMA, AllocationStateDocument,
@@ -334,9 +335,8 @@ pub use synthesis::{
     REGION_BORDER_BAND_FRACTION, REGION_PLOT_BASE_HALF_METERS, REGION_UNIT_MAP_HALF, REMOTE_AIR_Z,
     REMOTE_BOAT_Z, ROAD_PORTAL_ID, RegionCityPlacement, RegionUnitInputs, SCHEMATIC_UNIT_Z,
     SITE_UID_BIN_KEY, TELEMETRY_ID, TRADE_LINK_TEMPLATE_ID, TRADING_CITY_CONNECTION_ID,
-    TRADING_CONFLICT_RADIUS,
-    TRADING_LOCAL_DONOR, TRADING_LOCAL_OFFSET, UNIT_FLAG_POSITION, UNIT_FLAG_RESERVED8,
-    UNIT_FLAG_ROTATION, UNIT_FLAG_SCALE, UNIT_TABLE_VERSION, template,
+    TRADING_CONFLICT_RADIUS, TRADING_LOCAL_DONOR, TRADING_LOCAL_OFFSET, UNIT_FLAG_POSITION,
+    UNIT_FLAG_RESERVED8, UNIT_FLAG_ROTATION, UNIT_FLAG_SCALE, UNIT_TABLE_VERSION, template,
 };
 pub use synthesis::{
     AIR_PORTAL_POSITION, AUX_NORTH_POSITION, AUX_SOUTH_POSITION, BOAT_PORTAL_POSITION,
@@ -439,14 +439,13 @@ pub use synthesis::{
     CityRoadEntry, ConnectivityExpectation, ConnectivitySummary, EdgeMarkerLocal, EdgeMarkerSpec,
     EgbError, HighwayEntry, INVALID_SLOT, JUNCTION_OUTSET_METERS, PATH_SET_VERSION,
     PORTAL_JUNCTION_METERS, PORTAL_JUNCTION_MIN_METERS, PathSet, PathSetError, PathSetPath,
-    PathSetPointMeta,
-    PathSetRoute, PathSetSegment, PathSetTangentMode, RailSpec, RegionalEgbInput,
+    PathSetPointMeta, PathSetRoute, PathSetSegment, PathSetTangentMode, RailSpec, RegionalEgbInput,
     RegionalEgbOutput, RegionalPortal, RoadNetwork, RoadNetworkError, RoadSegment2, RoadSpec,
-    RouteUnitUids, StateEgbTail, UnitError, UnitGraphInput, UnitOptions, UnitPlanError,
-    UnitRecord, UnitTable, WaterwaySpec, build_regional_egb,
-    build_regional_egb_skipping_city_tails, build_shared_plot_region_units, city_box_records,
-    city_unit_table, decode_pathset, decode_pathset_prefix, donor_city_units, encode_pathset,
-    map_xy, pair_marker_uids_from_unit_table, portal_rotation_for_segments, region_unit_table,
+    RouteUnitUids, StateEgbTail, UnitError, UnitGraphInput, UnitOptions, UnitPlanError, UnitRecord,
+    UnitTable, WaterwaySpec, build_regional_egb, build_regional_egb_skipping_city_tails,
+    build_shared_plot_region_units, city_box_records, city_unit_table, decode_pathset,
+    decode_pathset_prefix, donor_city_units, encode_pathset, map_xy,
+    pair_marker_uids_from_unit_table, portal_rotation_for_segments, region_unit_table,
     route_unit_uids_from_unit_table, trade_link_unit_id, trade_pair_family, trade_partner_index,
 };
 pub use synthesis::{

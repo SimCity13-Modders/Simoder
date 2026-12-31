@@ -9,11 +9,11 @@ use common::schema4::*;
 use common::symbols::type_id;
 use simoder_mods::schema4::{
     AllocationState, FIRST_CUSTOM_BOX_SLOT, FIRST_CUSTOM_REGION_SLOT, MAX_CUSTOM_REGION_SLOT,
-    REGION_VIEW_BOX_UID_BASE, RegionFailure, RetailTemplate, SIMODER_ENVIRONMENT_BASE,
-    Schema4MountInput, SynthesisBinding, UnitTable, city_internal_unit_uid_base,
-    decode_state_prefix, gunzip_state, load_region_mod, plan_region_with_binding,
-    prepare_schema4_mod, prepare_schema4_mods, region_internal_unit_uid_base, sha256_hex,
-    synthesize_generated_states,
+    NAME_ENVIRONMENT_BASE, NAME_REGION_SLOT_BASE, REGION_VIEW_BOX_UID_BASE, RegionFailure,
+    RetailTemplate, SIMODER_ENVIRONMENT_BASE, Schema4MountInput, Schema4MountPlan,
+    SynthesisBinding, UnitTable, city_internal_unit_uid_base, decode_state_prefix, gunzip_state,
+    load_region_mod, plan_region_with_binding, prepare_schema4_mod, prepare_schema4_mods,
+    region_internal_unit_uid_base, sha256_hex, synthesize_generated_states,
 };
 
 /// Unit uids of one overlay-delivered EcoGame state of a mounted region (split).
@@ -54,6 +54,15 @@ fn state_unit_uids(states: &[simoder_mods::schema4::GeneratedState], instance: u
         .iter()
         .map(|unit| unit.uid)
         .collect()
+}
+
+/// State of a PC that numbered `regions` locally before: they keep counting up from the first slot.
+fn numbered_locally(regions: &[&str]) -> AllocationState {
+    let names = regions.iter().map(|region| region.to_string());
+    AllocationState {
+        region_slots: names.zip(FIRST_CUSTOM_REGION_SLOT..).collect(),
+        ..AllocationState::default()
+    }
 }
 
 /// Build one valid mod directory named `mod_dir_name` with one 8 km city per region.
@@ -146,13 +155,14 @@ fn one_region_mounts_with_allocated_identities_and_synthesized_package() {
     assert_eq!(mounted.mod_id, "simoder.alpha");
     assert_eq!(mounted.region_id, "superflat");
     assert_eq!(mounted.activation_order, 0);
-    assert_eq!(mounted.slot, FIRST_CUSTOM_REGION_SLOT);
+    // Every number follows from the names `superflat` and `superflat-city`.
+    assert_eq!(mounted.slot, 380_656);
     assert_eq!(mounted.cities.len(), 1);
     let city = &mounted.cities[0];
     assert_eq!(city.city, "superflat-city");
-    assert_eq!(city.environment, SIMODER_ENVIRONMENT_BASE);
-    assert_eq!(city.city_uid, REGION_VIEW_BOX_UID_BASE);
-    assert_eq!(city.box_slot, FIRST_CUSTOM_BOX_SLOT);
+    assert_eq!(city.environment, NAME_ENVIRONMENT_BASE + 176_069);
+    assert_eq!(city.city_uid, 176_069);
+    assert_eq!(city.box_slot, 176_069);
 
     // Package bytes/digest/size + cache key + manifest are internally consistent.
     assert_eq!(mounted.package_size, mounted.package.len() as u64);
@@ -244,8 +254,9 @@ fn one_region_mounts_with_allocated_identities_and_synthesized_package() {
     for needle in [
         "schema4-region-mounted",
         "region=simoder.alpha:superflat",
-        "slot=15",
-        "cities=[superflat-city:534D0000:00000402:1042]",
+        "slot=380656",
+        "cities=[superflat-city:5352AFC5:0002AFC5:176069]",
+        "numbers=name",
         &format!("package={}", mounted.package_digest),
         &format!("cache={}", mounted.manifest.cache_key),
     ] {
@@ -261,7 +272,8 @@ fn a_multi_region_mod_allocates_each_region_independently() {
     let _ = common::game_data::ensure_game_data();
     let root = tempfile::tempdir().expect("temp dir");
     let mod_root = mount_mod(root.path(), "simoder.multi", &["alpha", "beta"]);
-    let plan = prepare_schema4_mod(&mod_root, 0, &AllocationState::default()).expect("prepares");
+    let plan =
+        prepare_schema4_mod(&mod_root, 0, &numbered_locally(&["alpha", "beta"])).expect("prepares");
     assert_eq!(plan.mounted.len(), 2);
     let regions: Vec<&str> = plan.mounted.iter().map(|m| m.region_id.as_str()).collect();
     assert_eq!(regions, ["alpha", "beta"]);
@@ -340,7 +352,7 @@ fn a_duplicate_region_name_is_first_wins_with_a_typed_conflict() {
     assert_eq!(plan.state.region_slots.len(), 1);
     assert_eq!(
         plan.state.region_slots.get("shared"),
-        Some(&FIRST_CUSTOM_REGION_SLOT)
+        Some(&plan.mounted[0].slot)
     );
     assert_eq!(
         plan.log_line(),
@@ -609,6 +621,23 @@ fn synthesis_failure_after_allocation_never_pins_identities() {
 
 #[test]
 fn adjacent_mounted_regions_use_disjoint_internal_unit_uids() {
+    let plan = assert_disjoint_internal_unit_uids(&numbered_locally(&["alpha", "beta"]));
+    assert_eq!(plan.mounted[0].slot, FIRST_CUSTOM_REGION_SLOT);
+    assert_eq!(plan.mounted[1].slot, FIRST_CUSTOM_REGION_SLOT + 1);
+}
+
+#[test]
+fn regions_numbered_by_name_use_disjoint_internal_unit_uids() {
+    let plan = assert_disjoint_internal_unit_uids(&AllocationState::default());
+    assert!(
+        plan.mounted
+            .iter()
+            .all(|region| region.slot >= NAME_REGION_SLOT_BASE)
+    );
+}
+
+/// Mount two regions with `state` and check that their states share no unit uid.
+fn assert_disjoint_internal_unit_uids(state: &AllocationState) -> Schema4MountPlan {
     // Two consecutive regions (single city each) reproduce the A1 -> A2 load sequence: before the
     // fix the first region's city internal uids started at the second region's allocated city uid,
     // and the second region's region-state unit reused that uid. The mount path must bind each
@@ -618,19 +647,16 @@ fn adjacent_mounted_regions_use_disjoint_internal_unit_uids() {
     let _ = common::game_data::ensure_game_data();
     let root = tempfile::tempdir().expect("temp dir");
     let mod_root = routed_mod(root.path(), "simoder.envfix", &["alpha", "beta"]);
-    let plan = prepare_schema4_mod(&mod_root, 0, &AllocationState::default()).expect("prepares");
+    let plan = prepare_schema4_mod(&mod_root, 0, state).expect("prepares");
     assert_eq!(plan.mounted.len(), 2);
     let alpha = &plan.mounted[0];
     let beta = &plan.mounted[1];
-    assert_eq!(alpha.slot, FIRST_CUSTOM_REGION_SLOT);
-    assert_eq!(beta.slot, FIRST_CUSTOM_REGION_SLOT + 1);
+    assert!(alpha.slot <= MAX_CUSTOM_REGION_SLOT);
     assert!(beta.slot <= MAX_CUSTOM_REGION_SLOT);
 
     let mut per_region: Vec<(u32, std::collections::BTreeSet<u32>)> = Vec::new();
-    for (mounted, city_uid) in [
-        (alpha, REGION_VIEW_BOX_UID_BASE),
-        (beta, REGION_VIEW_BOX_UID_BASE + 1),
-    ] {
+    for mounted in [alpha, beta] {
+        let city_uid = mounted.cities[0].city_uid;
         let region_uids = state_unit_uids(&mounted.states, 0x7439_CB9C);
         let city_uids = state_unit_uids(&mounted.states, 0x031B_DB87);
         let region_base = region_internal_unit_uid_base(mounted.slot).expect("region uid base");
@@ -666,6 +692,7 @@ fn adjacent_mounted_regions_use_disjoint_internal_unit_uids() {
         overlap.is_empty(),
         "adjacent mounted regions share EGB unit uids: {overlap:08X?}"
     );
+    plan
 }
 
 #[test]

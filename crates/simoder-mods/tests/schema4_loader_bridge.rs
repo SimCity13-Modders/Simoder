@@ -128,7 +128,8 @@ fn region_declaration_adapter_maps_schema4_region_and_city_identities() {
     assert_eq!(city.box_id(), "superflat-city", "box id = city name");
     assert_eq!(
         city.environment(),
-        u64::from(simoder_mods::schema4::SIMODER_ENVIRONMENT_BASE)
+        0x5352_AFC5,
+        "follows from the region and city name"
     );
     let profile = city.profile();
     assert_eq!(profile.side_meters(), 8192);

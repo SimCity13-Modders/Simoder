@@ -37,7 +37,7 @@
 //!   (validation uses the stable [`RuleId`] kebab name; allocation uses
 //!   [`AllocationConflict::id`] plus the winner; synthesis uses `synthesis`);
 //! - `schema4-region-mounted region=<mod:region> slot=… cities=<env/uid/box;…> package=<digest>
-//!   bytes=<size> cache=<cache-key>`.
+//!   bytes=<size> cache=<cache-key> numbers=<name|local>`.
 //!
 //! A mod whose regions are all rejected yields a clean empty plan (no mounted regions, empty
 //! allocation report, unchanged state) with the rejection lines as reasons.
@@ -431,7 +431,7 @@ fn prepare_loaded(mods: &[LoadedMod], state: &AllocationState) -> Schema4MountPl
                         box_slot: city.box_slot,
                     })
                     .collect();
-                let log_line = mounted_log_line(
+                let mut log_line = mounted_log_line(
                     &allocated.mod_id,
                     &allocated.region,
                     slot,
@@ -440,6 +440,11 @@ fn prepare_loaded(mods: &[LoadedMod], state: &AllocationState) -> Schema4MountPl
                     synthesized.package_size,
                     &synthesized.cache_key.digest_hex(),
                 );
+                log_line.push_str(if allocated.numbered_by_name {
+                    " numbers=name"
+                } else {
+                    " numbers=local"
+                });
                 mounted.push(MountedRegion {
                     mod_id: allocated.mod_id.clone(),
                     region_id: allocated.region.clone(),

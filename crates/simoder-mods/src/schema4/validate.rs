@@ -16,6 +16,7 @@ use simoder_formats::region_profile::{
 
 use crate::{assets, config, region_manifest::derive_secondary_sides};
 
+use super::allocation::name_numbers::GREAT_WORK_PIN_PREFIX;
 use super::great_works::{CityFootprint, RawGreatWork, validate_great_works};
 use super::network::{
     RawEdgeMarker, RawPortal, RegionRoads, RoadNetworkFrame, validate_road_network,
@@ -725,6 +726,13 @@ fn validate_city(
         ));
     }
     validate_name(&location, "name", &name)?;
+    if name.starts_with(GREAT_WORK_PIN_PREFIX) {
+        return Err(Schema4Error::new(
+            RuleId::InvalidManifest,
+            format!("{location}:name"),
+            format!("city name '{name}' can't start with '{GREAT_WORK_PIN_PREFIX}'"),
+        ));
+    }
     validate_locale_key(&location, "nameKey", &raw.name_key)?;
     validate_locale_key(&location, "descriptionKey", &raw.description_key)?;
     validate_extent(&location, raw.width_meters, raw.height_meters)?;

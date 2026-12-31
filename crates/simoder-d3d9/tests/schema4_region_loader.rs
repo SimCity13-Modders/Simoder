@@ -25,10 +25,15 @@ use simoder_formats::symbol_dictionary::{
 };
 use simoder_mods::schema4::{
     ALLOCATION_STATE_FILE_NAME, ED_TILE_HEADER, NORTH_PLOT_AUX_ID, REGION_STATE_ENVIRONMENT,
-    REGION_VIEW_BOX_UID_BASE, RETAIL_REGION_STATE_INSTANCE, RetailTemplate, SHARED_PLOT_ANCHOR_ID,
-    SOUTH_PLOT_AUX_ID, binding_payload, city_environment_payload, city_list_payload_for_cities,
-    decode_state_prefix, gunzip_state, load_allocation_state, sha256_hex, source_tree_digest,
+    RETAIL_REGION_STATE_INSTANCE, RetailTemplate, SHARED_PLOT_ANCHOR_ID, SOUTH_PLOT_AUX_ID,
+    binding_payload, city_environment_payload, city_list_payload_for_cities, decode_state_prefix,
+    gunzip_state, load_allocation_state, sha256_hex, source_tree_digest,
 };
+
+/// Numbers that follow from the region name `superflat` and the city name `c1`.
+const SUPERFLAT_SLOT: u32 = 380_656;
+const SUPERFLAT_UID: u32 = 458_572;
+const SUPERFLAT_ENVIRONMENT: u32 = 0x5350_0000 + SUPERFLAT_UID;
 
 const SIDECAR: &str = "region_slots.toon";
 
@@ -390,11 +395,15 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
     let applied = &report.applied()[0];
     assert_eq!(applied.mod_id, "mod.schema4");
     assert_eq!(applied.region.region_id(), "superflat");
-    assert_eq!(applied.region.slot(), 15, "allocated region-list slot");
+    assert_eq!(
+        applied.region.slot(),
+        SUPERFLAT_SLOT,
+        "allocated region-list slot"
+    );
     assert_eq!(applied.region.cities().len(), 1);
     let city = &applied.region.cities()[0];
     assert_eq!(city.box_id(), "c1");
-    assert_eq!(city.environment(), 0x534D_0000);
+    assert_eq!(city.environment(), u64::from(SUPERFLAT_ENVIRONMENT));
     let profile = city.profile();
     assert_eq!(profile.side_meters(), 8192);
     assert_eq!(profile.eco_side(), 512);
@@ -402,7 +411,9 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
     assert_eq!(profile.physics_face(), 1024);
     assert_eq!(profile.control_rt_side(), 4096);
     assert_eq!(
-        registry.get_profile(0x534D_0000).map(|p| p.side_meters()),
+        registry
+            .get_profile(u64::from(SUPERFLAT_ENVIRONMENT))
+            .map(|p| p.side_meters()),
         Some(8192)
     );
     assert_eq!(registry.owner_profiles("mod.schema4").len(), 1);
@@ -416,13 +427,13 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
     assert_eq!(templates.len(), 1, "one schema-4 template row");
     assert_eq!(
         templates.single_environment("superflat"),
-        DeclaredEnvironment::Resolved(0x534D_0000),
+        DeclaredEnvironment::Resolved(SUPERFLAT_ENVIRONMENT),
         "single-city template resolves from its name alone"
     );
     assert_eq!(
-        templates.resolve("superflat", Some(REGION_VIEW_BOX_UID_BASE)),
-        DeclaredEnvironment::Resolved(0x534D_0000),
-        "city site id == allocated low region-view box city uid"
+        templates.resolve("superflat", Some(SUPERFLAT_UID)),
+        DeclaredEnvironment::Resolved(SUPERFLAT_ENVIRONMENT),
+        "city site id == allocated city uid"
     );
     assert_eq!(
         templates.resolve("superflat", Some(99)),
@@ -436,7 +447,7 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
         registry
             .state_environment_owner(region_group)
             .map(|(environment, profile)| (environment, profile.side_meters())),
-        Some((0x534D_0000, 8192)),
+        Some((u64::from(SUPERFLAT_ENVIRONMENT), 8192)),
         "region alias resolves to the schema-4 city profile"
     );
     assert!(
@@ -458,7 +469,7 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
     // Slot sidecar + allocation-state pins persisted (region slots stay in the sidecar).
     assert_eq!(
         fs::read_to_string(state_dir.join(SIDECAR)).expect("sidecar"),
-        "superflat,15\n"
+        format!("superflat,{SUPERFLAT_SLOT}\n")
     );
     let pins = load_allocation_state(&state_dir.join(ALLOCATION_STATE_FILE_NAME))
         .expect("pins read")
@@ -467,13 +478,16 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
         pins.region_slots.is_empty(),
         "region slots stay with the sidecar"
     );
-    assert_eq!(pins.environments.get("superflat/c1"), Some(&0x534D_0000));
+    assert_eq!(
+        pins.environments.get("superflat/c1"),
+        Some(&SUPERFLAT_ENVIRONMENT)
+    );
     assert_eq!(
         pins.city_uids.get("superflat/c1"),
-        Some(&REGION_VIEW_BOX_UID_BASE),
-        "default city uid is the low region-view box uid base (1026)"
+        Some(&SUPERFLAT_UID),
+        "city uid follows from the names"
     );
-    assert_eq!(pins.box_slots.get("superflat/c1"), Some(&1042));
+    assert_eq!(pins.box_slots.get("superflat/c1"), Some(&SUPERFLAT_UID));
 
     // Derived cache: receipt-only manifest under the planned directory; no DBPF package is
     // persisted. The derived package bytes are carried in memory by the declared record.
@@ -513,15 +527,15 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
         Some(package_bytes.len() as u64)
     );
     // Cache key/receipt include the allocated binding; the synthesized identity threads the
-    // allocated env/uid (fresh-city saved state env == registered profile env, 0x534D0000) and
+    // allocated env/uid (fresh-city saved state env == registered profile env) and
     // the region slot (its reserved internal-unit uid block; moving slots must re-synthesize).
     assert_eq!(
         manifest_json["allocation_binding"],
-        "cities=c1:0x534d0000:0x00000402;region_slot=15"
+        "cities=c1:0x5356ff4c:0x0006ff4c;region_slot=380656"
     );
     let retail = RetailTemplate::for_region("superflat");
-    let env = 0x534D_0000_u32;
-    let uid = REGION_VIEW_BOX_UID_BASE;
+    let env = SUPERFLAT_ENVIRONMENT;
+    let uid = SUPERFLAT_UID;
     let find = |type_id: u32, group: u32, instance: u32| {
         let entry = parsed
             .entries()
@@ -708,14 +722,15 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
         lines
             .iter()
             .any(|line| line.contains("[MOD] [mod.schema4] [INFO]")
-                && line.contains("schema4-region-mounted region=mod.schema4:superflat slot=15")),
+                && line
+                    .contains("schema4-region-mounted region=mod.schema4:superflat slot=380656")),
         "{lines:?}"
     );
     assert!(
         lines
             .iter()
             .any(|line| line.contains("[MOD] [mod.schema4] [INFO]")
-                && line.contains("applied schema-4 region 'superflat' on slot 15")),
+                && line.contains("applied schema-4 region 'superflat' on slot 380656")),
         "{lines:?}"
     );
 
@@ -728,7 +743,7 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
     let second_logs = DiagnosticLogPipeline::new();
     let second = run(&mods, &state_dir, &second_registry, &second_logs);
     assert_eq!(second.applied().len(), 1);
-    assert_eq!(second.applied()[0].region.slot(), 15);
+    assert_eq!(second.applied()[0].region.slot(), SUPERFLAT_SLOT);
     assert_eq!(second.applied()[0].outcome, SlotOutcome::Existing);
     assert!(
         !second.slot_map_written(),
@@ -746,9 +761,10 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
     }
     let second_lines = log_lines(&second_logs);
     assert!(
-        second_lines.iter().any(
-            |line| line.contains("schema4-region-mounted region=mod.schema4:superflat slot=15")
-        ),
+        second_lines
+            .iter()
+            .any(|line| line
+                .contains("schema4-region-mounted region=mod.schema4:superflat slot=380656")),
         "{second_lines:?}"
     );
 }
@@ -760,6 +776,10 @@ fn a_schema4_mod_is_applied_synthesized_cached_and_persisted() {
 /// profile so the shared-alias read can open the 128 state for any active city size.
 #[test]
 fn a_mixed_size_region_with_a_two_km_city_keeps_the_retail_site0_layout() {
+    // Environments that follow from the region name and each city name.
+    const SMALL: u32 = 0x5350_0000 + 650_500;
+    const MEDIUM: u32 = 0x5350_0000 + 519_452;
+    const LARGE: u32 = 0x5350_0000 + 367_334;
     let root = tempfile::tempdir().expect("temp dir");
     let state_dir = root.path().join("simoder");
     let mod_root = write_schema4_mixed_mod(root.path(), "mod.schema4", "poznan-shape");
@@ -790,9 +810,9 @@ fn a_mixed_size_region_with_a_two_km_city_keeps_the_retail_site0_layout() {
     assert_eq!(
         envs,
         vec![
-            ("a-small".to_string(), 0x534D_0000, 128),
-            ("b-medium".to_string(), 0x534D_0001, 256),
-            ("c-large".to_string(), 0x534D_0002, 512),
+            ("a-small".to_string(), u64::from(SMALL), 128),
+            ("b-medium".to_string(), u64::from(MEDIUM), 256),
+            ("c-large".to_string(), u64::from(LARGE), 512),
         ],
         "alphabetical city order: first city is the 2 km one, last is the 8 km one"
     );
@@ -810,7 +830,7 @@ fn a_mixed_size_region_with_a_two_km_city_keeps_the_retail_site0_layout() {
         "the shared region alias does not resolve to a single owning profile"
     );
     assert!(registry.state_environment_is_shared_alias(region_group));
-    for environment in [0x534D_0000_u32, 0x534D_0001, 0x534D_0002] {
+    for environment in [SMALL, MEDIUM, LARGE] {
         assert_eq!(
             registry
                 .state_environment_owner(environment)
@@ -821,8 +841,8 @@ fn a_mixed_size_region_with_a_two_km_city_keeps_the_retail_site0_layout() {
     }
     let templates = report.declared_templates();
     assert_eq!(
-        templates.resolve("poznan-shape", Some(REGION_VIEW_BOX_UID_BASE)),
-        DeclaredEnvironment::Resolved(0x534D_0000),
+        templates.resolve("poznan-shape", Some(650_500)),
+        DeclaredEnvironment::Resolved(SMALL),
         "fresh-city template still resolves each city site"
     );
 
@@ -1014,7 +1034,7 @@ fn schema4_batch_registers_every_region_before_preparing_bootstrap_overlays() {
     );
     assert_eq!(
         registry
-            .get_profile(0x534D_0000)
+            .get_profile(0x5350_0000 + 176_069)
             .map(|profile| profile.side_meters()),
         Some(8192),
         "the 8 km SuperFlat profile is registered"
@@ -1078,9 +1098,9 @@ fn a_schema4_failure_logs_and_leaves_siblings_and_legacy_intact() {
     assert_eq!(report.skipped_colliding_environments(), 0);
     assert_eq!(report.declared_packages().len(), 1);
 
-    // Legacy keeps its preferred slot; the schema-4 region takes the allocated free slot 15.
+    // Legacy keeps its preferred slot; the schema-4 region takes the one that follows from its name.
     let sidecar = fs::read_to_string(state_dir.join(SIDECAR)).expect("sidecar");
-    assert_eq!(sidecar, "legacy,16\nsuperflat,15\n");
+    assert_eq!(sidecar, format!("legacy,16\nsuperflat,{SUPERFLAT_SLOT}\n"));
     let pins = load_allocation_state(&state_dir.join(ALLOCATION_STATE_FILE_NAME))
         .expect("pins")
         .expect("present");
@@ -1089,13 +1109,18 @@ fn a_schema4_failure_logs_and_leaves_siblings_and_legacy_intact() {
         1,
         "only the applied schema-4 region is pinned"
     );
-    assert_eq!(pins.environments.get("superflat/c1"), Some(&0x534D_0000));
+    assert_eq!(
+        pins.environments.get("superflat/c1"),
+        Some(&SUPERFLAT_ENVIRONMENT)
+    );
     assert!(
         registry.get_profile(4096).is_some(),
         "legacy profile registered"
     );
     assert!(
-        registry.get_profile(0x534D_0000).is_some(),
+        registry
+            .get_profile(u64::from(SUPERFLAT_ENVIRONMENT))
+            .is_some(),
         "schema4 profile registered"
     );
 
@@ -1165,7 +1190,11 @@ fn an_unreadable_allocation_state_fails_closed_only_for_schema4() {
         "the unreadable pins file is never overwritten"
     );
     assert!(cache_dir(&root.path().join("mods"), "mod.schema4").is_none());
-    assert!(registry.get_profile(0x534D_0000).is_none());
+    assert!(
+        registry
+            .get_profile(u64::from(SUPERFLAT_ENVIRONMENT))
+            .is_none()
+    );
     let lines = log_lines(&logs);
     assert!(
         lines.iter().any(|line| line.contains("[ERROR]")
@@ -1340,7 +1369,7 @@ fn a_schema4_template_name_already_declared_by_legacy_keeps_the_first_mod() {
         "the legacy declaration keeps the template name and its rows: {lines:?}"
     );
     assert_eq!(
-        templates.resolve("OpenSCPHalfCoast", Some(0x534D_0000)),
+        templates.resolve("OpenSCPHalfCoast", Some(814_652)),
         DeclaredEnvironment::UnknownSite,
         "the schema-4 city uid row was not adopted"
     );
@@ -1462,6 +1491,9 @@ fn old_layout_and_stale_own_caches_heal_while_foreign_conflicts_stay_fail_closed
 
     // A foreign receipt under the same key stays fail-closed: the region is not applied and the
     // conflicting payload is left untouched.
+    let stored = || [SIDECAR, ALLOCATION_STATE_FILE_NAME].map(|name| read(&state_dir.join(name)));
+    let numbers = stored();
+    assert!(numbers.iter().all(Option::is_some));
     let foreign = br#"{"schema":"foreign"}"#.to_vec();
     fs::write(&manifest_path, &foreign).expect("foreign receipt");
     let registry = RegionEnvironmentRegistry::new();
@@ -1476,6 +1508,11 @@ fn old_layout_and_stale_own_caches_heal_while_foreign_conflicts_stay_fail_closed
         fs::read(&manifest_path).unwrap(),
         foreign,
         "foreign receipt is untouched"
+    );
+    assert_eq!(
+        stored(),
+        numbers,
+        "a region that can't be applied keeps its slot and pins"
     );
     let rejected_logs = log_lines(&logs).join("\n");
     assert!(

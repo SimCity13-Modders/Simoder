@@ -16,7 +16,7 @@ use common::schema4::{
 };
 use simoder_mods::schema4::{
     AllocationState, CITY_BOX_ID, GREAT_WORK_AUX_ID, GREAT_WORK_CITY_PROXY_ID, GREAT_WORK_SITE_ID,
-    GeneratedState, NORTH_PLOT_AUX_ID, REGION_PLOT_BASE_HALF_METERS, REGION_VIEW_BOX_UID_BASE,
+    GeneratedState, NAME_UID_BASE, NORTH_PLOT_AUX_ID, REGION_PLOT_BASE_HALF_METERS,
     REGION_VIEW_BOX_UID_LIMIT, SHARED_PLOT_ANCHOR_ID, SIMODER_CITY_UID_BASE, SITE_UID_BIN_KEY,
     SOUTH_PLOT_AUX_ID, SparseUnitTable, UNIT_FLAG_SCALE, decode_state_prefix, gunzip_state,
     prepare_schema4_mod,
@@ -176,16 +176,18 @@ fn fresh_poznan_shape_mount_keeps_every_region_view_uid_below_the_clamp() {
     assert_eq!(mount.mounted.len(), 1);
     let mounted = &mount.mounted[0];
     assert_eq!(mounted.cities.len(), 5);
-    assert_eq!(mounted.great_work_uids, vec![1031, 1032, 1033]);
+    let mut great_work_uids = mounted.great_work_uids.clone();
+    great_work_uids.sort_unstable();
+    assert_eq!(great_work_uids.len(), 3);
     let mut city_uids: Vec<u32> = mounted.cities.iter().map(|city| city.city_uid).collect();
     city_uids.sort_unstable();
-    assert_eq!(city_uids, vec![1026, 1027, 1028, 1029, 1030]);
-    assert_eq!(city_uids[0], REGION_VIEW_BOX_UID_BASE);
+    let bins = |uids: &[u32]| -> Vec<i32> { uids.iter().map(|&uid| uid as i32).collect() };
+    let (city_bins, great_work_bins) = (bins(&city_uids), bins(&great_work_uids));
     assert!(
         city_uids
             .iter()
             .chain(mounted.great_work_uids.iter())
-            .all(|&uid| uid < REGION_VIEW_BOX_UID_LIMIT),
+            .all(|uid| (NAME_UID_BASE..REGION_VIEW_BOX_UID_LIMIT).contains(uid)),
         "fresh city and Great Work uids stay inside the native region-view box range"
     );
 
@@ -208,11 +210,7 @@ fn fresh_poznan_shape_mount_keeps_every_region_view_uid_below_the_clamp() {
             .map(|unit| site_bin(unit, SITE_UID_BIN_KEY).expect("CityBox site bin"))
             .collect();
         box_bins.sort_unstable();
-        assert_eq!(
-            box_bins,
-            vec![1026, 1027, 1028, 1029, 1030],
-            "{city}: CityBox bins"
-        );
+        assert_eq!(box_bins, city_bins, "{city}: CityBox bins");
         let works: Vec<_> = table
             .table
             .units
@@ -225,11 +223,7 @@ fn fresh_poznan_shape_mount_keeps_every_region_view_uid_below_the_clamp() {
             .map(|unit| site_bin(unit, SITE_UID_BIN_KEY).expect("GW proxy site bin"))
             .collect();
         work_bins.sort_unstable();
-        assert_eq!(
-            work_bins,
-            vec![1031, 1032, 1033],
-            "{city}: Great Work proxy bins"
-        );
+        assert_eq!(work_bins, great_work_bins, "{city}: Great Work proxy bins");
         assert!(
             table
                 .table
@@ -275,7 +269,7 @@ fn fresh_poznan_shape_mount_keeps_every_region_view_uid_below_the_clamp() {
         .map(|unit| unit.uid)
         .collect();
     anchor_uids.sort_unstable();
-    assert_eq!(anchor_uids, vec![1026, 1027, 1028, 1029, 1030]);
+    assert_eq!(anchor_uids, city_uids);
     for anchor in region_table
         .table
         .units
@@ -381,7 +375,7 @@ fn fresh_poznan_shape_mount_keeps_every_region_view_uid_below_the_clamp() {
         .map(|unit| unit.uid)
         .collect();
     work_site_uids.sort_unstable();
-    assert_eq!(work_site_uids, vec![1031, 1032, 1033]);
+    assert_eq!(work_site_uids, great_work_uids);
     assert_eq!(
         region_table
             .table

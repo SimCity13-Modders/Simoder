@@ -1186,7 +1186,11 @@ fn apply_schema4_batch(
                 applied_regions.push(mounted.region_id.clone());
             }
             Err(error) => {
-                let _ = slots.release(&mounted.region_id);
+                // Only a slot from this pass: a map that was used before keeps its numbers, which
+                // its saved cities depend on.
+                if !state.region_slots.contains_key(&mounted.region_id) {
+                    let _ = slots.release(&mounted.region_id);
+                }
                 report.rejected_declarations += 1;
                 log_mod(
                     logs,
@@ -1216,20 +1220,19 @@ fn apply_schema4_batch(
         }
     }
 
-    // Persist env/uid/box pins for applied regions only (changed-only, deterministic TOON).
+    // Persist new env/uid/box pins for applied regions only (changed-only, deterministic TOON). A
+    // region that could not be applied goes back to the pins it had before this pass.
     let mut persisted = plan.state.clone();
     for region in plan.allocation.active_regions() {
         if !applied_regions.contains(&region.region) {
             let prefix = format!("{}/", region.region);
-            persisted
-                .environments
-                .retain(|key, _| !key.starts_with(&prefix));
-            persisted
-                .city_uids
-                .retain(|key, _| !key.starts_with(&prefix));
-            persisted
-                .box_slots
-                .retain(|key, _| !key.starts_with(&prefix));
+            for (pins, loaded) in [
+                (&mut persisted.environments, &loaded_pins.environments),
+                (&mut persisted.city_uids, &loaded_pins.city_uids),
+                (&mut persisted.box_slots, &loaded_pins.box_slots),
+            ] {
+                pins.retain(|key, _| !key.starts_with(&prefix) || loaded.contains_key(key));
+            }
         }
     }
     match (

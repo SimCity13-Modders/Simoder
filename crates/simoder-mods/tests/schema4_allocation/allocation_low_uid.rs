@@ -19,7 +19,7 @@ fn shared_plot_requires_exactly_one_great_work() {
             great_work_count,
         );
         confluence.shared_plot = true;
-        let report = allocate_regions(&[confluence], &state);
+        let report = allocate_locally(&[confluence], &state);
         let confluence = by_claim(&report, "mod.pack", "confluence");
         assert!(!confluence.active, "great_work_count {great_work_count}");
         let conflict = failure(&report, confluence);
@@ -50,7 +50,7 @@ fn low_uid_exhaustion_reports_the_region_view_box_limit() {
         city_uids: BTreeMap::from([("last/city".to_string(), REGION_VIEW_BOX_UID_LIMIT - 1)]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[request_with_works("mod.pack", "last", &[("city", 2048)], 1)],
         &state,
     );
@@ -74,7 +74,7 @@ fn fresh_default_allocation_uses_low_region_view_box_uids() {
     // No persisted pins: a fresh non-shared region gets city uids 1026.. and Great Work slots
     // after them, all inside the native region-view box range, so CityBox/GW proxy 0x29BFE583
     // bins resolve instead of clamping to 1000000.
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[request_with_works(
             "mod.pack",
             "poznan",
@@ -130,7 +130,7 @@ fn shared_plot_fresh_allocation_gets_retail_slot_uids_and_keeps_other_regions_di
         1,
     );
     confluence.shared_plot = true;
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[
             request_with_works("mod.pack", "custom", &[("x1", 8192), ("x2", 8192)], 2),
             confluence,
@@ -198,7 +198,7 @@ fn legacy_high_pinned_region_keeps_the_high_namespace_for_new_siblings() {
         ]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[
             request_with_works(
                 "mod.pack",

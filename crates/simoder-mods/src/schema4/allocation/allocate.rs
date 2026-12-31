@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use super::name_numbers::NameNumbers;
 use super::*;
 /// Allocate region-list slots, per-city environments, city uids and box slots deterministically.
 ///
@@ -15,16 +16,15 @@ use super::*;
 /// city/GW `0x29BFE583` bin stays below the native region-view clamp. A region with an existing
 /// high (`0x534D_0000+`) city pin keeps its pins and allocates its remaining uids in the high
 /// Simoder namespace.
-/// Great Work slot uids are reserved after each region's city uids in the same pass and are **not**
-/// persisted: they are stable when regions are added later in activation order, but a region
-/// inserted before an existing Great Works region can shift that region's slot uids (see the
-/// `allocation` module docs and `docs/formats/region-mods.md`).
+/// Great Work slot uids are reserved after each region's city uids in the same pass and pinned like
+/// them, except the one of a shared plot, which follows from the city count.
 ///
 /// First-wins: the earlier claimant keeps the allocation; the losing region is returned with
 /// `active = false`, no slot and no cities, plus a typed [`AllocationConflict`] naming the winner,
 /// the loser, the contested id and both resolutions. A retail-name or retail-slot collision has no
-/// winner and refuses the region; retail positions are never allocated. Pure: no I/O, clock or
-/// randomness.
+/// winner and refuses the region; retail positions are never allocated. The numbers of a new map
+/// follow from its names (`name_numbers.rs`), or are local when one of them is in use. Pure: no I/O,
+/// clock or randomness.
 pub fn allocate_regions(
     requests: &[RegionAllocationRequest],
     state: &AllocationState,
@@ -147,6 +147,8 @@ pub fn allocate_regions(
                 region_slot: None,
                 cities: Vec::new(),
                 great_work_uids: Vec::new(),
+                numbered_by_name: false,
+                shared_plot: request.shared_plot,
                 conflict: Some(conflict_index),
             });
             continue;
@@ -165,6 +167,13 @@ pub fn allocate_regions(
                 .get(&format!("{}/{}", request.region, city.city))
                 .is_some_and(|&uid| !is_region_view_box_uid(uid))
         });
+        let by_name = NameNumbers::of(
+            request,
+            state,
+            &used_region_slots,
+            &used_environments,
+            &used_uids,
+        );
         let shared_plot_low = request.shared_plot && !legacy_high_pins;
         let shared_plot_anchor_high = u32::try_from(request.cities.len())
             .ok()
@@ -187,11 +196,14 @@ pub fn allocate_regions(
                 let region_slot = match state.region_slots.get(&request.region) {
                     Some(&slot) => slot,
                     None => {
-                        let slot = next_free(
-                            AllocationSpace::RegionSlot,
-                            FIRST_CUSTOM_REGION_SLOT,
-                            &used_region_slots,
-                        );
+                        let slot = match &by_name {
+                            Some(numbers) => numbers.region_slot,
+                            None => next_free(
+                                AllocationSpace::RegionSlot,
+                                FIRST_CUSTOM_REGION_SLOT,
+                                &used_region_slots,
+                            ),
+                        };
                         if slot > MAX_CUSTOM_REGION_SLOT {
                             return Err(Box::new(region_slot_range_conflict(
                                 &region_claimant,
@@ -205,14 +217,18 @@ pub fn allocate_regions(
                 let mut allocated_cities = Vec::with_capacity(cities.len());
                 for city in &cities {
                     let key = format!("{}/{}", request.region, city.city);
+                    let name_uid = by_name.as_ref().map(|numbers| numbers.city_uids[&key]);
                     let environment = match state.environments.get(&key) {
                         Some(&value) => value,
                         None => {
-                            let value = next_free(
-                                AllocationSpace::Environment,
-                                SIMODER_ENVIRONMENT_BASE,
-                                &used_environments,
-                            );
+                            let value = match name_uid {
+                                Some(uid) => NAME_ENVIRONMENT_BASE + uid,
+                                None => next_free(
+                                    AllocationSpace::Environment,
+                                    SIMODER_ENVIRONMENT_BASE,
+                                    &used_environments,
+                                ),
+                            };
                             used_environments.push(value);
                             value
                         }
@@ -220,7 +236,9 @@ pub fn allocate_regions(
                     let city_uid = match state.city_uids.get(&key) {
                         Some(&value) => value,
                         None => {
-                            let value = if shared_plot_low {
+                            let value = if let Some(uid) = name_uid {
+                                uid
+                            } else if shared_plot_low {
                                 next_low_site_uid_in_range(
                                     &used_uids,
                                     REGION_VIEW_BOX_UID_BASE,
@@ -256,11 +274,13 @@ pub fn allocate_regions(
                     let box_slot = match state.box_slots.get(&key) {
                         Some(&slot) => slot,
                         None => {
-                            let slot = next_free(
-                                AllocationSpace::BoxSlot,
-                                FIRST_CUSTOM_BOX_SLOT,
-                                &region_box_slots,
-                            );
+                            let slot = name_uid.unwrap_or_else(|| {
+                                next_free(
+                                    AllocationSpace::BoxSlot,
+                                    FIRST_CUSTOM_BOX_SLOT,
+                                    &region_box_slots,
+                                )
+                            });
                             region_box_slots.push(slot);
                             slot
                         }
@@ -338,6 +358,18 @@ pub fn allocate_regions(
                     .and_then(|uid| uid.checked_add(1));
                 let mut great_work_uids = Vec::with_capacity(request.great_work_count);
                 for index in 0..request.great_work_count {
+                    let key = name_numbers::great_work_key(&request.region, index);
+                    let pinned = state.city_uids.get(&key).copied();
+                    if let Some(uid) = pinned.filter(|_| !request.shared_plot) {
+                        great_work_uids.push(uid);
+                        continue;
+                    }
+                    if let Some(numbers) = &by_name {
+                        let uid = numbers.great_work_uids[index];
+                        used_uids.push(uid);
+                        great_work_uids.push(uid);
+                        continue;
+                    }
                     let uid = if low_box_uids {
                         if request.shared_plot {
                             let city_count = allocated_cities.len();
@@ -396,6 +428,8 @@ pub fn allocate_regions(
                     region_slot: Some(region_slot),
                     cities: allocated_cities,
                     great_work_uids,
+                    numbered_by_name: by_name.is_some(),
+                    shared_plot: request.shared_plot,
                     conflict: None,
                 });
             }
@@ -412,6 +446,8 @@ pub fn allocate_regions(
                     region_slot: None,
                     cities: Vec::new(),
                     great_work_uids: Vec::new(),
+                    numbered_by_name: false,
+                    shared_plot: request.shared_plot,
                     conflict: Some(conflict_index),
                 });
             }

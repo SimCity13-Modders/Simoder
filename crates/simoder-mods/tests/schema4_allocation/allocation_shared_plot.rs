@@ -25,7 +25,7 @@ fn low_pinned_shared_plot_great_work_takes_the_retail_slot_uid() {
         confluence,
         request_with_works("mod.pack", "custom", &[("x1", 8192)], 1),
     ];
-    let report = allocate_regions(&requests, &state);
+    let report = allocate_locally(&requests, &state);
     assert_eq!(report.conflicts.len(), 0);
     let confluence = by_claim(&report, "mod.pack", "confluence");
     assert_eq!(
@@ -78,7 +78,7 @@ fn low_pinned_non_shared_plot_great_works_take_the_next_free_low_uids() {
         ],
         2,
     )];
-    let report = allocate_regions(&requests, &state);
+    let report = allocate_locally(&requests, &state);
     let caspiar = by_claim(&report, "mod.pack", "caspiar");
     assert_eq!(caspiar.great_work_uids, vec![1032, 1033]);
     assert!(
@@ -110,7 +110,7 @@ fn low_pinned_shared_plot_refuses_an_occupied_retail_slot_uid() {
         1,
     );
     confluence.shared_plot = true;
-    let report = allocate_regions(&[confluence], &state);
+    let report = allocate_locally(&[confluence], &state);
     let confluence = by_claim(&report, "mod.pack", "confluence");
     assert!(
         !confluence.active,
@@ -171,7 +171,7 @@ fn low_pinned_shared_plot_refuses_an_anchor_outside_the_retail_anchor_range() {
             1,
         );
         confluence.shared_plot = true;
-        let report = allocate_regions(&[confluence], &state);
+        let report = allocate_locally(&[confluence], &state);
         let confluence = by_claim(&report, "mod.pack", "confluence");
         assert!(
             !confluence.active,
@@ -226,7 +226,7 @@ fn low_pinned_non_shared_plot_great_work_never_falls_back_to_the_simoder_range()
         ..AllocationState::default()
     };
     state.city_uids.insert("other/city".to_string(), 1032);
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[request_with_works(
             "mod.pack",
             "caspiar",

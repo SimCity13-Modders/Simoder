@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// The one owner of the test game data (installed `SimCityData` or the authored stand-in).
+#[path = "../../../simoder-mods/tests/common/game_data.rs"]
+#[allow(dead_code)]
+mod game_data;
+
 #[test]
 fn region_runtime_snapshot_reports_defaults_and_f0_sample_index() {
     let snapshot = region_runtime_snapshot(Some(0.0), Some(0.0));
@@ -337,6 +342,8 @@ fn assert_three_surface_parity(root: &Path, mod_id: &str) {
 
 #[test]
 fn validate_region_mod_snapshot_matches_validator_and_loader_bridge_on_shared_fixtures() {
+    // A new one-city map is numbered by its name, so its states are generated from game data.
+    game_data::ensure_game_data();
     // 1) Valid complete Schema 4 mod.
     let root = tempfile::tempdir().expect("temp dir");
     write_complete_mod(root.path(), "simoder.parity.valid", &["superflat"]);

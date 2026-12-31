@@ -388,6 +388,25 @@ fn every_rule_id_has_a_negative_and_a_positive_fixture() {
         valid_positive,
     );
 
+    // invalid-manifest: a city named like the stored uid of a Great Work.
+    check(
+        RuleId::InvalidManifest,
+        &mut Vec::new(),
+        || {
+            let dir = valid_mod();
+            let cities = dir.path().join("regions/superflat/cities");
+            std::fs::rename(cities.join("superflat-city"), cities.join("great-work.0"))
+                .expect("rename");
+            write_text(
+                &cities,
+                "great-work.0/city.toml",
+                &city_toml("great-work.0"),
+            );
+            dir
+        },
+        valid_positive,
+    );
+
     // region-layout: declared/discovered region mismatch or missing declaration.
     check(
         RuleId::RegionLayout,

@@ -289,10 +289,7 @@ fn great_works_validation_fails_closed_with_field_locations() {
         "\n[[map.greatWorks]]\nxMeters = 0.0\nyMeters = 0.0\n\n[[map.greatWorks]]\nxMeters = 0.0\nyMeters = 8192.0\n\n[[map.greatWorks]]\nxMeters = 0.0\nyMeters = -8192.0\n",
     );
     let region = only_region(dir.path());
-    assert_eq!(
-        region.map.as_ref().expect("map").great_works.len(),
-        3
-    );
+    assert_eq!(region.map.as_ref().expect("map").great_works.len(), 3);
 
     // Oversized footprint.
     let dir = great_works_mod(
@@ -414,12 +411,17 @@ fn multi_region_great_work_uids_follow_allocation_and_never_collide_with_city_ui
         b"[[roads]]\npoints = [[-16384.0, 0.0], [16384.0, 0.0]]\n\n[trade]\nmode = \"auto\"\n",
     );
 
+    // This PC numbered both regions locally before, so their uids count up from one base.
+    let state = AllocationState {
+        region_slots: [("alpha".to_string(), 15), ("beta".to_string(), 16)].into(),
+        ..AllocationState::default()
+    };
     let plan = prepare_schema4_mods(
         &[Schema4MountInput {
             mod_root: &root,
             activation_order: 0,
         }],
-        &AllocationState::default(),
+        &state,
     );
     if plan.failed.iter().any(|failed| {
         let detail = format!("{:?}", failed.failure);

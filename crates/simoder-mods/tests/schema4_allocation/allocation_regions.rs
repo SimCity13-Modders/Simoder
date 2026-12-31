@@ -48,7 +48,7 @@ fn two_mods_are_allocated_deterministically_in_activation_order() {
         request("mod.beta", "beta", &[("city-c", 4096)]),
     ];
     let state = AllocationState::default();
-    let report = allocate_regions(&requests, &state);
+    let report = allocate_locally(&requests, &state);
     assert_eq!(report.conflicts.len(), 0);
     assert_eq!(
         report
@@ -105,11 +105,11 @@ fn two_mods_are_allocated_deterministically_in_activation_order() {
     );
 
     // Same inputs and order always produce the same report.
-    assert_eq!(allocate_regions(&requests, &state), report);
+    assert_eq!(allocate_locally(&requests, &state), report);
 
     // Activation order decides who gets the first free region slot and environment.
     let reversed = [requests[1].clone(), requests[0].clone()];
-    let reversed_report = allocate_regions(&reversed, &state);
+    let reversed_report = allocate_locally(&reversed, &state);
     assert_eq!(
         reversed_report
             .regions
@@ -133,7 +133,7 @@ fn a_multi_region_mod_gets_independent_allocations_without_shadowing() {
     )];
     let mut both = requests.to_vec();
     both.push(request("mod.pack", "south", &[("city-c", 8192)]));
-    let report = allocate_regions(&both, &AllocationState::default());
+    let report = allocate_locally(&both, &AllocationState::default());
     let north = by_claim(&report, "mod.pack", "north");
     let south = by_claim(&report, "mod.pack", "south");
     assert_eq!(north.region_slot, Some(15));
@@ -152,7 +152,7 @@ fn a_multi_region_mod_gets_independent_allocations_without_shadowing() {
         box_slots: BTreeMap::from([("north/city-a".to_string(), 1030)]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(&both, &state);
+    let report = allocate_locally(&both, &state);
     assert!(!by_claim(&report, "mod.pack", "north").active);
     let south = by_claim(&report, "mod.pack", "south");
     assert!(south.active);
@@ -171,7 +171,7 @@ fn two_mods_claiming_one_region_name_first_wins_with_both_resolutions() {
         request("mod.beta", "shared", &[("city-b", 4096)]),
         request("mod.gamma", "other", &[("city-c", 8192)]),
     ];
-    let report = allocate_regions(&requests, &AllocationState::default());
+    let report = allocate_locally(&requests, &AllocationState::default());
     let winner = by_claim(&report, "mod.alpha", "shared");
     let loser = by_claim(&report, "mod.beta", "shared");
     let other = by_claim(&report, "mod.gamma", "other");
@@ -212,7 +212,7 @@ fn two_mods_claiming_one_region_name_first_wins_with_both_resolutions() {
 
     // First-wins follows activation order, not manifest-id order.
     let reversed = [requests[1].clone(), requests[0].clone()];
-    let reversed_report = allocate_regions(&reversed, &AllocationState::default());
+    let reversed_report = allocate_locally(&reversed, &AllocationState::default());
     assert!(by_claim(&reversed_report, "mod.beta", "shared").active);
     let loser = by_claim(&reversed_report, "mod.alpha", "shared");
     assert!(!loser.active);
@@ -226,7 +226,7 @@ fn two_mods_claiming_one_region_name_first_wins_with_both_resolutions() {
 
 #[test]
 fn retail_region_and_city_names_are_refused_without_a_winner() {
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[request("mod.x", "granite-lake", &[("city-a", 8192)])],
         &AllocationState::default(),
     );
@@ -253,7 +253,7 @@ fn retail_region_and_city_names_are_refused_without_a_winner() {
         "region-framework regions=1 slots=0 conflicts=1"
     );
 
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[request("mod.x", "my-region", &[("titan-gorge", 8192)])],
         &AllocationState::default(),
     );
@@ -280,7 +280,7 @@ fn retail_positions_are_never_allocated_and_persisted_reserved_ids_are_refused()
         region_slots: BTreeMap::from([("legacy".to_string(), 9), ("old".to_string(), 3)]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[
             request("mod.x", "legacy", &[("city-a", 8192)]),
             request("mod.y", "fresh", &[("city-b", 8192)]),
@@ -336,7 +336,7 @@ fn retail_positions_are_never_allocated_and_persisted_reserved_ids_are_refused()
             0,
         ),
     ] {
-        let report = allocate_regions(&[request("mod.x", "r", &[("c", 8192)])], &state);
+        let report = allocate_locally(&[request("mod.x", "r", &[("c", 8192)])], &state);
         let region = by_claim(&report, "mod.x", "r");
         assert!(!region.active);
         let conflict = failure(&report, region);
@@ -352,7 +352,7 @@ fn retail_positions_are_never_allocated_and_persisted_reserved_ids_are_refused()
     }
 
     // No active allocation ever lands in a reserved space.
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[
             request("mod.a", "first", &[("c1", 8192)]),
             request("mod.b", "second", &[("c1", 8192)]),
@@ -382,7 +382,7 @@ fn duplicate_persisted_ids_are_first_wins_conflicts() {
         region_slots: BTreeMap::from([("alpha".to_string(), 20), ("beta".to_string(), 20)]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[
             request("mod.alpha", "alpha", &[("c", 8192)]),
             request("mod.beta", "beta", &[("c", 8192)]),
@@ -414,7 +414,7 @@ fn duplicate_persisted_ids_are_first_wins_conflicts() {
         ]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[
             request("mod.alpha", "alpha", &[("c", 8192)]),
             request("mod.beta", "beta", &[("c", 8192)]),
@@ -444,7 +444,7 @@ fn duplicate_persisted_ids_are_first_wins_conflicts() {
         ]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[
             request("mod.alpha", "alpha", &[("c", 8192)]),
             request("mod.beta", "beta", &[("c", 8192)]),
@@ -471,7 +471,7 @@ fn duplicate_persisted_ids_are_first_wins_conflicts() {
         ]),
         ..AllocationState::default()
     };
-    let report = allocate_regions(
+    let report = allocate_locally(
         &[request(
             "mod.alpha",
             "alpha",
@@ -499,13 +499,13 @@ fn allocation_is_stable_across_passes_and_stale_values_are_skipped() {
         request("mod.beta", "beta", &[("city-a", 8192)]),
     ];
     let state0 = AllocationState::default();
-    let report1 = allocate_regions(&requests, &state0);
+    let report1 = allocate_locally(&requests, &state0);
     let state1 = state0.apply(&report1);
     assert_eq!(
         state1.region_slots,
         BTreeMap::from([("alpha".to_string(), 15), ("beta".to_string(), 16)])
     );
-    let report2 = allocate_regions(&requests, &state1);
+    let report2 = allocate_locally(&requests, &state1);
     assert_eq!(
         report2, report1,
         "re-running on the persisted state is a no-op"
@@ -514,7 +514,7 @@ fn allocation_is_stable_across_passes_and_stale_values_are_skipped() {
     // Adding a region keeps every existing allocation and takes the next free values.
     let mut extended = requests.to_vec();
     extended.push(request("mod.gamma", "gamma", &[("city-a", 8192)]));
-    let report3 = allocate_regions(&extended, &state1);
+    let report3 = allocate_locally(&extended, &state1);
     let alpha = by_claim(&report3, "mod.alpha", "alpha");
     let beta = by_claim(&report3, "mod.beta", "beta");
     let gamma = by_claim(&report3, "mod.gamma", "gamma");
@@ -534,7 +534,7 @@ fn allocation_is_stable_across_passes_and_stale_values_are_skipped() {
         city_uids: BTreeMap::from([("removed/city".to_string(), REGION_VIEW_BOX_UID_BASE)]),
         box_slots: BTreeMap::from([("alpha/city-a".to_string(), FIRST_CUSTOM_BOX_SLOT)]),
     };
-    let report = allocate_regions(&requests, &stale);
+    let report = allocate_locally(&requests, &stale);
     let alpha = by_claim(&report, "mod.alpha", "alpha");
     let beta = by_claim(&report, "mod.beta", "beta");
     assert_eq!(alpha.region_slot, Some(16), "stale slot 15 stays occupied");

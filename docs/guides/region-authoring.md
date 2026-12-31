@@ -115,8 +115,8 @@ the retail template shape (`boxes`, `height`/`width`, `key`, `localizedName`, `m
 the Simoder fields; this is what makes the game's Create Game template list recognise and list the
 declared region (`simflat`/SuperFlat was the live case: `declared region template ... resolves 1
 city environment(s)` plus the retail template row). The city uid in `map.cities` is the canonical
-structural uid matching the fresh-city template/allocation (default low region-view box uid
-`1026` for the first city; legacy high pins keep `0x534D0000+`); `priority_order` is 15 (after the
+structural uid matching the fresh-city template/allocation (it normally follows from the region and
+city name; legacy high pins keep `0x534D0000+`); `priority_order` is 15 (after the
 retail rows 1..14); optional `[map]` positions feed both `mapGeometry` (exact meters) and the
 retail `boxes`/`map.cities`/`map.greatWorks` x/y (rounded, in the launcher's claim-map units:
 region-space metres unchanged up to 16 km and downscaled by `16384 / regionExtent` only for
@@ -443,9 +443,11 @@ Notes:
 
 Schema 4 allocates city environments/uids and box slots rather than reading them from the mod
 (`legacy env 0xE11F2425` in a legacy save is not the schema-4 environment): the allocated city
-environment starts at `0x534D0000`, uids in the low region-view box range from `1026` (below the
-native `1_000_000` clamp; legacy high pins `0x534D0000+` are kept), box slots at `1042`, region
-slots at `15`.
+environment, uid and box slot and the region slot of a new map follow from the names of the region and
+its cities, so they are the same on every PC. See
+[Numbers from the names](../formats/region-mods.md#numbers-from-the-names) for the ranges and for the
+maps that get local numbers instead. Uids stay below the native `1_000_000` clamp (legacy high pins
+`0x534D0000+` are kept).
 Region slots are capped at `0x000F_FFFF`; each slot owns a reserved internal EGB unit-uid block
 (`0x6000_0000 + slot * 512`, region-state and city-state halves), so internal unit uids are derived
 from the slot rather than persisted — moving a region to another slot re-synthesizes its package
@@ -455,8 +457,9 @@ internal unit uids and the allocator refuses a pinned site uid or region slot th
 (`uid-range` / `region-slot-range`).
 The values persist in `region_slots.toon` (slots) and `allocation-state.toon` (env/uid/box) in the
 runtime state directory, so keeping `<mod-id>`, the region name, the city names **and** the sidecar
-files stable keeps the allocated ids stable across restarts. Deleting the sidecars reallocates from
-the bases. Consequently **old saves whose city environment is a legacy value do not load as the
+files stable keeps the allocated ids stable across restarts. Deleting the sidecars gives
+every map new numbers, which saved cities don't match when the map had local ones. Also, **old
+saves whose city environment is a legacy value do not load as the
 same city**; there is no automatic save migration (ADR-0005 save-compat rules are not implemented in
 v1), and no silent reinterpretation is performed. Renaming a region/city or changing its extent is
 a save-compat change.
@@ -609,9 +612,9 @@ yMeters = 4096.0
 Slots need finite coordinates, a positive footprint inside the region, and must not overlap any
 city box or each other (touching edges are allowed); `id` is unique and cannot equal a city name;
 there is at most one slot per city. The slot's numeric site uid is
-**first allocated city uid + city count + index** for non-shared regions (e.g. six cities
-allocated `1026..=1031` give `gw1 = 1032`, `gw2 = 1033`; a shared-plot region uses its retail
-slot uid `1024 + city count + 3`), so never hard-code it — the verifier derives it from the
+allocated like a city uid and normally follows from the region name and its index (a shared-plot
+region uses its retail slot uid `1024 + city count + 3`), so never hard-code it — the verifier
+derives it from the
 binding. Errors are `invalid-great-work`. See
 [Regional road network, portals, Great Works and routes](../formats/region-mods.md#regional-road-network-portals-great-works-and-routes-routestoml).
 
@@ -823,9 +826,7 @@ regionGroup = "greatWorkConnected"   # "greatWorkConnected" | "all" | "none"
 - Synthesized cities with a road that does not reach their own box border fail closed at
   plan/mount (`MissingEdgeMarker`, see [Roads, rail, waterways, portals and edge markers](#roads-rail-waterways-portals-and-edge-markers-routestoml));
   mods cannot exempt a city with an authored `city.egb` (rejected with `disallowed-egb`). Great Work site
-  uids are re-derived per allocation pass: they stay stable when regions are added later in
-  activation order, but inserting a region before an existing Great Works region can shift that
-  region's slot uids in v1 (multi-region Great Works authoring is not save-stable yet).
+  uids are stored like city uids, so other regions don't move them.
 - Multi-city regions are declared/validated/allocated and **synthesize per city** (T8): per-city
   F0 `03E421F0:<cityEnv>:8238C400` at the policy side `side/8` (derived from the region
   `terrain.png` crop at the city's `[map.cities]` position; see R6c above), per-city state under

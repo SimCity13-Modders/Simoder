@@ -5,7 +5,10 @@
 //!
 //! A Schema 4 mod declares **names and geometry only**; it never declares a region-list slot, a
 //! city `environment` group, a city uid or a box slot. This pure module allocates them
-//! deterministically:
+//! deterministically. The numbers of a new map follow from the names of its region and cities
+//! (`name_numbers.rs`), so that they are the same on every PC. The list below shows the local
+//! numbers of a map that was numbered before, that clashes with another map or that has a shared
+//! plot:
 //!
 //! - **region-list slot** — from [`FIRST_CUSTOM_REGION_SLOT`] (`15`) upward, never from the retail
 //!   catalogue's `0..=14` positions ([`is_retail_region_slot`]). The persisted sidecar
@@ -40,13 +43,9 @@
 //!   shared-plot region, every other region starts its low uids at
 //!   [`SHARED_PLOT_LOW_UID_BLOCK_END`], so the two uid sets stay disjoint. Default low allocation
 //!   needs no pre-seeded pins; a fresh allocation state gets low box uids directly (the earlier
-//!   fresh-allocation gap is closed). **Activation-order dependency:** slot uids are
-//!   re-derived in each pass from the persisted city pins and the free-uid scan, not stored in
-//!   [`AllocationState`]; they stay stable when new regions are added **after** a region in
-//!   activation order, but a region inserted **before** an existing Great Works region can claim
-//!   the earlier free gap and shift that region's slot uids. Multi-region Great Works authoring
-//!   must treat slot uids as activation-order dependent in v1 (owner: lead; re-trigger before
-//!   multi-region Great Works authoring or ADR-0005 save compatibility);
+//!   fresh-allocation gap is closed). Slot uids are
+//!   pinned in [`AllocationState::city_uids`], except the one of a shared plot, so a city or map
+//!   that is added later doesn't move them;
 //! - **city box slot** — per region, from [`FIRST_CUSTOM_BOX_SLOT`] (`1042`) upward, never from the
 //!   retail box range `1026..=1041` ([`is_retail_box_slot`]).
 //!
@@ -64,11 +63,7 @@
 //! [`MAX_ALLOCATABLE_SITE_UID`]. Each custom region slot owns a 512-uid internal block
 //! ([`region_internal_unit_uid_base`], [`city_internal_unit_uid_base`]); region slots above
 //! [`MAX_CUSTOM_REGION_SLOT`] are refused with [`ConflictKind::RegionSlotRange`] instead of
-//! truncating that block. Great Work slot uids are derived deterministically in each pass from the
-//! region's allocated city uids; they are not stored in [`AllocationState`]. City pins keep city
-//! uids stable across runs and across later-region additions, but a region inserted **earlier** in
-//! activation order can take a gap that an existing region's slots occupied, shifting those slot
-//! uids (see the activation-order note above).
+//! truncating that block.
 //!
 //! # Determinism and first-wins
 //!
@@ -91,7 +86,7 @@
 //! active regions holding a region-list slot, `conflicts` = recorded conflicts).
 //! [`RegionFrameworkReport::conflicts`] is the typed list; each [`ConflictKind`] has a stable
 //! [`ConflictKind::id`] (`region-name`, `retail-name`, `retail-slot`, `region-slot`,
-//! `region-slot-range`, `box-slot`, `environment`, `city-uid`, `uid-range`).
+//! `region-slot-range`, `box-slot`, `environment`, `city-uid`, `uid-range`, `shared-plot-uid`).
 //!
 //! The module is pure: no I/O, no sidecar read/write. Loader integration (Mods-list status,
 //! warning emission, sidecar persistence) is handled by the loader bridge.
@@ -105,11 +100,13 @@
 
 mod allocate;
 mod conflicts;
+pub(super) mod name_numbers;
 mod retail;
 mod site_uids;
 
 pub use allocate::allocate_regions;
 pub use conflicts::{AllocationConflict, Claimant, ConflictKind};
+pub use name_numbers::{NAME_ENVIRONMENT_BASE, NAME_REGION_SLOT_BASE, NAME_UID_BASE};
 pub use retail::{
     AllocationSpace, FIRST_CUSTOM_BOX_SLOT, FIRST_CUSTOM_REGION_SLOT, RETAIL_BOX_SLOT_FIRST,
     RETAIL_BOX_SLOT_LAST, RETAIL_REGION_NAMES, RETAIL_REGION_SLOT_COUNT, SIMODER_CITY_UID_BASE,
@@ -142,7 +139,8 @@ pub struct AllocationState {
     pub region_slots: BTreeMap<String, u32>,
     /// Pinned per-city environment groups keyed by `"<region>/<city>"`.
     pub environments: BTreeMap<String, u32>,
-    /// Pinned per-city uids keyed by `"<region>/<city>"`.
+    /// Pinned per-city uids keyed by `"<region>/<city>"`. The Great Work uids
+    /// of a map without a shared plot are pinned here too, as `"<region>/great-work.<index>"`.
     pub city_uids: BTreeMap<String, u32>,
     /// Pinned per-city box slots keyed by `"<region>/<city>"`.
     pub box_slots: BTreeMap<String, u32>,
@@ -158,6 +156,12 @@ impl AllocationState {
         for region in report.active_regions() {
             if let Some(slot) = region.region_slot {
                 next.region_slots.insert(region.region.clone(), slot);
+            }
+            if !region.shared_plot {
+                for (index, &uid) in region.great_work_uids.iter().enumerate() {
+                    let key = name_numbers::great_work_key(&region.region, index);
+                    next.city_uids.insert(key, uid);
+                }
             }
             for city in &region.cities {
                 let key = format!("{}/{}", region.region, city.city);
@@ -245,6 +249,12 @@ pub struct AllocatedRegion {
     /// slots or failed allocation). Globally unique against all city and Great Work uids of the
     /// batch; each value is in `1..=MAX_SITE_UID`.
     pub great_work_uids: Vec<u32>,
+    /// Whether the numbers follow from the names of the region and its cities, so that they are the
+    /// same on every PC. `false`: they are local to this PC.
+    pub numbered_by_name: bool,
+    /// Whether the region has a shared-plot table. Its Great Work uid follows from its city count
+    /// and isn't pinned.
+    pub shared_plot: bool,
     /// Index into [`RegionFrameworkReport::conflicts`] when the region failed.
     pub conflict: Option<usize>,
 }

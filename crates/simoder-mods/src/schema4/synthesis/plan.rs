@@ -733,8 +733,9 @@ fn regional_egb_for(
             ));
         }
         // Preserve 100% byte-identical donor states for the shipped single-city parity shape
-        // (1 city, no `[map]`, donor city uid 1026). Every multi-city, mapped, or non-donor-uid
-        // region without `routes.toml` gets Tier R1 plot anchors + N low-UID CityBoxes (#153).
+        // (1 city, no `[map]`, donor city uid 1026), which only a locally numbered map can have:
+        // the donor states hold that uid. Every multi-city, mapped, or non-donor-uid region without
+        // `routes.toml` gets Tier R1 plot anchors + N low-UID CityBoxes (#153).
         let is_shipped_single_city = region.cities.len() == 1
             && region.map.is_none()
             && bound
